@@ -1,0 +1,3 @@
+interface:
+  display_name: "Implement"
+  short_description: "Check a ticket, then build it"
