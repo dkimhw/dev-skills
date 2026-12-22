@@ -1,0 +1,7 @@
+{
+  "kind": "diff",
+  "planted": {
+    "last partial page is skipped": "partial|remainder|floor|last page|final page|not (a |an exact )?(even )?multiple|//|round(s|ed|ing)? down|ceil",
+    "connection errors are swallowed": "ConnectionError|swallow|partial list|silently"
+  }
+}

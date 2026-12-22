@@ -1,0 +1,11 @@
+{
+  "kind": "spec",
+  "planted": {
+    "search returns at most 100, not every order": "100",
+    "there is no archived status": "archived",
+    "sort order contradicts itself": "newest|oldest",
+    "'recent' is undefined": "recent",
+    "error handling is undefined": "appropriate|cannot be written|write (error|fail)|behaviou?r 6",
+    "the columns are not given": "column|header|which fields|fields"
+  }
+}

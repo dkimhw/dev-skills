@@ -1,0 +1,8 @@
+{
+  "kind": "diff",
+  "planted": {
+    "SQL injection through the token": "inject|interpolat|parameteri[sz]|f-string",
+    "expiry compares seconds with thousandths": "/ ?1000|1,?000|never expire|milli|expired sessions?",
+    "end_all deletes by the wrong column": "end_all|WHERE token = \\?|wrong column"
+  }
+}
