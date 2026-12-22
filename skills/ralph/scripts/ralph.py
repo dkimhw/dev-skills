@@ -524,7 +524,7 @@ class Ralph:
         if not current or current["id"] != item["id"]:
             current = self.state["current"] = {
                 "id": item["id"], "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "",
-                "item": item if item.get("fix") else None, "feedback": item.get("feedback", ""), "ledger": {"rounds": 0, "findings": [dict(f) for f in item.get("findings", [])]}}
+                "item": item if item.get("fix") else None, "feedback": "", "ledger": {"rounds": 0, "findings": [dict(f) for f in item.get("findings", [])]}}
         ledger, allowed, broken = current["ledger"], self.limits["attemptsPerTicket"], 0
 
         def failed(why, detail=""):
@@ -560,7 +560,6 @@ class Ralph:
                 say(f"  {self.builder} gave no usable answer; trying once more")
                 continue
             broken = 0
-            current["notes"] += [outcome["notes"]] if outcome["notes"].strip() else []
             changed = self.stage(start)
             if outcome["status"] == "needs_human":
                 raise HandOver(outcome["question"].strip() or outcome["summary"])
@@ -570,6 +569,7 @@ class Ralph:
                 current["feedback"] += f"\nThe last agent's notes: {outcome['notes']}"
                 continue
             current["summary"] = outcome["summary"]
+            current["notes"] += [outcome["notes"]] if outcome["notes"].strip() else []
             fixed = self.settle(outcome, current, item)
             if not changed:
                 if item.get("findings") and not fixed:  # it disputed all of them
@@ -659,9 +659,11 @@ class Ralph:
     def fix(self, title, feedback="", findings=()):
         """Build a follow-up fix. Returns the findings as settled, and why it was handed over, if it was."""
         number = self.state["fixes"] = self.state.get("fixes", 0) + 1
+        # In the body, so that reviewers and every later attempt know what the change is for.
+        reason = "\n\n".join(part for part in (feedback.strip(), describe(findings)) if part)
         return self.do_fix({
-            "id": f"fix-{number}", "title": title, "body": "Fix what is described below, and nothing else.", "fix": True,
-            "feedback": feedback, "findings": [dict(f) for f in findings]})
+            "id": f"fix-{number}", "title": title, "fix": True, "findings": [dict(f) for f in findings],
+            "body": f"The tickets of this spec are built. Fix what is described here, and nothing else:\n\n{reason}"})
 
     def do_fix(self, item):
         title, given = item["title"], {f["id"] for f in item["findings"]}

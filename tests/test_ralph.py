@@ -531,6 +531,7 @@ class Dependencies(Ralph):
         self.assertIn("half done", self.calls("build")[1]["prompt"])
         self.assertIn('    "left-pad": "1"', self.github["pr"]["body"])
         self.assertEqual(self.git("show", "HEAD:installed.txt", cwd=self.work), "left-pad@^1.2 @a/b")
+        self.assertNotIn("half done", self.github["pr"]["body"])  # that was for the next agent
         self.assertIn("Added `left-pad@^1.2`", self.github["pr"]["body"])
         self.assertIn("Dependencies: left-pad@^1.2, @a/b", self.git("log", "-1", "--format=%B", cwd=self.work))
 
@@ -575,6 +576,20 @@ class Finishing(Ralph):
         self.assertEqual(self.subjects(), ["First (#2)", "Fix failing CI, round 1"])
         self.assertIn("CI: passed", self.github["pr"]["body"])
         self.assertIn("came after that review", self.github["pr"]["body"])
+
+    def test_everyone_working_on_a_fix_knows_what_it_is_for(self):
+        self.issues({"2": {"title": "First"}}, ci=["fail", "pass"])
+        self.plan([], [{}, {}, {}, {}, {"findings": [finding("odd")]}, {}], [{"findings": [finding("lost update")]}, {}])
+        self.ralph()
+        self.assertEqual(self.subjects(), ["First (#2)", "Address cross-review findings, round 1", "Fix failing CI, round 1"])
+        # The standards reviewer judges the diff against the repo's rules only, and is not given the ticket.
+        builds = [c["prompt"] for c in self.calls("build")]
+        reviews = [c["prompt"] for c in self.calls("review") if "Ticket fix-" in c["prompt"]]
+        self.assertEqual((len(builds), len(reviews)), (4, 3))  # the CI fix took two attempts
+        for prompt in (builds[1], reviews[0]):
+            self.assertIn("lost update", prompt)
+        for prompt in builds[2:] + reviews[1:]:
+            self.assertIn("CI LOG for 55", prompt)
 
     def test_ci_gets_two_rounds(self):
         self.issues({"2": {"title": "First"}}, ci=["fail"])
