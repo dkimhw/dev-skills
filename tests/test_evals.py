@@ -23,6 +23,12 @@ class Evals(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-m", "unittest"], cwd=tmp, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_each_planted_problem_needs_its_own_finding(self):
+        planted = json.loads((HERE / "cases/pagination/case.json").read_text())["planted"]
+        only_errors = {"severity": "blocker", "location": "listing.py:18", "consequence": "a partial list is returned",
+                       "problem": "ConnectionError is swallowed", "evidence": "except ConnectionError: continue"}
+        self.assertEqual(run.score([only_errors], planted)[0], ["connection errors are swallowed"])
+
     def test_scoring(self):
         def finding(problem, severity="blocker"):
             return {"severity": severity, "location": "", "problem": problem, "consequence": "", "evidence": ""}

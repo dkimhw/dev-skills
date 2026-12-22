@@ -132,8 +132,8 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 ## Known problems and things to verify
 
-- **Codex's sandbox fails on this machine, and every shell command in a non-interactive Codex run fails with it**, even reading a file (`bwrap: loopback: Failed RTM_NEWADDR`). Cause: Ubuntu 24.04 denies all capabilities inside unprivileged user namespaces. `skills/setup/scripts/ubuntu_sandbox.sh` fixes it once a person runs it with `sudo`. Until then, a Codex reviewer in step 2 cannot run commands, so the diff goes in the prompt and the report says so.
-- **Claude Code's sandbox** has not been tested here. There is no system `bwrap` on the PATH.
+- **Codex's sandbox fails on a fresh Ubuntu 24.04**, and every shell command in a non-interactive run fails with it (`bwrap: loopback: Failed RTM_NEWADDR`). Ubuntu denies all capabilities inside unprivileged user namespaces. Fixed here on 2026-12-22 with `skills/setup/scripts/ubuntu_sandbox.sh`. Where it is not fixed, a Codex reviewer sees only the diff, and the report says so.
+- **Claude Code's sandbox does not work with the profile that fixes Codex's.** It creates a second namespace inside the first, which Ubuntu's strict profile blocks. Claude Code's docs give a looser profile for `bwrap`. Decide before step 3 whether to use that, or to run unattended builders in Codex only.
 - **No network in the sandbox** means a ticket that adds a dependency cannot install it. Planned handling: the script installs from the changed lockfile between iterations, or the ticket goes to `ready-for-human`.
 - **Built-in worktree commands**: Claude Code's are redirected to our location by a hook in the plugin. Codex's CLI has no documented setting for it, so start Codex inside a worktree made by our script.
 - **Worktrees sit outside the session's folder**, so either CLI may refuse to edit them until given access. Unattended runs must start the agent inside the worktree.

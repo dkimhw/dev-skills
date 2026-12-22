@@ -9,7 +9,7 @@ A different model has different blind spots. It gets the spec or diff and the re
 
 `dev:code-review` runs on every ticket. This runs less often: on a spec before it becomes tickets, and on a whole branch before its PR.
 
-The script is `scripts/cross_review.py` in this skill's folder. It picks the reviewer from `docs/agents/reviewers.md`, runs it read-only, and keeps count of rounds and findings. Other providers are used only with the consent recorded in that file; if the user wants to change that, they decide and the file is edited, for this repo only.
+The script is `scripts/cross_review.py` in this skill's folder. It picks the reviewer from `docs/agents/reviewers.md`, runs it read-only, and keeps count of rounds and findings. Other providers are used only with the consent recorded in that file; if the user wants to change that, they decide and the file is edited, for this repo only. It takes effect once it is on the base branch, so that a branch cannot grant itself permission.
 
 ## 1. Run it
 
@@ -25,6 +25,7 @@ python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subje
 
 - `--author` is `claude` or `codex`, and `--author-model` is the model that did the work: yours, if you did it. Use the short name for Claude, such as `opus`.
 - Leave out `--spec` for a diff only if there is none.
+- If the diff is over the size limit, leave out generated files with `--exclude <path>`.
 - It can take several minutes. Run it in the background if you can, or allow up to 30 minutes.
 - It needs network access and the CLI's login. From inside Codex, ask for approval to run it outside the sandbox.
 

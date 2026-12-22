@@ -54,6 +54,13 @@ def git(*args, check=True, cwd=None):
     return result.stdout if result.returncode == 0 else None
 
 
+def default_branch():
+    for name in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        if git("rev-parse", "--verify", "-q", name, check=False):
+            return name
+    return "HEAD"
+
+
 # --- choosing a reviewer ----------------------------------------------------
 
 
@@ -75,12 +82,18 @@ def family(model, cli):
     return model
 
 
-def choose(author, author_model, config):
+def agreed(config):
+    return bool(re.search(r"second provider for review: \*\*yes\*\*", config or "", re.I))
+
+
+def choose(author, author_model, config, base_config):
     """Return (cli, model or None for its default, kind, why)."""
     other = "codex" if author == "claude" else "claude"
-    consent = re.search(r"second provider for review: \*\*yes\*\*", config, re.I)
-    if not consent:
+    if not agreed(config):
         why = "this repo has not agreed to a second provider"
+    elif not agreed(base_config):
+        # Otherwise a branch could grant itself permission.
+        why = "the agreement to a second provider is not on the base branch yet"
     elif not logged_in(other):
         why = f"{other} is not installed or not logged in"
     else:
@@ -104,8 +117,11 @@ def choose(author, author_model, config):
 
 def run(command, prompt, cwd):
     """Run in its own process group, so a timeout also stops anything it started."""
-    process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    except OSError as error:
+        raise NotRun(f"could not start {command[0]}: {error.strerror}")
     try:
         out, err = process.communicate(prompt, timeout=TIMEOUT)
     except BaseException as error:
@@ -149,8 +165,10 @@ def ask_codex(prompt, model, cwd):
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
         header = re.search(r"^model: (.+)$", err, re.M)
+        if not header:
+            raise NotRun("codex did not say which model answered")
         try:
-            return json.loads(answer.read_text()), header.group(1).strip() if header else model or "unknown"
+            return json.loads(answer.read_text()), header.group(1).strip()
         except ValueError:
             raise NotRun("codex did not answer in the required format")
 
@@ -166,7 +184,7 @@ def codex_can_read():
     try:
         return subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, timeout=20,
                               stdin=subprocess.DEVNULL).returncode == 0
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -295,9 +313,9 @@ def fenced(title, text):
     return f"\n\n{title}, between the lines marked {marker}:\n\n{marker}\n{text}\n{marker}"
 
 
-def collect_diff(base, root):
+def collect_diff(base, root, exclude):
     start = git("merge-base", base, "HEAD").strip()
-    diff = git("diff", "--no-ext-diff", "--no-color", start, cwd=root)
+    diff = git("diff", "--no-ext-diff", "--no-color", start, "--", ".", *[f":(exclude){path}" for path in exclude], cwd=root)
     # Untracked files may be private, such as a stray .env, so they are named in the report, and left out of the diff and the reviewer's copy.
     untracked = git("ls-files", "--others", "--exclude-standard", cwd=root).splitlines()
     if not diff.strip():
@@ -329,15 +347,26 @@ def access(can_read):
 
 def start(args, subject, spec, root):
     path = ledger_path(subject)
+    with open(path.with_suffix(".running"), "w") as running:
+        try:
+            fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("another review of this is still running")
+        return one_round(args, subject, spec, root, path)
+
+
+def one_round(args, subject, spec, root, path):
     ledger = begin_round(path, subject, args.restart)
     notes, material = [], ""
     if args.command == "diff":
-        diff, untracked = collect_diff(args.base, root)
+        diff, untracked = collect_diff(args.base, root, args.exclude)
         if untracked:
             notes.append(f"not reviewed, because they are not in git (git add them to include them): {', '.join(untracked)}")
         if len(diff) > MAX_DIFF:
-            notes.append(f"the diff was cut from {len(diff)} to {MAX_DIFF} characters, so the end was not reviewed")
-            diff = diff[:MAX_DIFF]
+            raise Failure(f"the diff is {len(diff):,} characters, and the limit is {MAX_DIFF:,}. Leave out generated "
+                          "files with --exclude, or review it in parts from a later --base.")
+        if args.exclude:
+            notes.append(f"left out on request: {', '.join(args.exclude)}")
         material += fenced("The change", diff)
     if spec:
         material += fenced("The spec", spec)
@@ -347,7 +376,8 @@ def start(args, subject, spec, root):
     config = root / "docs/agents/reviewers.md"
     names = ["diff"] if args.command == "diff" else SPEC_REVIEWS
     try:
-        reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "")
+        reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "",
+                          git("show", f"{args.base or default_branch()}:docs/agents/reviewers.md", check=False))
     except NotRun as error:
         reason = str(error)
         return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}
@@ -359,7 +389,9 @@ def start(args, subject, spec, root):
     prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access(can_read) + settled_text(ledger) + material for n in names]
     with tempfile.TemporaryDirectory(prefix="cross-review-") as folder, ThreadPoolExecutor() as pool:
         copy = copy_tracked(root, folder)
-        results = list(pool.map(lambda n, p: review(n, p, reviewer, args.author_model, copy), names, prompts))
+        results = list(pool.map(
+            lambda n, p: {"review": n, "status": "not run", "reason": "it needs to read the repository, and could not"}
+            if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy), names, prompts))
     done = [r for r in results if r["status"] == "reviewed"]
     if done:  # a round in which nobody answered does not count
         with locked(path):
@@ -378,7 +410,10 @@ def main():
     for name in ("diff", "spec"):
         p = commands.add_parser(name)
         if name == "diff":
-            p.add_argument("--base", required=True, help="review the changes since here")
+            p.add_argument("--exclude", action="append", default=[], metavar="PATH",
+                           help="leave out a generated file, such as a lockfile; repeatable")
+        p.add_argument("--base", required=name == "diff",
+                       help="review the changes since here; consent is also read from here (spec: the default branch)")
         p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
         p.add_argument("--author", choices=["claude", "codex"], required=True, help="the CLI that did the work")
         p.add_argument("--author-model", required=True, help="the model that did the work, such as opus")

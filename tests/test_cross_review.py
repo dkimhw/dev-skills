@@ -1,6 +1,7 @@
 """Runs cross_review.py with fake `claude` and `codex` commands. No model is called."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,8 @@ if cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
 else:
-    print("--------\nmodel: gpt-x\n--------", file=sys.stderr)
+    if "NO_HEADER" not in os.environ:
+        print("--------\nmodel: gpt-x\n--------", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 '''
 
@@ -127,6 +129,26 @@ class Choosing(CrossReview):
         report = self.diff(code=3)
         self.assertEqual(report["results"][0]["status"], "not run")
         self.assertEqual(self.calls(), [])
+
+    def test_a_branch_cannot_grant_itself_permission(self):
+        self.git("checkout", "-q", "main")
+        self.configure("no")
+        self.git("commit", "-qam", "no")
+        self.git("checkout", "-qb", "sneaky")
+        self.configure("yes")
+        self.git("commit", "-qam", "yes")
+        report = self.diff()
+        self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+        self.assertIn("not on the base branch", report["why"])
+
+    def test_missing_cli_is_not_run(self):
+        self.configure("no")
+        (self.tmp / "bin/claude").unlink()
+        # git and python must stay reachable, but a real claude must not be.
+        for tool in ("git", "python3"):
+            (self.tmp / "bin" / tool).symlink_to(shutil.which(tool))
+        report = self.diff(code=3, PATH=str(self.tmp / "bin"))
+        self.assertIn("could not start claude", report["results"][0]["reason"])
 
     def test_logged_out_provider_falls_back_to_another_model(self):
         report = self.diff(model="sonnet", LOGGED_IN="claude")
@@ -221,6 +243,23 @@ class Running(CrossReview):
         self.assertIn("could not read the repository", " ".join(report["notes"]))
         self.assertIn("You cannot run commands", self.calls()[0]["prompt"])
 
+    def test_codebase_fit_is_not_run_without_the_code(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        result = self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model",
+                             "opus", SANDBOX="0")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual([r["status"] for r in json.loads(result.stdout)["results"]], ["reviewed", "not run", "reviewed"])
+
+    def test_unnamed_model_is_not_run(self):
+        self.assertIn("which model", self.diff(code=3, NO_HEADER="1")["results"][0]["reason"])
+
+    def test_oversized_diff_is_refused_unless_generated_files_are_left_out(self):
+        (self.repo / "big.lock").write_text("x\n" * 300_000)
+        self.git("add", "-A")
+        self.assertIn("the limit is", self.diff(code=1))
+        self.assertIn("big.lock", " ".join(self.diff("--exclude", "big.lock")["notes"]))
+        self.assertNotIn("big.lock", self.calls()[0]["prompt"])
+
     def test_nothing_to_review_and_bad_reference_stop_early(self):
         self.git("checkout", "-q", "main")
         self.assertIn("nothing tracked has changed", self.diff(code=1))
@@ -296,6 +335,7 @@ class Settling(CrossReview):
         while not self.calls():
             time.sleep(0.05)
         self.settle("F1", "rejected", "--note", "user says no", "--user-decided")
+        self.assertIn("still running", self.diff(code=1))
         self.assertEqual(running.wait(), 0)
         status = json.loads(self.script("status").stdout)
         self.assertEqual([f["id"] for f in status["settled"]], ["F1"])

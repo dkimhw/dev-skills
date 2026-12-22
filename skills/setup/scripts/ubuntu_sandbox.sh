@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Let the Claude Code and Codex sandboxes work on Ubuntu 24.04 and later.
+# Let the Codex sandbox work on Ubuntu 24.04 and later.
 #
 #   sudo bash ubuntu_sandbox.sh          install
 #   sudo bash ubuntu_sandbox.sh undo     remove the profile again
 #
 # Why it is needed: Ubuntu puts every program that creates an unprivileged user
-# namespace into an AppArmor profile that denies all capabilities. bwrap, which both
-# sandboxes use, then fails with "loopback: Failed RTM_NEWADDR".
+# namespace into an AppArmor profile that denies all capabilities. bwrap, which the
+# sandbox uses, then fails with "loopback: Failed RTM_NEWADDR".
 #
 # What it changes: installs bubblewrap and socat, and turns on the profile Ubuntu
 # ships for /usr/bin/bwrap. That lets bwrap set a sandbox up, while programs started
 # inside still get no capabilities. The restriction stays on for everything else.
+#
+# This is not enough for Claude Code. Its sandbox creates a second namespace inside the
+# first, which this profile blocks ("apply-seccomp: ... nested userns is
+# capability-restricted"). Claude Code's docs give a looser profile that allows it:
+# https://code.claude.com/docs/en/sandbox-troubleshooting
 set -euo pipefail
 
 profile=/etc/apparmor.d/bwrap-userns-restrict
@@ -24,6 +29,11 @@ install)
     echo "This machine does not have the restriction this script works around. Nothing changed." >&2
     exit 1
   fi
+  # Confirm that this is the cause, as the user whose sandbox fails.
+  if runuser -u "${SUDO_USER:-nobody}" -- unshare --user --map-root-user true 2>/dev/null; then
+    echo "Unprivileged namespaces work for ${SUDO_USER:-nobody}, so something else is wrong. Nothing changed." >&2
+    exit 1
+  fi
   # Folders make grep return an error even when it finds something, hence "|| true".
   other=$(grep -lsE -d skip '^[[:space:]]*(profile .*)?/usr/bin/bwrap' /etc/apparmor.d/* || true)
   if [ -e "$profile" ]; then
@@ -32,7 +42,8 @@ install)
     echo "Another profile already covers bwrap: $other. Nothing changed." >&2
     exit 1
   fi
-  apt-get install -y bubblewrap socat
+  # Without these, apt may open a dialog or restart unrelated services.
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y bubblewrap socat
   if [ ! -e "$profile" ]; then
     # Take the one file from the package. Installing the package would add profiles for other programs.
     work=$(mktemp -d)
@@ -51,7 +62,9 @@ undo)
     exit 1
   fi
   if [ -e "$profile" ]; then
-    apparmor_parser -R "$profile" || true
+    if grep -q '^bwrap ' /sys/kernel/security/apparmor/profiles; then
+      apparmor_parser -R "$profile"  # stops here if it fails, with the file still in place
+    fi
     rm "$profile"
   fi
   echo "Profile removed. The bubblewrap and socat packages are still installed;"

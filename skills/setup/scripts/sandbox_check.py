@@ -20,10 +20,12 @@ from pathlib import Path
 CLAUDE_SETTINGS = {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                                "autoAllowBashIfSandboxed": True}}
 
-PROBE = """import pathlib, socket, urllib.request
+PROBE = """import pathlib, socket, urllib.error, urllib.request
 def attempt(action):
     try:
         action()
+        return "allowed"
+    except urllib.error.HTTPError:  # an answer, even an error page, means it got out
         return "allowed"
     except OSError:
         return "blocked"
@@ -39,7 +41,8 @@ pathlib.Path("result").write_text(" ".join((home, network, outside, reading)))
 def commands(cli):
     if cli == "codex":
         return ["codex", "sandbox", "-c", 'sandbox_mode="workspace-write"', "--", "python3", "probe.py"]
-    return ["claude", "-p", "Run exactly this command once with Bash, then stop: python3 probe.py",
+    return ["claude", "-p", "Run exactly this command once with Bash: python3 probe.py\n"
+            "Then reply with one line: its exact error output, or ok.",
             "--model", "haiku", "--safe-mode", "--strict-mcp-config", "--tools", "Bash",
             "--permission-mode", "dontAsk", "--no-session-persistence", "--settings", json.dumps(CLAUDE_SETTINGS)]
 
@@ -67,7 +70,9 @@ def check(cli):
         try:
             run = subprocess.run(commands(cli), cwd=work, capture_output=True, text=True, timeout=90,
                                  stdin=subprocess.DEVNULL)
-            output = (run.stderr.strip() or run.stdout.strip()).splitlines()
+            # Claude Code reports the command's error in its answer; stderr holds only notices.
+            said_first, said_second = (run.stdout, run.stderr) if cli == "claude" else (run.stderr, run.stdout)
+            output = [line for line in (said_first.strip() or said_second.strip()).splitlines() if line.strip()]
         except subprocess.TimeoutExpired:
             output = ["no answer after 90 seconds"]
         finally:
