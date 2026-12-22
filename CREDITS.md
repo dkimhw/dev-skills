@@ -19,3 +19,8 @@ Every adapted file has been changed from the original.
 | `research` | mattpocock/skills `research` | 1.2.3 |
 | `prototype` | mattpocock/skills `prototype` | 1.2.3 |
 | `diagnose` | mattpocock/skills `diagnosing-bugs` | 1.2.3 |
+| `spec` | mattpocock/skills `to-spec` | 1.2.3 |
+| `tickets` | mattpocock/skills `to-tickets` | 1.2.3 |
+| `code-review` | mattpocock/skills `code-review` | 1.2.3 |
+| `implement` | mattpocock/skills `implement` | 1.2.3 |
+| `start` | mattpocock/skills `ask-matt` | 1.2.3 |
