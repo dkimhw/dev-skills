@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "WorktreeCreate": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/worktree/scripts/worktree.py\" hook-create", "timeout": 600 }] }
+    ],
+    "WorktreeRemove": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/worktree/scripts/worktree.py\" hook-remove", "timeout": 60 }] }
+    ]
+  }
+}

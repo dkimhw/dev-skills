@@ -42,6 +42,13 @@ class Manifests(unittest.TestCase):
         for path in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
             self.assertEqual([p["name"] for p in load(path)["plugins"]], ["dev"], path)
 
+    def test_claude_worktree_hooks_run_a_script_that_exists(self):
+        hooks = load(load(".claude-plugin/plugin.json")["hooks"])["hooks"]
+        self.assertEqual(set(hooks), {"WorktreeCreate", "WorktreeRemove"})
+        for event in hooks.values():
+            path = re.search(r"\$\{CLAUDE_PLUGIN_ROOT\}/([^\"]+)", event[0]["hooks"][0]["command"]).group(1)
+            self.assertTrue((ROOT / path).exists(), path)
+
 
 class Skills(unittest.TestCase):
     def test_there_are_skills(self):

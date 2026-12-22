@@ -12,3 +12,5 @@ Every adapted file has been changed from the original.
 | Skill | Adapted from | Version |
 |---|---|---|
 | `tdd` | mattpocock/skills `tdd` | 1.2.3 |
+| `worktree` | New | |
+| `setup` | mattpocock/skills `setup-matt-pocock-skills` | 1.2.3 |
