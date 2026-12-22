@@ -110,8 +110,9 @@ class Sandbox(unittest.TestCase):
         self.assertEqual((code, "bwrap: nope" in out), (1, True))
 
     def test_a_working_sandbox_passes(self):
-        code, out = self.check("printf 'blocked blocked blocked blocked' > result")
-        self.assertEqual((code, out[:2]), (0, "ok"))
+        for writing in ("blocked", "allowed"):  # allowed: into a stand-in, since nothing reached the real home folder
+            code, out = self.check(f"printf '{writing} blocked blocked blocked' > result")
+            self.assertEqual((code, out[:2]), (0, "ok"))
 
     def test_a_readable_home_folder_is_caught(self):
         code, out = self.check("printf 'blocked blocked blocked allowed' > result")
@@ -217,9 +218,21 @@ class UbuntuFix(unittest.TestCase):
         self.assertFalse(self.profile.exists())
         self.assertNotIn("bwrap", self.loaded.read_text())
 
+    def test_switches_between_the_variants(self):
+        for args, expected in ((("claude",), "flags=(unconfined)"), ((), "shipped"), ((), "shipped"), (("claude",), "flags=(unconfined)")):
+            result = self.fix(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = self.profile.read_text()
+            self.assertIn(expected, text)
+            self.assertEqual(("shipped" in text, text.count("# Installed by")), (expected == "shipped", 1))
+        self.assertEqual(self.log.read_text().count("apparmor_parser -R"), 2)  # unloaded before each switch
+        self.assertEqual(self.fix("undo").returncode, 0)
+        self.assertFalse(self.profile.exists())
+
     def test_changes_nothing_unless_the_cause_is_confirmed(self):
         for confined in ("", "unconfined"):
             self.assertEqual(self.fix(CONFINED=confined).returncode, 1)
+        self.assertEqual(self.fix("claude", CONFINED="").returncode, 1)
         self.assertNotIn("apt-get", self.log.read_text())
         self.assertFalse(self.profile.exists())
 

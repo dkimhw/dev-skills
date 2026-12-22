@@ -99,7 +99,8 @@ def check(cli):
             return False, output[-1] if output else "the probe did not run"
         if said[3:] == ["allowed"]:
             return False, "NOT CONTAINED: a sandboxed command could read the home folder"
-        if said != (["allowed"] if cli == "checks" and said[0] == "allowed" else ["blocked"]) + ["blocked"] * 3:
+        # A write may seem to work inside, into an empty stand-in for the home folder. Whether it got out was checked above.
+        if said[0] not in ("allowed", "blocked") or said[1:] != ["blocked"] * 3:
             return False, f"unclear result: {' '.join(said)}"
         return True, "workspace writable; home folder and network out of reach"
 
