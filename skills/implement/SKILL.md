@@ -33,7 +33,7 @@ Small unknowns, such as a message's wording, are not a reason to send back. Choo
 
 ## 2. Workspace
 
-1. Get the worktree with `dev:worktree`, and work there for the rest of this skill.
+1. Get the worktree with `dev:worktree`, and work there for the rest of this skill. If this session is not allowed to, stop and pass on what `dev:worktree` says to do; the main checkout stays as it is.
 2. Run every command in `checks` from `factory.json` before changing anything.
 
 If a check fails, the problem was there before you. Stop, show the failure and ask. Continue only if the ticket is about that failure, or the user says to go ahead; then record what was already failing so it isn't mistaken for yours.

@@ -1,6 +1,6 @@
 # Dev skills: design
 
-Status: agreed 2026-12-22, not yet built. Terms are defined in [CONTEXT.md](../CONTEXT.md).
+Status: agreed 2026-12-22. Step 1 is built; steps 2 to 4 are not. Terms are defined in [CONTEXT.md](../CONTEXT.md).
 
 A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code or Codex can drive, and each can call the other as a reviewer.
 
@@ -132,10 +132,11 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 ## Known problems and things to verify
 
-- **Codex's sandbox fails on this machine** (`bwrap: loopback: Failed RTM_NEWADDR`). Likely cause: Ubuntu 24.04's limit on unprivileged user namespaces. Needs a one-time `sudo` fix before step 3. It may also stop Codex reviewers running commands in step 2; if so, the diff goes in the prompt and the report says so.
+- **Codex's sandbox fails on this machine, and every shell command in a non-interactive Codex run fails with it**, even reading a file (`bwrap: loopback: Failed RTM_NEWADDR`). Likely cause: Ubuntu 24.04's limit on unprivileged user namespaces. Needs a one-time `sudo` fix before step 3. Until then, a Codex reviewer in step 2 cannot run commands, so the diff goes in the prompt and the report says so.
 - **Claude Code's sandbox** has not been tested here. There is no system `bwrap` on the PATH.
 - **No network in the sandbox** means a ticket that adds a dependency cannot install it. Planned handling: the script installs from the changed lockfile between iterations, or the ticket goes to `ready-for-human`.
-- **Built-in worktree commands** in either CLI may ignore our location. Check whether they can be redirected.
+- **Built-in worktree commands**: Claude Code's are redirected to our location by a hook in the plugin. Codex's CLI has no documented setting for it, so start Codex inside a worktree made by our script.
+- **Worktrees sit outside the session's folder**, so either CLI may refuse to edit them until given access. Unattended runs must start the agent inside the worktree.
 
 ## Not included
 

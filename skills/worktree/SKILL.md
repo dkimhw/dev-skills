@@ -20,6 +20,13 @@ It prints the path. Work there from then on: use that path as the working direct
 - It starts from the remote's default branch. Pass `--base <ref>` to build on something else, such as a spec's branch.
 - If setup fails, the worktree is kept and the command exits with an error. Show the error, fix the cause, and run `create` again. Do not start building in a worktree whose setup failed.
 
+### If you cannot work there
+
+The worktree is outside the folder this session started in, so the CLI may refuse to read or edit it. Stop and tell the user; do not build in the main checkout instead, because that switches the branch under whatever they have open. Offer these:
+
+- **Claude Code**: `/add-dir <path>` for this session, or start with `claude --add-dir ../<repo>-worktrees`. To allow it every time, add `../<repo>-worktrees` to `permissions.additionalDirectories` in the settings.
+- **Codex**: start with `codex -C <path>`, or `--add-dir <path>`.
+
 ## List
 
 `list` shows every worktree of the repo, including ones made by other tools. `merged` is one of:

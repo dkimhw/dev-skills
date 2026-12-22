@@ -26,6 +26,8 @@ Show the user, in one message, the tool report and your proposed answers. Ask on
 4. **Second provider**: only if both `claude` and `codex` are logged in. Ask whether this repo's code and specs may be sent to the other provider for review. Without a clear yes, the answer is no.
 5. **Which file to create**, `AGENTS.md` or `CLAUDE.md`, only if neither exists.
 
+6. **Worktree access**: in Claude Code, offer to add `../<repo>-worktrees` to `permissions.additionalDirectories` in `.claude/settings.local.json`, so that sessions can work there without asking each time. This widens what sessions may edit, so do it only on a clear yes.
+
 Wait for the answers.
 
 ## 3. Write
