@@ -99,20 +99,22 @@ elif verb == ["pr", "list"]:
     print(json.dumps([db["pr"]] if db.get("pr") else []))
 elif verb == ["pr", "create"]:
     assert "--draft" in args
-    db["pr"] = {"number": 7, "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "base": option("--base")}
+    db["pr"] = {"number": 7, "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
     print(db["pr"]["url"])
 elif verb == ["pr", "edit"]:
     db["pr"]["body"] = sys.stdin.read()
 elif verb == ["pr", "view"]:
-    print(json.dumps({"headRefOid": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()}))
-elif verb == ["pr", "checks"]:
-    results = db.get("ci", [])
+    results, checks = db.get("ci", []), []
     if results == ["error"]:
         sys.exit("HTTP 502")
-    if not results:
-        sys.exit("no checks reported")
-    now = results.pop(0) if len(results) > 1 else results[0]
-    print(json.dumps([{"name": "test", "bucket": now, "link": "https://github.com/o/r/actions/runs/55/job/1"}]))
+    if results:
+        now = results.pop(0) if len(results) > 1 else results[0]
+        checks = [{"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "2", "detailsUrl": "https://github.com/o/r/actions/runs/55/job/1",
+                   "status": "IN_PROGRESS" if now == "pending" else "COMPLETED", "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}.get(now, "")},
+                  {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                  {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"}]
+    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    print(json.dumps({"headRefOid": head, "statusCheckRollup": checks}))
 elif verb == ["run", "view"]:
     print("CI LOG for", args[2])
 path.write_text(json.dumps(db))
@@ -325,7 +327,7 @@ class Loop(Ralph):
         self.ralph()
         self.assertEqual(self.subjects(), ["First (#3)", "Second (#2)"])
         pr = self.github["pr"]
-        self.assertEqual(pr["base"], "main")
+        self.assertEqual(pr["baseRefName"], "main")
         for text in ("Closes #2", "Closes #3", "Closes #1", "Built by gpt-x", "Cross-provider review by claude-opus-5", "Nothing."):
             self.assertIn(text, pr["body"])
         self.assertEqual(self.git("rev-parse", "1-the-spec", cwd=self.tmp / "origin"), self.git("rev-parse", "HEAD", cwd=self.work))
@@ -367,6 +369,12 @@ class Loop(Ralph):
                 self.assertEqual(self.subjects()[-1], "First (#2)")
                 self.git("worktree", "remove", "--force", str(self.work))
                 self.git("branch", "-D", "1-the-spec")
+
+    def test_a_slow_review_uses_the_attempt_and_not_the_next_ones_time(self):
+        self.config(limits={"iterationMinutes": 0.1}, commit=True)
+        self.plan(review=[{"do": "hang"}] * 4 + [{}])
+        self.assertIn("ran out of time during review", self.ralph("--ticket", "2"))
+        self.assertEqual(self.subjects(), ["First (#2)"])
 
     def test_a_cli_that_does_not_work_stops_the_run_and_blames_no_ticket(self):
         self.plan([{"do": "crash"}])
@@ -466,11 +474,14 @@ class Dependencies(Ralph):
     def test_installs_outside_the_agent_and_lists_it(self):
         (self.repo / ".gitignore").write_text(".env*\n")
         self.git("add", ".gitignore")
-        self.config(dependencies=self.INSTALL, worktree={"setup": "echo KEY > .env"}, commit=True)
+        self.config(dependencies=self.INSTALL, commit=True, worktree={
+            "setup": "echo KEY > .env; mkdir -p node_modules/x; echo KEY > node_modules/x/.npmrc; echo node_modules >> .git-skip"})
+        (self.repo / ".git/info/exclude").write_text("node_modules\n.git-skip\n")
         self.ralph()
         install = next(c for c in self.lines("contained") if "installed.txt" in c["command"])
         self.assertIn("--share-net", install["args"])
         self.assertIn(str(self.work / ".env"), install["args"])
+        self.assertIn(str(self.work / "node_modules/x/.npmrc"), install["args"])
         self.assertNotIn("gh-secret", json.dumps(install["env"]))
         self.assertFalse([c for c in self.lines("contained") if c["command"] == "true" and "--share-net" in c["args"]])
         self.assertIn("half done", self.calls("build")[1]["prompt"])
@@ -528,6 +539,46 @@ class Finishing(Ralph):
         self.assertIn("CI failed: test", self.github["pr"]["body"])
         self.ralph(code=2)
         self.assertEqual(len(self.subjects()), 3)  # not two more
+
+    def test_a_blocker_disputed_in_a_follow_up_fix_is_reported(self):
+        self.issues({"2": {"title": "First"}}, ci=["fail", "pass"])
+        self.plan([{}, {}, {"write": {"b.py": "x"}, "outcome": {"disputes": [{"id": "F1", "evidence": "tested"}]}}],
+                  [{}, {}, {"findings": [finding("data loss", "blocker")]}, {}])
+        self.ralph(code=2)
+        self.assertIn("escalated blocker", self.github["pr"]["body"])
+        self.assertIn("data loss", self.github["pr"]["body"])
+
+    def test_new_findings_never_reuse_the_id_of_a_cross_review_finding(self):
+        self.plan([{}, {}, {"outcome": {"disputes": [{"id": "F3", "evidence": "tested"}]}}],
+                  [{}, {}, {"findings": [finding("new one")]}, {}],
+                  [{"findings": [finding("tiny", "minor"), finding("real")]}, {}])
+        self.ralph()
+        self.assertIn("F3 (should-fix)", self.calls("build")[2]["prompt"])
+        self.assertIn("The builder rejected: new one", self.github["pr"]["body"])
+        self.assertNotIn("rejected: real", self.github["pr"]["body"])
+
+    def test_an_interrupted_ci_fix_is_continued(self):
+        self.issues({"2": {"title": "First"}}, ci=["fail", "pass"])
+        self.plan([{}, {"do": "crash"}])
+        self.assertIn("codex failed twice", self.ralph(code=1))
+        self.plan()
+        self.ralph()
+        self.assertIn("CI LOG for 55", self.calls("build")[0]["prompt"])
+        self.assertEqual(self.subjects(), ["First (#2)", "Fix failing CI, round 1"])
+        self.assertEqual(self.calls("cross"), [])
+
+    def test_a_pull_request_in_use_is_left_alone(self):
+        for change in ({"isDraft": False}, {"baseRefName": "other"}):
+            pr = {"number": 7, "url": "u", "body": "theirs", "isDraft": True, "baseRefName": "main", **change}
+            self.issues({"2": {"title": "First"}}, pr=pr)
+            self.assertIn("Nothing was pushed", self.ralph(code=1))
+            self.assertEqual(self.github["pr"]["body"], "theirs")
+        self.assertEqual(self.git("branch", "--list", "1-*", cwd=self.tmp / "origin"), "")
+
+    def test_lockfiles_are_reviewed_unless_that_is_too_much(self):
+        self.plan([{"write": {"yarn.lock": "small"}}])
+        self.ralph()
+        self.assertIn("yarn.lock", self.calls("cross")[0]["prompt"])
 
     def test_ci_that_cannot_be_read_is_not_taken_for_none(self):
         self.issues({"2": {"title": "First"}}, ci=["error"])

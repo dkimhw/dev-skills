@@ -33,6 +33,7 @@ CONFIG = "docs/agents/factory.json"
 LIMITS = {"attemptsPerTicket": 3, "ciFixRounds": 2, "noOutputMinutes": 10, "iterationMinutes": 60, "iterationsPerTicket": 2}
 POLL = float(os.environ.get("DEV_RALPH_POLL", 20))  # seconds between looks at CI
 MAX_INSTALLS = 3
+REVIEW_SECONDS = cross_review.TIMEOUT
 NO_CI = "not run: the pull request has no checks"
 PROTECTED = re.compile(r"(\.github|docs/agents)/|\.gitmodules$")
 PACKAGE = re.compile(r"(@[\w.-]+/)?[A-Za-z0-9][\w.-]*(\[[\w,-]+\])?((@|==|[~^<>=!]=?)[\w.*^~<>=-]+)?")
@@ -153,6 +154,21 @@ def review_prompts():
     return quoted["Both prompts start with"], quoted["Standards"], quoted["Spec"]
 
 
+def latest_checks(rollup):
+    """GitHub's check runs and commit statuses in one form, with only the last run of each."""
+    found = {}
+    for check in sorted(rollup, key=lambda c: c.get("startedAt") or ""):
+        if check.get("__typename") == "StatusContext":
+            name, link = check["context"], check.get("targetUrl")
+            bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending"}.get(check["state"], "fail")
+        else:
+            name, link = check["name"], check.get("detailsUrl")
+            bucket = "pending" if check["status"] != "COMPLETED" else \
+                "pass" if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "fail"
+        found[check.get("workflowName"), name] = {"name": name, "bucket": bucket, "link": link}
+    return list(found.values())
+
+
 def describe(findings):
     return "\n\n".join(f"{f['id']} ({f['severity']}) {f['location']}\n{f['problem']}\n{f['consequence']}\n"
                        f"Evidence: {f['evidence']}" for f in findings)
@@ -166,11 +182,14 @@ class Ralph:
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.load()
+        self.iterations, self.handed = 0, set()
+        self.deadline = float("inf")
+
+    def load(self):
         path = self.folder / "state.json"
         self.state = json.loads(path.read_text()) if path.exists() else {
             "tickets": {}, "current": None, "model": None, "finish": {}}
-        self.iterations, self.handed = 0, set()
-        self.deadline = float("inf")
 
     def save(self):
         temporary = self.folder / "state.tmp"
@@ -407,7 +426,7 @@ class Ralph:
             full = {n: "\n\n".join([common, intro, p]) + cross_review.access(True) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
             reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
-            cross_review.TIMEOUT = min(cross_review.TIMEOUT, max(60, self.left()))
+            cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
             with cross_review.ThreadPoolExecutor() as pool:
                 results = list(pool.map(lambda n: cross_review.review(n, full[n], reviewer, "", copy), full))
         for result in results:
@@ -448,10 +467,11 @@ class Ralph:
             raise HandOver(f"It kept asking for packages, most recently {listed}.")
         say(f"  Installing {', '.join(wanted)}")
         # The package's code runs with network access, so it must find no credentials, ignored by git or not.
-        masked = [Path(folder, name) for folder, names, files in os.walk(self.work) if not
-                  any(part in (".git", "node_modules", ".venv") for part in Path(folder).relative_to(self.work).parts)
-                  for name in files if SECRET_FILE.search(name)]
-        good, output = self.contained(self.install.replace("{packages}", containment.quoted(wanted)), True, masked)
+        # Where a link leads is hidden, since a link itself cannot be covered.
+        masked = {Path(folder, name).resolve() for folder, _, files in os.walk(self.work)
+                  for name in files if SECRET_FILE.search(name) and Path(folder, name).exists()}
+        good, output = self.contained(self.install.replace("{packages}", containment.quoted(wanted)), True, sorted(masked),
+                                      limit=self.left())
         self.guard()
         if not good:
             raise HandOver(f"It needs {listed}, and installing failed:\n\n```\n{tail(output, 1500)}\n```")
@@ -480,7 +500,7 @@ class Ralph:
         if not current or current["id"] != item["id"]:
             current = self.state["current"] = {
                 "id": item["id"], "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "",
-                "feedback": item.get("feedback", ""), "ledger": {"rounds": 0, "findings": item.get("findings", [])}}
+                "item": item if item.get("fix") else None, "feedback": item.get("feedback", ""), "ledger": {"rounds": 0, "findings": [dict(f) for f in item.get("findings", [])]}}
         ledger, allowed, broken = current["ledger"], self.limits["attemptsPerTicket"], 0
 
         def failed(why, detail=""):
@@ -541,8 +561,11 @@ class Ralph:
             say("  Reviewing")
             try:
                 results = self.code_review(item, ledger)
-            except Stop:  # not the ticket's fault
-                current["attempts"] -= 1
+            except (Stop, cross_review.Failure):
+                if self.left() <= 1:
+                    failed("The attempt ran out of time during review.")
+                    continue
+                current["attempts"] -= 1  # not the ticket's fault
                 raise
             cross_review.record(ledger, results)
             for finding in ledger["findings"]:
@@ -607,19 +630,27 @@ class Ralph:
     def fix(self, title, feedback="", findings=()):
         """Build a follow-up fix. Returns the findings as settled, and why it was handed over, if it was."""
         number = self.state["fixes"] = self.state.get("fixes", 0) + 1
-        item = {"id": f"fix-{number}", "title": title, "body": "Fix what is described below, and nothing else.", "fix": True,
-                "feedback": feedback, "findings": [dict(f) for f in findings]}
+        return self.do_fix({
+            "id": f"fix-{number}", "title": title, "body": "Fix what is described below, and nothing else.", "fix": True,
+            "feedback": feedback, "findings": [dict(f) for f in findings]})
+
+    def do_fix(self, item):
+        title, given = item["title"], {f["id"] for f in item["findings"]}
         say(title)
         reason = None
         try:
             if self.build(item):
                 self.commit(title, self.state["current"])
+                if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
+                    self.state["finish"]["head"] = self.head()
         except HandOver as error:
             reason = str(error)
             branch = self.set_aside(item["id"])
             reason += f"\nThe unfinished fix is on the local branch `{branch}`." if branch else ""
         current = self.state["current"]
-        self.state["finish"].setdefault("fixes", []).append(self.keep(current, title=title, reason=reason))
+        kept = self.keep(current, title=title, reason=reason)
+        kept["findings"] = [f for f in kept["findings"] if f["id"] not in given]  # those are reported by the cross-review
+        self.state["finish"].setdefault("fixes", []).append(kept)
         self.close_current()
         return {f["id"]: f for f in current["ledger"]["findings"]}, reason
 
@@ -645,6 +676,8 @@ class Ralph:
     def run(self):
         self.prepare()
         self.deliver()
+        if (self.state["current"] or {}).get("item"):
+            self.do_fix(self.state["current"]["item"])
         tickets = self.tracker.tickets()
         if not tickets:
             raise Stop("this spec has no tickets. Cut it up with dev:tickets first")
@@ -690,7 +723,8 @@ class Ralph:
         text = self.spec + "".join(f"\n\n---\n\nTicket {t['id']}: {t['title']}\n\n{t['body']}" for t in tickets if t["id"] in done)
         if waiting:
             text += "\n\n---\n\nNot built yet, so not missing from this change: " + ", ".join(t["title"] for t, _ in waiting)
-        excluded = [part for name in self.changed_files() if Path(name).name in LOCKFILES for part in ("--exclude", name)]
+        lockfiles = [part for name in self.changed_files() if Path(name).name in LOCKFILES for part in ("--exclude", name)]
+        excluded = []
         review = self.state["finish"]["review"] = {"rounds": 0, "reason": None, "findings": []}
 
         def call(*args):
@@ -708,8 +742,12 @@ class Ralph:
             spec.flush()
             for number in range(1, cross_review.MAX_ROUNDS + 1):
                 say(f"Cross-review, round {number}")
-                report = call("diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
-                              self.state["model"] or "unknown", *excluded, *(["--restart"] if number == 1 else []))
+                command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
+                           self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
+                report = call(*command, *excluded)
+                if "the limit is" in report.get("error", "") and lockfiles and not excluded:
+                    excluded = lockfiles  # too big with them; the report says they were left out
+                    report = call(*command, *excluded)
                 result = report.get("results", [{"status": "not run", "reason": report.get("error")}])[0]
                 if result["status"] != "reviewed":
                     review["reason"] = result["reason"]
@@ -766,10 +804,15 @@ class Ralph:
 
     def publish(self, tickets, waiting):
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+        target = self.base.removeprefix("origin/")
+        found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "open", "--json",
+                                   "number,body,url,isDraft,baseRefName"))
+        if found and (len(found) > 1 or not found[0]["isDraft"] or found[0]["baseRefName"] != target):
+            raise Stop(f"{found[0]['url']} is not a draft into {target}, so someone is using it. Nothing was pushed. "
+                       "Turn it back into a draft, or push the branch yourself")
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.description(tickets, waiting)[:60000]}\n{end}"
-        found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "open", "--json", "number,body,url"))
         if found:
             body = found[0]["body"].replace("\r\n", "\n")
             old = re.compile(re.escape(start) + ".*?" + re.escape(end), re.S)
@@ -777,7 +820,7 @@ class Ralph:
             self.gh("pr", "edit", str(found[0]["number"]), "--body-file", "-", text=body)
             number, url = found[0]["number"], found[0]["url"]
         else:
-            url = self.gh("pr", "create", "--draft", "--base", self.base.removeprefix("origin/"), "--head", self.branch,
+            url = self.gh("pr", "create", "--draft", "--base", target, "--head", self.branch,
                           "--title", self.spec_title, "--body-file", "-", text=text).strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[1])
         self.state["finish"]["url"] = url
@@ -791,20 +834,18 @@ class Ralph:
         expected = (self.work / ".github/workflows").is_dir()
         empty = errors = 0
         while time.monotonic() < deadline:
-            asked = subprocess.run(["gh", "pr", "checks", str(number), "--json", "name,bucket,link"], cwd=self.work,
-                                   capture_output=True, text=True, timeout=180)
-            try:
-                seen = json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid"))["headRefOid"] == self.head()
-                checks = [] if "no checks reported" in asked.stderr else json.loads(asked.stdout)
+            try:  # in one request, so the checks belong to that commit
+                answer = json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid,statusCheckRollup"))
+                seen, checks = answer["headRefOid"] == self.head(), latest_checks(answer["statusCheckRollup"] or [])
                 errors = 0
-            except (Stop, ValueError):  # GitHub did not answer, which is not the same as having no checks
+            except (Stop, ValueError, subprocess.TimeoutExpired):  # GitHub did not answer, which is not the same as having no checks
                 errors += 1
                 if errors > 5:
                     return "unknown", []
                 time.sleep(POLL)
                 continue
             if seen and checks and not any(c["bucket"] == "pending" for c in checks):
-                bad = [c for c in checks if c["bucket"] in ("fail", "cancel")]
+                bad = [c for c in checks if c["bucket"] == "fail"]
                 return ("failed" if bad else "passed"), bad
             if seen and not checks:
                 empty += 1
@@ -837,8 +878,6 @@ class Ralph:
             if reason or self.head() == before:
                 self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
                 return
-            finish["head"] = self.head()
-            self.save()
             git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
 
     # --- reporting ------------------------------------------------------------
@@ -854,8 +893,8 @@ class Ralph:
         works = [(ref(i), t) for i, t in state.items() if i in done]
         works += [(f["title"], f) for f in finish.get("fixes", [])]
         for name, work in works:
-            found += [f"{name}: unresolved {f['severity']} at {plain(f['location'])}: {plain(f['problem'])}"
-                      for f in work["findings"] if f["state"] == "unresolved"]
+            found += [f"{name}: {f['state']} {f['severity']} at {plain(f['location'])}: {plain(f['problem'])}"
+                      for f in work["findings"] if f["state"] in ("unresolved", "escalated")]
         review = finish.get("review", {})
         if review.get("reason"):
             found.append(f"The cross-review was not run: {plain(review['reason'])}")
@@ -887,7 +926,7 @@ class Ralph:
             if finish.get("reviewed") != self.head():
                 lines.append("- The CI fixes came after that review, so it did not cover them.")
         rejected = [f for w in works for f in w["findings"] if f["state"] == "rejected"]
-        rejected += [f for f in review.get("findings", []) if f["state"] == "rejected" and f["id"] not in {r["id"] for r in rejected}]
+        rejected += [f for f in review.get("findings", []) if f["state"] == "rejected"]
         lines += [f"- The builder rejected: {plain(f['problem'])} Evidence: {plain(f['note'])}".replace("\n", " ") for f in rejected]
         minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
         minor += [f for f in review.get("findings", []) if f["severity"] == "minor" and f["state"] == "escalated"]
@@ -904,7 +943,8 @@ class Ralph:
                 start = git("merge-base", self.base, "HEAD", cwd=self.work)
                 diff = git("diff", "-U0", "--no-ext-diff", "--no-color", start, "HEAD", "--", *declared, cwd=self.work)
                 new = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
-                lines += ["", "Lines added to them:", "", *(f"    {line}" for line in new[:40])]
+                lines += ["", "Lines added to them:", "", *(f"    {line}" for line in new[:200])]
+                lines += ["", f"{len(new) - 200} more added lines are not shown."] if len(new) > 200 else []
         notes = [n for w in works for n in w["notes"]]
         if notes:
             lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]
@@ -939,7 +979,6 @@ def main():
     def interrupt(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
-    ralph = None
     try:
         ralph = Ralph(args)
         if args.command == "status":
@@ -949,14 +988,14 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Stop("another run is working on this spec")
-            code = ralph.run()
+            ralph.load()  # again, now that no other run can change it
+            try:
+                code = ralph.run()
+            finally:
+                ralph.save()
     except (Stop, TrackerError, cross_review.Failure, subprocess.TimeoutExpired) as error:
-        if ralph and args.command == "run" and "another run" not in str(error):
-            ralph.save()
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
-        if ralph:
-            ralph.save()
         print("ralph: interrupted. Run the same command to continue", file=sys.stderr)
         cross_review.stop_all()
         os._exit(130)  # without waiting for the threads that ran them

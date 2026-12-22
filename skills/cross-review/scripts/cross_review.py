@@ -301,7 +301,8 @@ def record(ledger, results):
                 reopened[earlier["id"]] = earlier
                 kept.append(earlier)
                 continue
-            finding.update(id=f"F{len(ledger['findings']) + 1}", review=result["review"], state="open", note="")
+            number = max((int(f["id"][1:]) for f in ledger["findings"]), default=0) + 1
+            finding.update(id=f"F{number}", review=result["review"], state="open", note="")
             ledger["findings"].append(finding)
             kept.append(finding)
         if "findings" in result:
