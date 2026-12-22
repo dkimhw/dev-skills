@@ -11,6 +11,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import sandbox_check
+
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 LIMITS = {
     "attemptsPerTicket": 3,
@@ -48,35 +50,18 @@ def login(tool, *command):
     return good, "logged in" if good else f"not logged in ({why})"
 
 
-def codex_sandbox():
-    good, why = run("codex", "sandbox", "--", "/bin/true")
-    return good, "works" if good else why
-
-
-def claude_sandbox():
-    if not shutil.which("claude"):
-        return False, "claude is not installed"
-    if sys.platform == "darwin":
-        return None, "uses macOS Seatbelt; not tested"
-    missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
-    if missing:
-        return False, f"needs {' and '.join(missing)}"
-    good, why = run("bwrap", "--ro-bind", "/", "/", "--unshare-net", "/bin/true")
-    return (None, "bwrap works here; Claude Code itself not tested") if good else (False, why)
-
-
 def check():
     probes = {
         "gh": lambda: login("gh", "auth", "status"),
         "claude": lambda: login("claude", "auth", "status"),
         "codex": lambda: login("codex", "login", "status"),
-        "claude sandbox": claude_sandbox,
-        "codex sandbox": codex_sandbox,
+        "claude sandbox": lambda: sandbox_check.check("claude"),
+        "codex sandbox": lambda: sandbox_check.check("codex"),
     }
     with ThreadPoolExecutor() as pool:
         results = dict(zip(probes, pool.map(lambda probe: probe(), probes.values())))
     for name, (good, why) in results.items():
-        print(f"{ {True: 'ok', False: 'NO', None: '??'}[good]:3}{name}: {why}")
+        print(f"{'ok' if good else 'NO':3}{name}: {why}")
 
 
 def write(args):

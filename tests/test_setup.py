@@ -84,5 +84,33 @@ class Setup(unittest.TestCase):
         self.assertEqual(self.files(), {})
 
 
+class Sandbox(unittest.TestCase):
+    def check(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, tools = Path(tmp, "home"), Path(tmp, "bin")
+            home.mkdir()
+            tools.mkdir()
+            (tools / "codex").write_text(f"#!/bin/sh\n{body}\n")
+            (tools / "codex").chmod(0o755)
+            result = subprocess.run([sys.executable, str(SCRIPT.parent / "sandbox_check.py"), "codex"],
+                                    env=dict(os.environ, HOME=str(home), PATH=f"{tools}:{os.environ['PATH']}"),
+                                    capture_output=True, text=True)
+            self.assertEqual([p for p in home.rglob("*") if p.is_file()], [], "left files behind")
+            return result.returncode, result.stdout
+
+    def test_a_sandbox_that_contains_nothing_is_caught(self):
+        code, out = self.check("python3 probe.py")
+        self.assertEqual(code, 1)
+        self.assertIn("NOT CONTAINED: a sandboxed command reached the home folder and the network", out)
+
+    def test_a_sandbox_that_does_not_start_shows_why(self):
+        code, out = self.check("echo 'bwrap: nope' >&2; exit 1")
+        self.assertEqual((code, "bwrap: nope" in out), (1, True))
+
+    def test_a_working_sandbox_passes(self):
+        code, out = self.check("printf 'blocked blocked' > result")
+        self.assertEqual((code, out[:2]), (0, "ok"))
+
+
 if __name__ == "__main__":
     unittest.main()
