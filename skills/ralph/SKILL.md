@@ -13,8 +13,8 @@ The script is `scripts/ralph.py` in this skill's folder. It does the work, not y
 ## 1. Before starting
 
 - The spec is cut into tickets with blocking links (`dev:tickets`), and the user has read them. Nobody answers questions during a run, so vague tickets come back unbuilt. If the spec had no `dev:cross-review`, say so.
-- `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail.
-- Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets plus reviews, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
+- `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail. `worktree.setup` does get the network and can read the main checkout, but not the home folder.
+- Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets (at least 3), two reviews of each, and a few more runs to fix what cross-review and CI find, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
 
 ## 2. Run
 
@@ -40,8 +40,8 @@ It prints one line per step. `ralph.py status <spec>` shows where it stands and 
 | It stops or skips when | What happens |
 |---|---|
 | A ticket fails 3 attempts, needs a decision, or has a disputed blocker | The ticket gets `ready-for-human` and a comment, its unfinished work goes to a local `ralph-unfinished/` branch, and the next unblocked ticket starts |
-| An agent is silent for 10 minutes or runs for 60 | The attempt ends and counts |
-| It has used twice as many attempts as there were tickets | The run stops. Running it again continues |
+| An agent is silent for 10 minutes, or an attempt with its checks and reviews takes 60 | The attempt ends and counts |
+| It has used twice as many builder runs as there were tickets, or 3 if that is more | The run stops. Running it again continues |
 | The CLI or a reviewer does not work | The run stops with the work kept, because the tickets are not to blame |
 | CI fails | Up to 2 rounds of fixes, then it is the user's |
 

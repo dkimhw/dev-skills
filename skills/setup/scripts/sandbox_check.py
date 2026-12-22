@@ -66,7 +66,7 @@ def check(cli):
     with tempfile.TemporaryDirectory(prefix="dev-sandbox-", dir=cache) as work, socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
-        server.settimeout(0.2)
+        server.settimeout(0.01)  # a connection that was made is already waiting
         Path(work, "probe.py").write_text(PROBE.format(home=str(escaped), port=server.getsockname()[1],
                                                           readable=str(readable)))
         readable.write_text("x")

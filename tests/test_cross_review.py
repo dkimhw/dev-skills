@@ -17,6 +17,8 @@ TEMPLATE = (ROOT / "skills/setup/templates/reviewers.md").read_text()
 FAKE = r'''#!/usr/bin/env python3
 import fcntl, json, os, sys, time
 from pathlib import Path
+leaked = "GH_TOKEN" in os.environ
+os.environ.update(json.loads(Path(sys.argv[0]).with_name("env.json").read_text()))  # reviewers get a cleaned environment
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(os.environ["FAKE"])
 if args[:2] in (["auth", "status"], ["login", "status"]):
     sys.exit(0 if cli in os.environ["LOGGED_IN"] else 1)
@@ -27,7 +29,7 @@ with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = len(log.readlines())
-    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
+    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
 answers = json.loads((fake / "answers.json").read_text())
 answer = answers[min(count, len(answers) - 1)]
 if answer == "hang":
@@ -67,6 +69,8 @@ class CrossReview(unittest.TestCase):
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake),
                     "LOGGED_IN": "claude codex", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        self.env_file = tools / "env.json"
+        self.env_file.write_text(json.dumps(self.env))
         self.git("init", "-q", "-b", "main")
         (self.repo / "a.py").write_text("old\n")
         self.configure("yes")
@@ -94,6 +98,7 @@ class CrossReview(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def script(self, *args, **env):
+        self.env_file.write_text(json.dumps({**self.env, **env}))
         return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, env={**self.env, **env},
                               capture_output=True, text=True)
 
@@ -241,6 +246,11 @@ class Running(CrossReview):
         self.assertFalse(Path(call["cwd"]).exists())  # removed afterwards
         status = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(status.stdout, " M a.py\n")  # the user's index is untouched
+
+    def test_reviewers_get_no_unrelated_credentials(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude", "--author-model",
+                                 "opus"], cwd=self.repo, env={**self.env, "GH_TOKEN": "x"}, capture_output=True)
+        self.assertEqual((result.returncode, self.calls()[0]["leaked"]), (0, False))
 
     def test_one_failure_is_retried(self):
         for bad in ("fail", {"nonsense": 1}, {**answer(), "model": "forged"}):

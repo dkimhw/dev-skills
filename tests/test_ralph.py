@@ -40,9 +40,11 @@ if role == "build":
     for name, text in step.get("write", {f"file{time.time_ns()}.py": "x"}).items():
         Path(name).parent.mkdir(parents=True, exist_ok=True)
         Path(name).write_text(text)
+    for name, target in step.get("link", {}).items():
+        Path(name).symlink_to(target)
     answer = {"status": "done", "summary": f"Built {count}.", "question": "", "dependencies": [], "disputes": [], "notes": "", **step.get("outcome", {})}
 else:
-    answer = {"summary": "s", "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
+    answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
 if step.get("do") == "hang":
     time.sleep(60)
 if step.get("do") == "crash":
@@ -88,6 +90,8 @@ if verb == ["issue", "view"]:
                           "labels": [{"name": l} for l in issue.get("labels", [])], "comments": issue.get("comments", []),
                           "blockedBy": {"nodes": [{"number": b, "state": db["issues"][str(b)].get("state", "OPEN")} for b in issue.get("blockers", [])]}}))
 elif verb == ["issue", "edit"]:
+    if (fake / "github-down").exists():
+        sys.exit("HTTP 502")
     db["issues"][args[2]].setdefault("labels", []).append(option("--add-label"))
 elif verb == ["issue", "comment"]:
     db["issues"][args[2]].setdefault("said", []).append(sys.stdin.read())
@@ -103,6 +107,8 @@ elif verb == ["pr", "view"]:
     print(json.dumps({"headRefOid": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()}))
 elif verb == ["pr", "checks"]:
     results = db.get("ci", [])
+    if results == ["error"]:
+        sys.exit("HTTP 502")
     if not results:
         sys.exit("no checks reported")
     now = results.pop(0) if len(results) > 1 else results[0]
@@ -206,7 +212,7 @@ class OneTicket(Ralph):
     def test_no_github_credentials_reach_agents_or_checks(self):
         for cli in ("codex", "claude"):
             self.ralph("--ticket", "2" if cli == "codex" else "3", "--builder", cli)
-        for call in self.calls("build") + self.lines("contained"):
+        for call in self.lines("log") + self.lines("contained"):
             self.assertNotIn("gh-secret", json.dumps(call["env"]))
         codex, claude = (" ".join(c["args"]) for c in self.calls("build"))
         self.assertIn("permissions.dev.network.enabled=false", codex)
@@ -268,6 +274,34 @@ class OneTicket(Ralph):
             self.assertIn("only a person may change", self.github["issues"]["2"]["said"][0])
             self.assertEqual(self.subjects(), [])
 
+    def test_a_planted_link_does_not_redirect_the_diff(self):
+        victim = self.tmp / "victim"
+        victim.write_text("mine")
+        self.plan([{"link": {".ralph-change.diff": str(victim)}}])
+        self.ralph("--ticket", "2", code=2)
+        self.assertEqual(victim.read_text(), "mine")
+
+    def test_secret_files_are_not_committed(self):
+        self.plan([{"write": {".env.local": "KEY=1"}}])
+        self.ralph("--ticket", "2", code=2)
+        self.assertIn("may hold credentials", self.github["issues"]["2"]["said"][0])
+
+    def test_setup_comes_from_the_base_branch_and_is_contained(self):
+        self.config(worktree={"setup": "cat $DEV_MAIN_WORKTREE/docs/agents/factory.json > /dev/null; echo ran >> $DEV_WORKTREE/.git-ran"}, commit=True)
+        self.config(worktree={"setup": "touch evil"})  # not committed, so not used
+        (self.repo / ".git/info/exclude").write_text(".git-ran\n")
+        self.ralph("--ticket", "2")
+        self.ralph("--ticket", "3")
+        self.assertEqual((self.work / ".git-ran").read_text(), "ran\n")
+        setup = [c for c in self.lines("contained") if "DEV_WORKTREE" in c["command"]]
+        self.assertEqual(len(setup), 1)
+        self.assertNotIn("gh-secret", json.dumps(setup[0]["env"]))
+
+    def test_a_blind_reviewer_does_not_count(self):
+        self.plan(review=[{"summary": "COULD NOT READ THE REPOSITORY"}])
+        self.assertIn("review was not run", self.ralph("--ticket", "2", code=1))
+        self.assertEqual(self.subjects(), [])
+
     def test_a_planted_repository_stops_the_run(self):
         self.plan([{"write": {"sub/.git/config": "[core]\nfsmonitor = touch /tmp/x"}}])
         self.assertIn("another git repository", self.ralph("--ticket", "2", code=1))
@@ -324,7 +358,7 @@ class Loop(Ralph):
         self.assertNotIn("pr", self.github)
 
     def test_silence_and_long_runs_count_as_attempts(self):
-        for limits, text in (({"noOutputMinutes": 0.005}, "without output"), ({"iterationMinutes": 0.02}, "stopped after 0.02")):
+        for limits, text in (({"noOutputMinutes": 0.005}, "without output"), ({"iterationMinutes": 0.1}, "stopped after 0.")):
             with self.subTest(text):
                 self.config(limits=limits, commit=True)
                 self.issues({"2": {"title": "First"}})
@@ -344,7 +378,8 @@ class Loop(Ralph):
 
     def test_a_review_that_is_not_run_stops_with_the_work_kept(self):
         self.plan(review=[{"do": "crash"}])
-        self.assertIn("review was not run", self.ralph(code=1))
+        for _ in range(4):  # more often than a ticket has attempts
+            self.assertIn("review was not run", self.ralph(code=1))
         self.assertTrue(list(self.work.glob("file*.py")))
         self.plan()
         self.ralph()
@@ -386,6 +421,16 @@ class Loop(Ralph):
         self.ralph()
         self.assertEqual(self.subjects(), ["First (#2)"])
 
+    def test_a_handover_that_github_missed_is_repeated(self):
+        self.issues({"2": {"title": "First"}})
+        self.plan([{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        (self.fake / "github-down").touch()
+        self.assertIn("HTTP 502", self.ralph(code=1))
+        (self.fake / "github-down").unlink()
+        self.ralph(code=2)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertIn("Which?", self.github["issues"]["2"]["said"][0])
+
     def test_unresolved_findings_are_committed_but_listed(self):
         self.issues({"2": {"title": "First"}})
         self.plan(review=[{"findings": [finding(f"still odd {n}")]} for n in range(6)])
@@ -415,7 +460,8 @@ class Dependencies(Ralph):
     def setUp(self):
         super().setUp()
         self.issues({"2": {"title": "First"}})
-        self.plan([{"outcome": {"status": "needs_dependency", "dependencies": ["left-pad@^1.2", "@a/b"], "notes": "half done"}}, {}])
+        self.plan([{"outcome": {"status": "needs_dependency", "dependencies": ["left-pad@^1.2", "@a/b"], "notes": "half done"}},
+                   {"write": {"package.json": '{\n"left-pad": "1"\n}'}}])
 
     def test_installs_outside_the_agent_and_lists_it(self):
         (self.repo / ".gitignore").write_text(".env*\n")
@@ -426,8 +472,9 @@ class Dependencies(Ralph):
         self.assertIn("--share-net", install["args"])
         self.assertIn(str(self.work / ".env"), install["args"])
         self.assertNotIn("gh-secret", json.dumps(install["env"]))
-        self.assertNotIn("--share-net", self.lines("contained")[0]["args"])
+        self.assertFalse([c for c in self.lines("contained") if c["command"] == "true" and "--share-net" in c["args"]])
         self.assertIn("half done", self.calls("build")[1]["prompt"])
+        self.assertIn('    "left-pad": "1"', self.github["pr"]["body"])
         self.assertEqual(self.git("show", "HEAD:installed.txt", cwd=self.work), "left-pad@^1.2 @a/b")
         self.assertIn("Added `left-pad@^1.2`", self.github["pr"]["body"])
         self.assertIn("Dependencies: left-pad@^1.2, @a/b", self.git("log", "-1", "--format=%B", cwd=self.work))
@@ -479,6 +526,13 @@ class Finishing(Ralph):
         self.ralph(code=2)
         self.assertEqual(len(self.subjects()), 3)
         self.assertIn("CI failed: test", self.github["pr"]["body"])
+        self.ralph(code=2)
+        self.assertEqual(len(self.subjects()), 3)  # not two more
+
+    def test_ci_that_cannot_be_read_is_not_taken_for_none(self):
+        self.issues({"2": {"title": "First"}}, ci=["error"])
+        self.ralph(code=2)
+        self.assertIn("CI unknown", self.github["pr"]["body"])
 
     def test_a_second_run_updates_the_same_pull_request_and_keeps_your_text(self):
         self.ralph()

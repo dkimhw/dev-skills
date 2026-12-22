@@ -132,9 +132,9 @@ def stop_all():
 
 
 def run(command, prompt, cwd):
-    """Run in its own process group, so a timeout also stops anything it started."""
+    """Run in its own process group, so a timeout also stops anything it started, and without unrelated credentials."""
     try:
-        process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        process = subprocess.Popen(command, cwd=cwd, env=containment.clean_env(command[0]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     except OSError as error:
         raise NotRun(f"could not start {command[0]}: {error.strerror}")
@@ -217,7 +217,7 @@ def review(name, prompt, reviewer, author_model, cwd):
             answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
-            if name == "codebase-fit" and BLIND in answer["summary"]:
+            if (name == "codebase-fit" or kind == "code-review") and BLIND in answer["summary"]:
                 raise NotRun("it needs to read the repository, and could not")
             if kind == "cross-model" and family(used, cli) == family(author_model, cli):
                 raise NotRun(f"{used} answered, which is the model that did the work")

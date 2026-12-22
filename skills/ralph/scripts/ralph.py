@@ -36,7 +36,7 @@ MAX_INSTALLS = 3
 NO_CI = "not run: the pull request has no checks"
 PROTECTED = re.compile(r"(\.github|docs/agents)/|\.gitmodules$")
 PACKAGE = re.compile(r"(@[\w.-]+/)?[A-Za-z0-9][\w.-]*(\[[\w,-]+\])?((@|==|[~^<>=!]=?)[\w.*^~<>=-]+)?")
-SECRET_FILE = re.compile(r"(^|/)(\.env[^/]*|\.npmrc|\.netrc|\.pypirc)$")
+SECRET_FILE = re.compile(r"(^|/)(\.env(?!.*\.(example|sample|template)$)[^/]*|\.npmrc|\.yarnrc\.yml|\.netrc|\.pypirc)$")
 LOCKFILES = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock", "Cargo.lock", "go.sum"]
 MANIFESTS = {*LOCKFILES, "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "Gemfile"}
 TEXT, WORDS = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
@@ -170,6 +170,7 @@ class Ralph:
         self.state = json.loads(path.read_text()) if path.exists() else {
             "tickets": {}, "current": None, "model": None, "finish": {}}
         self.iterations, self.handed = 0, set()
+        self.deadline = float("inf")
 
     def save(self):
         temporary = self.folder / "state.tmp"
@@ -188,6 +189,7 @@ class Ralph:
             config = json.loads(git("show", f"{self.base}:{CONFIG}", cwd=self.root, check=False) or "")
             self.checks = config["checks"]
             self.limits = {**LIMITS, **config.get("limits", {})}
+            self.setup = (config.get("worktree") or {}).get("setup")
             self.install = (config.get("dependencies") or {}).get("install")
             self.readable = (config.get("sandbox") or {}).get("readable") or []
         except (ValueError, KeyError, AttributeError):
@@ -205,7 +207,7 @@ class Ralph:
         self.spec_title = spec["title"]
         slug = re.sub(r"[^a-z0-9]+", "-", spec["title"].lower()).strip("-")[:40].strip("-") or "spec"
         made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug,
-                               "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
+                               "--no-setup", "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
         if made.returncode:
             raise Stop("the worktree could not be made")
         self.work = Path(made.stdout.strip())
@@ -213,6 +215,7 @@ class Ralph:
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
         self.guard()
+        self.set_up()
         current = self.state["current"]
         if self.dirty() and not current:
             raise Stop(f"{self.work} has changes that ralph did not make. Commit or remove them")
@@ -222,6 +225,18 @@ class Ralph:
             self.drop_unstaged()
             if failure:
                 raise Stop(f"the checks already fail, before any change.\n{failure}")
+
+    def set_up(self):
+        """Run the base branch's setup command, contained, because it may run code from this branch."""
+        marker = Path(git("rev-parse", "--absolute-git-dir", cwd=self.work)) / "dev-setup-done"
+        if not self.setup or marker.exists():
+            return
+        say(f"Setting up the worktree: {self.setup}")
+        good, output = self.contained(self.setup, network=True, readable=[self.root], env={
+            "DEV_MAIN_WORKTREE": str(self.root), "DEV_WORKTREE": str(self.work)})
+        if not good:
+            raise Stop(f"worktree.setup failed. It runs without your home folder and credentials.\n{output}")
+        marker.touch()
 
     def choose_builder(self):
         wanted = [self.args.builder] if self.args.builder else ["claude", "codex"]
@@ -272,6 +287,9 @@ class Ralph:
         changed = git("diff", "--cached", "--name-only", "--no-renames", "-z", cwd=self.work).split("\0")
         if touched := [name for name in changed if PROTECTED.match(name)]:
             raise HandOver(f"The change touches {', '.join(touched)}, which only a person may change.")
+        added = git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", cwd=self.work).split("\0")
+        if secret := [name for name in added if SECRET_FILE.search(name)]:
+            raise HandOver(f"The change would commit {', '.join(secret)}, which may hold credentials.")
         return any(changed)
 
     def drop_unstaged(self):
@@ -299,14 +317,18 @@ class Ralph:
 
     # --- running things -------------------------------------------------------
 
-    def contained(self, command, network=False, masked=()):
-        minutes = self.limits["iterationMinutes"]
+    def left(self):
+        """Seconds left in this iteration. One limit covers the builder, the checks and the reviews."""
+        return max(1, self.deadline - time.monotonic())
+
+    def contained(self, command, network=False, masked=(), readable=(), env=(), limit=None):
         if self.args.dangerously_skip_sandbox:
             argv = ["bash", "-c", command]
         else:
-            argv = containment.bwrap(command, self.work, self.readable, network, masked)
+            argv = containment.bwrap(command, self.work, [*self.readable, *readable], network, masked)
         try:
-            code, out, err = watch(argv, self.work, containment.clean_env(), limit=minutes * 60)
+            code, out, err = watch(argv, self.work, {**containment.clean_env(), **dict(env)},
+                                   limit=limit or self.limits["iterationMinutes"] * 60)
         except TimedOut as error:
             return False, str(error)
         return code == 0, tail(out + err)
@@ -314,7 +336,7 @@ class Ralph:
     def run_checks(self):
         """Return what failed, or None."""
         for command in self.checks:
-            good, output = self.contained(command)
+            good, output = self.contained(command, limit=self.left())
             if not good:
                 return f"`{command}` failed:\n{output}"
         return None
@@ -322,7 +344,7 @@ class Ralph:
     def ask_builder(self, prompt, log):
         """Return the outcome, or None if the CLI gave nothing usable."""
         model = self.args.model or ("opus" if self.builder == "claude" else None)
-        limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.limits["iterationMinutes"] * 60}
+        limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left()}
         choice = ["--model", model] if model else []
         env = containment.clean_env(self.builder)
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, open(log, "wb") as output:
@@ -372,7 +394,10 @@ class Ralph:
         common = (cross_review.PROMPTS / "common.md").read_text()
         with tempfile.TemporaryDirectory(prefix="ralph-review-") as tmp:
             copy = cross_review.copy_tracked(self.work, tmp)
-            (copy / ".ralph-change.diff").write_text(diff)
+            place = copy / ".ralph-change.diff"
+            if place.is_symlink() or place.exists():  # the copy holds what an agent wrote, links included
+                raise HandOver(f"The change adds {place.name}, a name ralph uses itself.")
+            place.write_text(diff)
             rules = [n for n in ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "docs/adr/") if (copy / n).exists()]
             intro = intro.replace("with `<diff command>`", "in `.ralph-change.diff`").replace("`<list>`", "none")
             prompts = {
@@ -382,6 +407,7 @@ class Ralph:
             full = {n: "\n\n".join([common, intro, p]) + cross_review.access(True) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
             reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
+            cross_review.TIMEOUT = min(cross_review.TIMEOUT, max(60, self.left()))
             with cross_review.ThreadPoolExecutor() as pool:
                 results = list(pool.map(lambda n: cross_review.review(n, full[n], reviewer, "", copy), full))
         for result in results:
@@ -421,9 +447,10 @@ class Ralph:
         if current["installs"] > MAX_INSTALLS:
             raise HandOver(f"It kept asking for packages, most recently {listed}.")
         say(f"  Installing {', '.join(wanted)}")
-        ignored = git("ls-files", "--others", "--ignored", "--exclude-standard", "-z", cwd=self.work).split("\0")
-        # The package's code runs with network access, so it must find no credentials.
-        masked = [self.work / name for name in ignored if SECRET_FILE.search(name) and "node_modules/" not in name]
+        # The package's code runs with network access, so it must find no credentials, ignored by git or not.
+        masked = [Path(folder, name) for folder, names, files in os.walk(self.work) if not
+                  any(part in (".git", "node_modules", ".venv") for part in Path(folder).relative_to(self.work).parts)
+                  for name in files if SECRET_FILE.search(name)]
         good, output = self.contained(self.install.replace("{packages}", containment.quoted(wanted)), True, masked)
         self.guard()
         if not good:
@@ -467,6 +494,7 @@ class Ralph:
             if limit and self.iterations >= limit:
                 raise Stop(f"the limit of {limit} iterations is reached. Run it again to continue")
             self.iterations += 1
+            self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
             current["attempts"] += 1
             self.save()
             say(f"  Attempt {current['attempts']} with {self.builder}")
@@ -511,7 +539,11 @@ class Ralph:
                 failed("The checks failed.", failure)
                 continue
             say("  Reviewing")
-            results = self.code_review(item, ledger)
+            try:
+                results = self.code_review(item, ledger)
+            except Stop:  # not the ticket's fault
+                current["attempts"] -= 1
+                raise
             cross_review.record(ledger, results)
             for finding in ledger["findings"]:
                 if finding["state"] == "open" and finding["severity"] == "minor":
@@ -540,6 +572,13 @@ class Ralph:
         self.state["current"] = None
         self.save()
 
+    def deliver(self):
+        """Tell the tracker about a handover. Kept until that works, so a failure is repeated on the next run."""
+        if waiting := self.state.get("handover"):
+            self.tracker.hand_over(waiting["ticket"], waiting["text"])
+            self.state["handover"] = None
+            self.save()
+
     def do_ticket(self, ticket, limit):
         say(f"{self.tracker.ref(ticket['id'])} {ticket['title']}")
         try:
@@ -554,8 +593,9 @@ class Ralph:
             text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
             self.handed.add(ticket["id"])
             self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason))
+            self.state["handover"] = {"ticket": ticket["id"], "text": text}
             self.close_current()
-            self.tracker.hand_over(ticket["id"], text)
+            self.deliver()
             say(f"  Handed over: {str(reason).splitlines()[0]}")
             return
         current = self.state["current"]
@@ -604,6 +644,7 @@ class Ralph:
 
     def run(self):
         self.prepare()
+        self.deliver()
         tickets = self.tracker.tickets()
         if not tickets:
             raise Stop("this spec has no tickets. Cut it up with dev:tickets first")
@@ -748,33 +789,42 @@ class Ralph:
         """Wait for CI on the current commit. Returns (state, failed checks)."""
         deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
         expected = (self.work / ".github/workflows").is_dir()
-        empty = 0
+        empty = errors = 0
         while time.monotonic() < deadline:
-            seen = json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid"))["headRefOid"] == self.head()
+            asked = subprocess.run(["gh", "pr", "checks", str(number), "--json", "name,bucket,link"], cwd=self.work,
+                                   capture_output=True, text=True, timeout=180)
             try:
-                checks = json.loads(self.gh("pr", "checks", str(number), "--json", "name,bucket,link", check=False) or "[]")
-            except ValueError:
-                checks = []
+                seen = json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid"))["headRefOid"] == self.head()
+                checks = [] if "no checks reported" in asked.stderr else json.loads(asked.stdout)
+                errors = 0
+            except (Stop, ValueError):  # GitHub did not answer, which is not the same as having no checks
+                errors += 1
+                if errors > 5:
+                    return "unknown", []
+                time.sleep(POLL)
+                continue
             if seen and checks and not any(c["bucket"] == "pending" for c in checks):
                 bad = [c for c in checks if c["bucket"] in ("fail", "cancel")]
                 return ("failed" if bad else "passed"), bad
             if seen and not checks:
                 empty += 1
-                if not expected or empty > 6:  # it can take a moment for them to appear
+                if empty > (6 if expected else 3):  # it can take a moment for them to appear
                     return "none", []
             time.sleep(POLL)
         return "still running", []
 
     def follow_ci(self, number):
-        rounds = self.limits["ciFixRounds"]
-        for attempt in range(rounds + 1):
+        rounds, finish = self.limits["ciFixRounds"], self.state["finish"]
+        while True:
+            attempt = finish.setdefault("ciRounds", 0)  # kept, so running it again does not start over
             say("Waiting for CI")
             state, bad = self.ci_result(number)
             names = ", ".join(c["name"] for c in bad)
             self.state["finish"]["ci"] = {"passed": "passed", "none": NO_CI,
+                                          "unknown": "unknown: GitHub could not be asked",
                                           "still running": "still running when ralph stopped waiting"}.get(state, f"failed: {names}")
             say(f"  CI: {self.state['finish']['ci']}")
-            if state != "failed" or attempt == rounds:
+            if state != "failed" or attempt >= rounds:
                 return
             log = ""
             for check in bad:
@@ -782,10 +832,13 @@ class Ralph:
                 output = self.gh("run", "view", run.group(1), "--log-failed", check=False) if run else ""
                 log += f"{check['name']} failed: {check['link']}\n{tail(output, 6000)}\n\n"
             before = self.head()
+            finish["ciRounds"] += 1
             _, reason = self.fix(f"Fix failing CI, round {attempt + 1}", feedback=log)
             if reason or self.head() == before:
                 self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
                 return
+            finish["head"] = self.head()
+            self.save()
             git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
 
     # --- reporting ------------------------------------------------------------
@@ -847,6 +900,11 @@ class Ralph:
         if added or manifests:
             lines += ["", "## Dependencies", ""] + [f"- Added `{p}`" for p in added]
             lines += [f"- Changed: {', '.join(f'`{n}`' for n in manifests)}"] if manifests else []
+            if declared := [n for n in manifests if Path(n).name not in LOCKFILES]:
+                start = git("merge-base", self.base, "HEAD", cwd=self.work)
+                diff = git("diff", "-U0", "--no-ext-diff", "--no-color", start, "HEAD", "--", *declared, cwd=self.work)
+                new = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
+                lines += ["", "Lines added to them:", "", *(f"    {line}" for line in new[:40])]
         notes = [n for w in works for n in w["notes"]]
         if notes:
             lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]

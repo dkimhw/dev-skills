@@ -82,6 +82,8 @@ Each iteration, the script:
 
 At the end it runs `cross-review`, pushes, and opens or updates the draft PR. It never merges. Tickets close when the PR merges.
 
+Fixes for cross-review and CI findings do not count towards the total. They have their own limits: 2 rounds each, with 3 attempts per round.
+
 A disputed blocker marks the ticket `ready-for-human`; the loop moves to the next unblocked ticket.
 
 | Limit | Default |
@@ -90,9 +92,9 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 | CI fix rounds | 2 |
 | No output | 10 minutes |
 | One iteration | 60 minutes |
-| Total iterations | 2 x tickets |
+| Total iterations | 2 x tickets, and at least 3 |
 
-**Containment.** Agents run in the CLI's OS sandbox with no network, no GitHub credentials and no view of the home folder. The repo's checks and package installs run agent-written or third-party code, so the script contains those too, with `bwrap`; only installs get network access, and `.env` files are hidden from them. `ralph` refuses to start if a sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
+**Containment.** Agents run in the CLI's OS sandbox with no network, no GitHub credentials and no view of the home folder. The repo's checks and package installs run agent-written or third-party code, so the script contains those too, with `bwrap`. Only installs and the worktree setup get network access. Installs cannot see `.env` files; the setup can read the main checkout, because it may have to copy them. `ralph` refuses to start if a sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
 
 **Files only a person may change.** A ticket that touches `.github/`, `docs/agents/` or `.gitmodules` is handed over, because those could run code with the repo's secrets or change the rules of the run.
 
