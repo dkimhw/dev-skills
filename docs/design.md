@@ -98,7 +98,7 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 **Files only a person may change.** A ticket that touches `.github/`, `docs/agents/` or `.gitmodules` is handed over, because those could run code with the repo's secrets or change the rules of the run.
 
-**What is not covered.** Agents can read ignored files in the worktree, such as a `.env` that the setup hook copied, so put only development values there. Once the branch is pushed, CI runs its code with whatever secrets CI gives pull requests.
+**What is not covered.** Agents can read ignored files in the worktree, such as a `.env` that the setup hook copied, and could copy their contents elsewhere, so put only development values there. Once the branch is pushed, CI runs its code with whatever secrets CI gives pull requests.
 
 ## factory
 

@@ -39,20 +39,35 @@ class GitHub:
             raise TrackerError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
         return result.stdout
 
+    def linked(self, found, what):
+        """Linked issues, refusing a partial list, because a missing one would look finished."""
+        if found.get("totalCount", 0) > len(found["nodes"]):
+            raise TrackerError(f"{what}: gh lists only {len(found['nodes'])} of {found['totalCount']} linked issues")
+        return found["nodes"]
+
     def issue(self, number):
-        fields = "number,title,body,state,labels,blockedBy,comments"
+        fields = "number,title,body,state,labels,blockedBy,comments,url"
         raw = json.loads(self.gh("issue", "view", str(number), "--json", fields))
         return {"id": str(raw["number"]), "title": raw["title"], "body": raw["body"], "closed": raw["state"] == "CLOSED",
                 "labels": [label["name"] for label in raw["labels"]],
-                "blockers": [{"id": str(b["number"]), "closed": b["state"] == "CLOSED"} for b in raw["blockedBy"]["nodes"]],
+                # One in another repository keeps its address as id, so it is never taken for a ticket here.
+                "blockers": [{"id": str(b["number"]) if self.here(b, raw) else b["url"], "closed": b["state"] == "CLOSED"}
+                             for b in self.linked(raw["blockedBy"], f"#{number}")],
                 # Anyone can comment on a public repo, so only people who can write to it are passed on.
                 "comments": [c["body"] for c in raw["comments"] if c.get("authorAssociation") in TRUSTED]}
+
+    @staticmethod
+    def here(issue, other):
+        return issue["url"].rsplit("/", 1)[0].lower() == other["url"].rsplit("/", 1)[0].lower()
 
     def spec(self):
         return self.issue(self.id)
 
     def tickets(self):
-        nodes = json.loads(self.gh("issue", "view", self.id, "--json", "subIssues"))["subIssues"]["nodes"]
+        raw = json.loads(self.gh("issue", "view", self.id, "--json", "subIssues,url"))
+        nodes = self.linked(raw["subIssues"], f"#{self.id}")
+        if away := [node["url"] for node in nodes if not self.here(node, raw)]:
+            raise TrackerError(f"these tickets are in another repository: {', '.join(away)}")
         return [self.issue(node["number"]) for node in nodes]
 
     def hand_over(self, ticket, text):
@@ -63,7 +78,7 @@ class GitHub:
 
     @staticmethod
     def ref(ticket):
-        return f"#{ticket}"
+        return f"#{ticket}" if ticket.isdigit() else ticket
 
 
 class Local:

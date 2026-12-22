@@ -233,6 +233,10 @@ class Ralph:
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
+        ours, foreign = self.commits()
+        if foreign and not ours:
+            raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
+                       "published as part of this. Merge them first, or rename that branch and its worktree")
         self.guard()
         self.set_up()
         current = self.state["current"]
@@ -290,6 +294,13 @@ class Ralph:
         out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{self.base}..HEAD", cwd=self.work)
         return set(out.split())
 
+    def commits(self):
+        """This branch's commits: (made by ralph, made by someone else)."""
+        out = git("log", "--format=%h %(trailers:key=Ralph-Ticket,valueonly,separator=%x2C)"
+                  "%(trailers:key=Ralph-Fix,valueonly,separator=%x2C)", f"{self.base}..HEAD", cwd=self.work)
+        rows = [line.split(" ", 1) for line in out.splitlines()]
+        return [r[0] for r in rows if len(r) > 1 and r[1].strip()], [r[0] for r in rows if len(r) < 2 or not r[1].strip()]
+
     def guard(self):
         """A repo inside the worktree could bring its own git config, which git would then run commands from."""
         for folder, names, files in os.walk(self.work):
@@ -338,7 +349,7 @@ class Ralph:
 
     def left(self):
         """Seconds left in this iteration. One limit covers the builder, the checks and the reviews."""
-        return max(1, self.deadline - time.monotonic())
+        return max(1, min(self.deadline - time.monotonic(), self.limits["iterationMinutes"] * 60))
 
     def contained(self, command, network=False, masked=(), readable=(), env=(), limit=None):
         if self.args.dangerously_skip_sandbox:
@@ -428,7 +439,11 @@ class Ralph:
             reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
             with cross_review.ThreadPoolExecutor() as pool:
-                results = list(pool.map(lambda n: cross_review.review(n, full[n], reviewer, "", copy), full))
+                try:
+                    results = list(pool.map(lambda n: cross_review.review(n, full[n], reviewer, "", copy), full))
+                except KeyboardInterrupt:  # or leaving the pool would wait for them
+                    cross_review.stop_all()
+                    raise
         for result in results:
             if result["status"] != "reviewed":
                 raise Stop(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
@@ -468,8 +483,10 @@ class Ralph:
         say(f"  Installing {', '.join(wanted)}")
         # The package's code runs with network access, so it must find no credentials, ignored by git or not.
         # Where a link leads is hidden, since a link itself cannot be covered.
-        masked = {Path(folder, name).resolve() for folder, _, files in os.walk(self.work)
-                  for name in files if SECRET_FILE.search(name) and Path(folder, name).exists()}
+        files = [path for folder, _, names in os.walk(self.work) for name in names if (path := Path(folder, name)).exists()]
+        masked = {path.resolve() for path in files if SECRET_FILE.search(path.name)}
+        same = {(path.stat().st_dev, path.stat().st_ino) for path in masked}  # hard links to them, under any name
+        masked |= {path.resolve() for path in files if (path.stat().st_dev, path.stat().st_ino) in same}
         good, output = self.contained(self.install.replace("{packages}", containment.quoted(wanted)), True, sorted(masked),
                                       limit=self.left())
         self.guard()
@@ -480,12 +497,14 @@ class Ralph:
 
     def settle(self, outcome, current, item):
         """Record what the builder did about each open finding."""
+        fixed = []
         disputes = {d["id"].strip(): d["evidence"] for d in outcome["disputes"] if d["evidence"].strip()}
         for finding in current["ledger"]["findings"]:
             if finding["state"] != "open":
                 continue
             if finding["id"] not in disputes:
                 finding.update(state="fixed", note="changed by the builder")
+                fixed.append(finding)
             elif finding["severity"] != "blocker":
                 finding.update(state="rejected", note=disputes[finding["id"]])
             else:
@@ -493,6 +512,7 @@ class Ralph:
                 if not item.get("fix"):
                     raise HandOver(f"A reviewer and the builder disagree on a blocker.\n\n{describe([finding])}\n\n"
                                    f"The builder's answer: {finding['note']}")
+        return fixed
 
     def build(self, item, limit=None):
         """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
@@ -546,10 +566,12 @@ class Ralph:
                 current["feedback"] += f"\nThe last agent's notes: {outcome['notes']}"
                 continue
             current["summary"] = outcome["summary"]
-            self.settle(outcome, current, item)
+            fixed = self.settle(outcome, current, item)
             if not changed:
-                if item.get("findings"):
+                if item.get("findings") and not fixed:  # it disputed all of them
                     return False
+                for finding in fixed:
+                    finding.update(state="open", note="")
                 failed("The agent said it was done, but changed nothing.")
                 continue
             say("  Running the checks")
@@ -561,7 +583,10 @@ class Ralph:
             say("  Reviewing")
             try:
                 results = self.code_review(item, ledger)
-            except (Stop, cross_review.Failure):
+            except KeyboardInterrupt:
+                current["attempts"] -= 1
+                raise
+            except (Stop, cross_review.Failure, OSError):
                 if self.left() <= 1:
                     failed("The attempt ran out of time during review.")
                     continue
@@ -622,7 +647,7 @@ class Ralph:
             say(f"  Handed over: {str(reason).splitlines()[0]}")
             return
         current = self.state["current"]
-        self.commit(f"{ticket['title']} ({self.tracker.ref(ticket['id'])})", current, [f"Ralph-Ticket: {ticket['id']}"])
+        self.commit(f"{plain(ticket['title'])} ({self.tracker.ref(ticket['id'])})", current, [f"Ralph-Ticket: {ticket['id']}"])
         self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="done")
         self.close_current()
         say("  Committed")
@@ -640,7 +665,7 @@ class Ralph:
         reason = None
         try:
             if self.build(item):
-                self.commit(title, self.state["current"])
+                self.commit(title, self.state["current"], [f"Ralph-Fix: {item['id']}"])
                 if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
                     self.state["finish"]["head"] = self.head()
         except HandOver as error:
@@ -677,7 +702,9 @@ class Ralph:
         self.prepare()
         self.deliver()
         if (self.state["current"] or {}).get("item"):
-            self.do_fix(self.state["current"]["item"])
+            result = self.do_fix(self.state["current"]["item"])
+            if "fixing" in self.state["finish"].get("review", {}):
+                self.settle_round(*result)
         tickets = self.tracker.tickets()
         if not tickets:
             raise Stop("this spec has no tickets. Cut it up with dev:tickets first")
@@ -716,31 +743,38 @@ class Ralph:
         start = git("merge-base", self.base, "HEAD", cwd=self.work)
         return git("diff", "--name-only", "-z", start, "HEAD", cwd=self.work).split("\0")
 
+    def call_cross_review(self, *args):
+        result = subprocess.run([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject",
+                                 f"ralph-{self.id}"], cwd=self.work, capture_output=True, text=True)
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return {"error": cross_review.last_line(result.stderr)}
+
+    def settle_round(self, settled, reason):
+        """Pass on what a fix did about the cross-review's findings, and move on to the next round."""
+        review = self.state["finish"]["review"]
+        for number in review.pop("fixing"):
+            after = settled[number]
+            if reason or after["state"] not in ("fixed", "rejected"):
+                after = {"state": "escalated", "note": (reason or after["note"]).strip() or "not settled"}
+            self.call_cross_review("settle", number, after["state"], "--note", after["note"])
+        review["next"] = cross_review.MAX_ROUNDS + 1 if reason else review["next"] + 1
+        self.save()
+
     def cross_review(self, tickets, waiting):
-        script = str(SKILLS / "cross-review/scripts/cross_review.py")
-        subject = ["--subject", f"ralph-{self.id}"]
         done = self.done()
         text = self.spec + "".join(f"\n\n---\n\nTicket {t['id']}: {t['title']}\n\n{t['body']}" for t in tickets if t["id"] in done)
         if waiting:
             text += "\n\n---\n\nNot built yet, so not missing from this change: " + ", ".join(t["title"] for t, _ in waiting)
         lockfiles = [part for name in self.changed_files() if Path(name).name in LOCKFILES for part in ("--exclude", name)]
         excluded = []
-        review = self.state["finish"]["review"] = {"rounds": 0, "reason": None, "findings": []}
-
-        def call(*args):
-            result = subprocess.run([sys.executable, script, *args, *subject], cwd=self.work, capture_output=True, text=True)
-            try:
-                return json.loads(result.stdout)
-            except ValueError:
-                return {"error": cross_review.last_line(result.stderr)}
-
-        def settle(finding, state, note):
-            call("settle", finding["id"], state, "--note", note)
-
+        review = self.state["finish"].setdefault("review", {"next": 1, "rounds": 0, "reason": None, "findings": []})
+        call = self.call_cross_review
         with tempfile.NamedTemporaryFile("w", suffix=".md") as spec:
             spec.write(text)
             spec.flush()
-            for number in range(1, cross_review.MAX_ROUNDS + 1):
+            while (number := review["next"]) <= cross_review.MAX_ROUNDS:
                 say(f"Cross-review, round {number}")
                 command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
                            self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
@@ -757,19 +791,13 @@ class Ralph:
                 serious = [f for f in result["findings"] if f["severity"] != "minor"]
                 for finding in result["findings"]:
                     if finding["severity"] == "minor":
-                        settle(finding, "escalated", "minor; left for the user")
+                        call("settle", finding["id"], "escalated", "--note", "minor; left for the user")
                 say(f"  {result['model']}: {len(serious)} to settle, {len(result['findings']) - len(serious)} minor")
                 if not serious or number == cross_review.MAX_ROUNDS:
                     break
-                settled, reason = self.fix(f"Address cross-review findings, round {number}", findings=serious)
-                for finding in serious:
-                    after = settled[finding["id"]]
-                    if reason or after["state"] not in ("fixed", "rejected"):
-                        settle(finding, "escalated", (reason or after["note"]).strip() or "not settled")
-                    else:
-                        settle(finding, after["state"], after["note"])
-                if reason:
-                    break
+                review["fixing"] = [f["id"] for f in serious]
+                self.settle_round(*self.fix(f"Address cross-review findings, round {number}", findings=serious))
+        review["next"] = None
         ledger = call("status")
         review["findings"] = ledger.get("settled", []) + ledger.get("waiting", [])
         self.save()
@@ -777,7 +805,8 @@ class Ralph:
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
-            finish = self.state["finish"] = {}
+            if not finish.get("review", {}).get("next"):  # otherwise it was interrupted, and goes on where it was
+                finish = self.state["finish"] = {}
             self.cross_review(tickets, waiting)
             finish["head"] = finish["reviewed"] = self.head()
             self.save()
@@ -802,17 +831,22 @@ class Ralph:
             raise Stop(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
         return result.stdout
 
-    def publish(self, tickets, waiting):
-        """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+    def open_pull_request(self):
+        """This branch's pull request as a list of none or one. Stops if a person has taken it over."""
         target = self.base.removeprefix("origin/")
         found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "open", "--json",
                                    "number,body,url,isDraft,baseRefName"))
         if found and (len(found) > 1 or not found[0]["isDraft"] or found[0]["baseRefName"] != target):
             raise Stop(f"{found[0]['url']} is not a draft into {target}, so someone is using it. Nothing was pushed. "
                        "Turn it back into a draft, or push the branch yourself")
+        return found
+
+    def publish(self, tickets, waiting):
+        """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+        target, found = self.base.removeprefix("origin/"), self.open_pull_request()
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
-        text = f"{start}\n{self.description(tickets, waiting)[:60000]}\n{end}"
+        text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
             body = found[0]["body"].replace("\r\n", "\n")
             old = re.compile(re.escape(start) + ".*?" + re.escape(end), re.S)
@@ -821,7 +855,7 @@ class Ralph:
             number, url = found[0]["number"], found[0]["url"]
         else:
             url = self.gh("pr", "create", "--draft", "--base", target, "--head", self.branch,
-                          "--title", self.spec_title, "--body-file", "-", text=text).strip().splitlines()[-1]
+                          "--title", plain(self.spec_title), "--body-file", "-", text=text).strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[1])
         self.state["finish"]["url"] = url
         self.save()
@@ -878,6 +912,7 @@ class Ralph:
             if reason or self.head() == before:
                 self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
                 return
+            self.open_pull_request()  # someone may have taken it over since
             git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
 
     # --- reporting ------------------------------------------------------------
@@ -888,7 +923,7 @@ class Ralph:
         found = []
         for ticket, why in waiting:
             reason = state.get(ticket["id"], {}).get("reason") if why == "needs a person" else None
-            found.append(f"{ref(ticket['id'])} {ticket['title']}: {why}" + (f". {plain(reason)}" if reason else ""))
+            found.append(f"{ref(ticket['id'])} {plain(ticket['title'])}: {why}" + (f". {plain(reason)}" if reason else ""))
         done = self.done()
         works = [(ref(i), t) for i, t in state.items() if i in done]
         works += [(f["title"], f) for f in finish.get("fixes", [])]
@@ -905,21 +940,31 @@ class Ralph:
             found.append(f"CI {plain(finish['ci'])}")
         return found
 
-    def description(self, tickets, waiting):
+    def fitting(self, tickets, waiting, size=60000):
+        """The description, without its less important parts if GitHub would refuse the length."""
+        text = self.description(tickets, waiting)
+        if len(text) > size:
+            text = ("This text was too long for GitHub, so summaries, notes and minor findings are left out.\n\n"
+                    + self.description(tickets, waiting, brief=True))
+        return text if len(text) <= size else text[:size] + "\n\n**Cut off here: still too long.**"
+
+    def description(self, tickets, waiting, brief=False):
         github, done, state = self.tracker.kind == "github", self.done(), self.state["tickets"]
         finish, titles = self.state["finish"], {t["id"]: t["title"] for t in tickets}
         works = [state[i] for i in state if i in done] + finish.get("fixes", [])
         lines = ["## Tickets", ""]
         for ticket in [t for t in titles if t in done]:
-            lines.append(f"- {'Closes ' if github else ''}{self.tracker.ref(ticket)}: {titles[ticket]}")
-            if summary := state.get(ticket, {}).get("summary"):
+            lines.append(f"- {'Closes ' if github else ''}{self.tracker.ref(ticket)}: {plain(titles[ticket])}")
+            if not brief and (summary := state.get(ticket, {}).get("summary")):
                 lines.append("  " + plain(summary).replace("\n", "\n  "))
         if github and not waiting:
             lines += ["", f"Closes #{self.id}"]
         lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting)] or ["Nothing."])
         review = finish.get("review", {})
-        lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit passed the "
-                  "checks and a review by two fresh agents using the same CLI."]
+        lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit by ralph passed "
+                  "the checks and a review by two fresh agents using the same CLI."]
+        if foreign := self.commits()[1]:
+            lines.append(f"- Not made by ralph, so without those reviews: {', '.join(foreign)}")
         if review.get("model"):
             lines.append(f"- {review['kind'].capitalize()} review by {review['model']}, {review['rounds']} round(s) ({plain(review['why'])}).")
             lines += [f"- {plain(note)}" for note in review["notes"]]
@@ -930,7 +975,7 @@ class Ralph:
         lines += [f"- The builder rejected: {plain(f['problem'])} Evidence: {plain(f['note'])}".replace("\n", " ") for f in rejected]
         minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
         minor += [f for f in review.get("findings", []) if f["severity"] == "minor" and f["state"] == "escalated"]
-        lines += [f"- Minor, not fixed, {plain(f['location'])}: {plain(f['problem'])}".replace("\n", " ") for f in minor]
+        lines += [f"- Minor, not fixed, {plain(f['location'])}: {plain(f['problem'])}".replace("\n", " ") for f in minor if not brief]
         if finish.get("ci"):
             lines.append(f"- CI: {plain(finish['ci'])}")
         lines += ["- Checks: " + ", ".join(f"`{c}`" for c in self.checks)]
@@ -939,14 +984,14 @@ class Ralph:
         if added or manifests:
             lines += ["", "## Dependencies", ""] + [f"- Added `{p}`" for p in added]
             lines += [f"- Changed: {', '.join(f'`{n}`' for n in manifests)}"] if manifests else []
-            if declared := [n for n in manifests if Path(n).name not in LOCKFILES]:
+            if not brief and (declared := [n for n in manifests if Path(n).name not in LOCKFILES]):
                 start = git("merge-base", self.base, "HEAD", cwd=self.work)
                 diff = git("diff", "-U0", "--no-ext-diff", "--no-color", start, "HEAD", "--", *declared, cwd=self.work)
                 new = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
                 lines += ["", "Lines added to them:", "", *(f"    {line}" for line in new[:200])]
                 lines += ["", f"{len(new) - 200} more added lines are not shown."] if len(new) > 200 else []
         notes = [n for w in works for n in w["notes"]]
-        if notes:
+        if notes and not brief:
             lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]
         return "\n".join(lines)
 
@@ -993,7 +1038,7 @@ def main():
                 code = ralph.run()
             finally:
                 ralph.save()
-    except (Stop, TrackerError, cross_review.Failure, subprocess.TimeoutExpired) as error:
+    except (Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
         print("ralph: interrupted. Run the same command to continue", file=sys.stderr)

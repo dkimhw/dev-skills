@@ -83,12 +83,14 @@ option = lambda name: args[args.index(name) + 1]
 verb = args[:2]
 if verb == ["issue", "view"]:
     issue = db["issues"][args[2]]
-    if option("--json") == "subIssues":
-        print(json.dumps({"subIssues": {"nodes": [{"number": n} for n in issue["tickets"]]}}))
+    if "subIssues" in option("--json"):
+        nodes = [{"number": n, "url": f"https://github.com/o/r/issues/{n}"} for n in issue["tickets"]] + issue.get("away", [])
+        print(json.dumps({"url": "https://github.com/o/r/issues/1", "subIssues": {"nodes": nodes, "totalCount": issue.get("total", len(nodes))}}))
     else:
         print(json.dumps({"number": int(args[2]), "title": issue["title"], "body": issue.get("body", "body"), "state": issue.get("state", "OPEN"),
                           "labels": [{"name": l} for l in issue.get("labels", [])], "comments": issue.get("comments", []),
-                          "blockedBy": {"nodes": [{"number": b, "state": db["issues"][str(b)].get("state", "OPEN")} for b in issue.get("blockers", [])]}}))
+                          "url": f"https://github.com/o/r/issues/{args[2]}",
+                          "blockedBy": {"nodes": issue.get("away", []) + [{"number": b, "url": f"https://github.com/o/r/issues/{b}", "state": db["issues"][str(b)].get("state", "OPEN")} for b in issue.get("blockers", [])]}}))
 elif verb == ["issue", "edit"]:
     if (fake / "github-down").exists():
         sys.exit("HTTP 502")
@@ -109,6 +111,8 @@ elif verb == ["pr", "view"]:
         sys.exit("HTTP 502")
     if results:
         now = results.pop(0) if len(results) > 1 else results[0]
+        if db.get("taken"):
+            db["pr"]["isDraft"] = False
         checks = [{"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "2", "detailsUrl": "https://github.com/o/r/actions/runs/55/job/1",
                    "status": "IN_PROGRESS" if now == "pending" else "COMPLETED", "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}.get(now, "")},
                   {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1", "status": "COMPLETED", "conclusion": "CANCELLED"},
@@ -333,6 +337,34 @@ class Loop(Ralph):
         self.assertEqual(self.git("rev-parse", "1-the-spec", cwd=self.tmp / "origin"), self.git("rev-parse", "HEAD", cwd=self.work))
         self.assertFalse([c for c in self.lines("gh-log") if "merge" in c or "close" in c])
 
+    def test_tickets_it_cannot_see_or_that_live_elsewhere(self):
+        self.issues({"2": {"title": "First"}})
+        for change, text in (({"total": 101}, "lists only 1 of 101"),
+                             ({"away": [{"number": 2, "url": "https://github.com/o/other/issues/2", "state": "OPEN"}]}, "in another repository")):
+            github = json.loads((self.fake / "github.json").read_text())
+            github["issues"]["1"] = {"title": "The Spec", "tickets": [2], **change}
+            (self.fake / "github.json").write_text(json.dumps(github))
+            self.assertIn(text, self.ralph(code=1))
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "away": [
+            {"number": 2, "url": "https://github.com/o/other/issues/2", "state": "OPEN"}]}})
+        self.assertIn("waits for https://github.com/o/other/issues/2", self.ralph(code=2))
+        self.assertEqual(self.subjects(), ["First (#2)"])
+
+    def test_a_branch_with_someone_elses_commits(self):
+        self.ralph("--ticket", "2")
+        self.git("commit", "-q", "--allow-empty", "-m", "By hand", cwd=self.work)
+        self.ralph()
+        self.assertIn("Not made by ralph", self.github["pr"]["body"])
+        self.git("reset", "-q", "--hard", "main", cwd=self.work)
+        self.git("commit", "-q", "--allow-empty", "-m", "By hand", cwd=self.work)
+        self.assertIn("1 commit(s) that ralph did not make", self.ralph(code=1))
+
+    def test_titles_cannot_close_other_issues(self):
+        self.issues({"2": {"title": "Fixes #99 for @bob"}})
+        self.ralph()
+        self.assertNotIn("#99", self.github["pr"]["body"] + self.subjects()[0])
+        self.assertNotIn("@bob", self.github["pr"]["body"] + self.subjects()[0])
+
     def test_repeated_failure_hands_over_and_moves_on(self):
         self.config(["! grep -r BAD --include=*.py ."], commit=True)
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}, "4": {"title": "Third"}})
@@ -401,6 +433,17 @@ class Loop(Ralph):
         self.plan()
         self.ralph()
         self.assertEqual(self.subjects(), ["First (#2)", "Second (#3)"])
+
+    def test_interrupting_a_review_is_quick_and_costs_no_attempt(self):
+        self.plan(review=[{"do": "hang"}])
+        command = [sys.executable, str(SCRIPT), "run", "1", "--builder", "codex"]
+        running = subprocess.Popen(command, cwd=self.repo, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while len(self.calls("review")) < 2:
+            time.sleep(0.05)
+        running.send_signal(signal.SIGTERM)
+        self.assertEqual(running.wait(10), 130)
+        state = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())
+        self.assertEqual(state["current"]["attempts"], 0)
 
     def test_interrupted_and_resumed_without_repeating(self):
         self.plan([{}, {"do": "hang"}])
@@ -475,13 +518,14 @@ class Dependencies(Ralph):
         (self.repo / ".gitignore").write_text(".env*\n")
         self.git("add", ".gitignore")
         self.config(dependencies=self.INSTALL, commit=True, worktree={
-            "setup": "echo KEY > .env; mkdir -p node_modules/x; echo KEY > node_modules/x/.npmrc; echo node_modules >> .git-skip"})
-        (self.repo / ".git/info/exclude").write_text("node_modules\n.git-skip\n")
+            "setup": "echo KEY > .env; mkdir -p node_modules/x; echo KEY > node_modules/x/.npmrc; ln .env notes.txt"})
+        (self.repo / ".git/info/exclude").write_text("node_modules\nnotes.txt\n")
         self.ralph()
         install = next(c for c in self.lines("contained") if "installed.txt" in c["command"])
         self.assertIn("--share-net", install["args"])
         self.assertIn(str(self.work / ".env"), install["args"])
         self.assertIn(str(self.work / "node_modules/x/.npmrc"), install["args"])
+        self.assertIn(str(self.work / "notes.txt"), install["args"])
         self.assertNotIn("gh-secret", json.dumps(install["env"]))
         self.assertFalse([c for c in self.lines("contained") if c["command"] == "true" and "--share-net" in c["args"]])
         self.assertIn("half done", self.calls("build")[1]["prompt"])
@@ -539,6 +583,35 @@ class Finishing(Ralph):
         self.assertIn("CI failed: test", self.github["pr"]["body"])
         self.ralph(code=2)
         self.assertEqual(len(self.subjects()), 3)  # not two more
+
+    def test_a_fix_that_changes_nothing_does_not_count(self):
+        self.plan([{}, {"write": {}}], cross=[{"findings": [finding("lost data", "blocker")]}, {}])
+        self.ralph(code=2)
+        self.assertEqual(self.subjects(), ["First (#2)"])
+        self.assertIn("(blocker, escalated)", self.github["pr"]["body"])
+        self.assertIn("lost data", self.github["pr"]["body"])
+
+    def test_an_interrupted_cross_review_goes_on_where_it_was(self):
+        self.plan([{}, {"do": "crash"}], cross=[{"findings": [finding("one"), finding("two", "blocker")]}])
+        self.ralph(code=1)
+        self.plan([{"outcome": {"disputes": [{"id": "F2", "evidence": "tested"}]}}])
+        self.ralph(code=2)
+        self.assertEqual(len(self.calls("cross")), 1)
+        self.assertIn("2 round(s)", self.github["pr"]["body"])
+        self.assertRegex(self.github["pr"]["body"], r"Cross-review F2 \(blocker, escalated\)")
+
+    def test_a_pull_request_taken_over_during_ci_is_left_alone(self):
+        self.issues({"2": {"title": "First"}}, ci=["fail"], taken=True)
+        self.assertIn("someone is using it", self.ralph(code=1))
+        self.assertEqual(self.git("log", "--format=%s", "main..1-the-spec", cwd=self.tmp / "origin"), "First (#2)")
+
+    def test_a_long_description_keeps_what_matters(self):
+        self.plan([{"outcome": {"summary": "long " * 20000}}], review=[{"findings": [finding(f"odd {n}")]} for n in range(6)])
+        self.ralph(code=2)
+        body = self.github["pr"]["body"]
+        self.assertLess(len(body), 65000)
+        for text in ("too long for GitHub", "Closes #2", "unresolved should-fix"):
+            self.assertIn(text, body)
 
     def test_a_blocker_disputed_in_a_follow_up_fix_is_reported(self):
         self.issues({"2": {"title": "First"}}, ci=["fail", "pass"])

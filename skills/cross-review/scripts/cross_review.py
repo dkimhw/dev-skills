@@ -123,9 +123,13 @@ def choose(author, author_model, config, base_config):
 
 
 RUNNING = set()
+stopped = False
 
 
 def stop_all():
+    """For a caller that is being interrupted: end every reviewer, and start no more."""
+    global stopped
+    stopped = True
     for process in list(RUNNING):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -133,6 +137,8 @@ def stop_all():
 
 def run(command, prompt, cwd):
     """Run in its own process group, so a timeout also stops anything it started, and without unrelated credentials."""
+    if stopped:
+        raise NotRun("interrupted")
     try:
         process = subprocess.Popen(command, cwd=cwd, env=containment.clean_env(command[0]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
