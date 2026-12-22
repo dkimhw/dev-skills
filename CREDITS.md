@@ -14,3 +14,8 @@ Every adapted file has been changed from the original.
 | `tdd` | mattpocock/skills `tdd` | 1.2.3 |
 | `worktree` | New | |
 | `setup` | mattpocock/skills `setup-matt-pocock-skills` | 1.2.3 |
+| `ideate` | mattpocock/skills `grill-with-docs`, `grilling`, `domain-modeling` | 1.2.3 |
+| `code-design` | mattpocock/skills `codebase-design` | 1.2.3 |
+| `research` | mattpocock/skills `research` | 1.2.3 |
+| `prototype` | mattpocock/skills `prototype` | 1.2.3 |
+| `diagnose` | mattpocock/skills `diagnosing-bugs` | 1.2.3 |
