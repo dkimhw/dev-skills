@@ -37,6 +37,13 @@ class Evals(unittest.TestCase):
         both = [finding("silently skips the final page"), finding("errors on the last page vanish")]
         self.assertEqual(len(run.score(both, planted)[0]), 2)
 
+    def test_code_review_result_needs_success_and_a_model(self):
+        good = {"is_error": False, "modelUsage": {"small": {"outputTokens": 1}, "big": {"outputTokens": 9}},
+                "structured_output": {"summary": "s", "findings": []}}
+        self.assertEqual(run.answered(0, good), "big")
+        for code, change in ((1, {}), (0, {"is_error": True}), (0, {"modelUsage": {}}), (0, {"structured_output": None})):
+            self.assertIsNone(run.answered(code, {**good, **change}))
+
     def test_scoring(self):
         def finding(problem, severity="blocker"):
             return {"severity": severity, "location": "", "problem": problem, "consequence": "", "evidence": ""}

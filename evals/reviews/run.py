@@ -49,6 +49,14 @@ def prompt_for(name, material, can_read):
     return "\n".join(parts) + cross_review.access(can_read) + material
 
 
+def answered(code, result):
+    """The model that wrote a usable answer, or None."""
+    usage = result.get("modelUsage") or {}
+    if code or result.get("is_error") is not False or not cross_review.valid(result.get("structured_output")) or not usage:
+        return None
+    return max(usage, key=lambda m: usage[m].get("outputTokens", 0)).strip() or None
+
+
 def run_case(reviewer, name):
     """Return (findings, model) or raise NotRun."""
     case = HERE / "cases" / name
@@ -66,9 +74,10 @@ def run_case(reviewer, name):
             text = f"/dev:code-review against main. This is the spec:\n\n{spec}\n\nGive every finding from both reviews."
             code, out, err = cross_review.run(command, text, work)
             result = json.loads(out) if out.startswith("{") else {}
-            if not cross_review.valid(result.get("structured_output")):
+            used = answered(code, result)
+            if not used:
                 raise cross_review.NotRun(cross_review.last_line(out, err))
-            return result["structured_output"]["findings"], model
+            return result["structured_output"]["findings"], used
         material = cross_review.fenced("The spec", spec)
         if kind == "diff":
             diff = subprocess.run(["git", "diff", "main"], cwd=work, capture_output=True, text=True).stdout

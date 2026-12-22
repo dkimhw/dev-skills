@@ -70,7 +70,7 @@ def logged_in(cli):
     try:
         return bool(shutil.which(cli)) and subprocess.run(
             command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode == 0
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -84,7 +84,10 @@ def family(model, cli):
 
 
 def agreed(config):
-    return bool(re.search(r"second provider for review: \*\*yes\*\*", config or "", re.I))
+    """Only the setting itself counts: one line of its own, not commented out, and not contradicted."""
+    visible = re.sub(r"<!--.*?(-->|\Z)|^(```|~~~).*?(^\2|\Z)", "", config or "", flags=re.S | re.M)
+    said = re.findall(r"^Send this repo's specs and code to a second provider for review: \*\*(\w+)\*\*\s*$", visible, re.M | re.I)
+    return [answer.lower() for answer in said] == ["yes"]
 
 
 def choose(author, author_model, config, base_config):
@@ -148,6 +151,8 @@ def ask_claude(prompt, model, cwd):
         result = json.loads(out)
         used = max(result["modelUsage"], key=lambda m: result["modelUsage"][m].get("outputTokens", 0))
         if code == 0 and not result["is_error"]:
+            if not used.strip():
+                raise NotRun("claude did not say which model answered")
             return result["structured_output"], used
         reason = str(result.get("result"))
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -261,15 +266,24 @@ def settled_text(ledger):
 def record(ledger, results):
     """Give new findings ids, reopen fixes that did not work, and drop the rest that were settled."""
     known = {f["id"]: f for f in ledger["findings"]}
+    same = {(f["location"], f["problem"]): f for f in ledger["findings"]}
+    reopened = {}
     ledger["rounds"] += 1
     for result in results:
         kept = []
         for finding in result.get("findings", []):
-            earlier = known.get(finding.pop("reopens").strip())
+            earlier = known.get(finding.pop("reopens").strip()) or same.get((finding["location"], finding["problem"]))
+            if earlier and earlier["id"] in reopened:  # by another reviewer this round: keep the more serious one
+                if SEVERITIES.index(finding["severity"]) < SEVERITIES.index(earlier["severity"]):
+                    earlier.update(finding)
+                if earlier not in kept:
+                    kept.append(earlier)
+                continue
             if earlier and earlier["state"] != "fixed":
                 continue
             if earlier:
                 earlier.update(finding, state="open", reopened=True)
+                reopened[earlier["id"]] = earlier
                 kept.append(earlier)
                 continue
             finding.update(id=f"F{len(ledger['findings']) + 1}", review=result["review"], state="open", note="")
@@ -378,7 +392,8 @@ def one_round(args, subject, spec, root, path):
         notes.append("no spec was given, so nothing was checked against one")
 
     config = root / "docs/agents/reviewers.md"
-    base = args.base or default_branch()
+    # A spec is reviewed against no base, so only the default branch can say yes.
+    base = args.base if args.command == "diff" else default_branch()
     names = ["diff"] if args.command == "diff" else SPEC_REVIEWS
     try:
         reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "",
@@ -405,7 +420,8 @@ def one_round(args, subject, spec, root, path):
             record(ledger, results)
             save(path, ledger)
     report = {"kind": reviewer[2], "why": reviewer[3], "round": ledger["rounds"],
-              "rounds_left": MAX_ROUNDS - ledger["rounds"], "notes": notes, "results": results}
+              "rounds_left": MAX_ROUNDS - ledger["rounds"], "notes": notes, "results": results,
+              "waiting": summary(ledger)["waiting"]}
     return (0 if len(done) == len(results) else 3), report
 
 
@@ -417,8 +433,7 @@ def main():
         if name == "diff":
             p.add_argument("--exclude", action="append", default=[], metavar="PATH",
                            help="leave out a generated file, such as a lockfile; repeatable")
-        p.add_argument("--base", required=name == "diff",
-                       help="review the changes since here; consent is also read from here (spec: the default branch)")
+            p.add_argument("--base", required=True, help="review the changes since here; consent is also read from here")
         p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
         p.add_argument("--author", choices=["claude", "codex"], required=True, help="the CLI that did the work")
         p.add_argument("--author-model", required=True, help="the model that did the work, such as opus")

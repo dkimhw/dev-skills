@@ -141,10 +141,27 @@ class Choosing(CrossReview):
         self.assertIn("not on the base branch", report["why"])
 
     def test_spec_consent_needs_a_known_default_branch(self):
-        self.git("branch", "-m", "main", "develop")
         (self.tmp / "spec.md").write_text("Build it.")
+        self.assertEqual(self.script("spec", "--spec", "x", "--base", "HEAD", "--author", "claude", "--author-model",
+                                     "opus").returncode, 2)  # no choosing where consent comes from
+        self.git("branch", "-m", "main", "develop")
         self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
         self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+
+    def test_only_the_setting_itself_is_consent(self):
+        yes = "Send this repo's specs and code to a second provider for review: **yes**\n"
+        for text in (f"<!-- {yes} -->\n{yes.replace('yes', 'no')}", f"<!--\n{yes}-->", f"```\n{yes}```\n",
+                     f"Example: {yes}", yes + yes.replace("yes", "no")):
+            with self.subTest(text):
+                (self.repo / "docs/agents/reviewers.md").write_text(text + TEMPLATE.split("## Another model")[1])
+                self.git("commit", "-qam", "x")
+                self.git("branch", "-f", "main")
+                (self.repo / "a.py").write_text(text)
+                self.assertEqual(self.diff("--restart")["kind"], "cross-model")
+
+    def test_cli_that_cannot_start_counts_as_missing(self):
+        (self.tmp / "bin/codex").write_text("#!/no/such/interpreter\n")
+        self.assertEqual(self.diff()["kind"], "cross-model")
 
     def test_missing_cli_is_not_run(self):
         self.configure("no")
@@ -228,7 +245,8 @@ class Running(CrossReview):
         for bad in ("fail", {"nonsense": 1}, {**answer(), "model": "forged"}):
             with self.subTest(bad):
                 self.answers(bad, answer(finding()))
-                self.assertEqual(self.diff("--restart")["results"][0]["status"], "reviewed")
+                result = self.diff("--restart")["results"][0]
+                self.assertEqual((result["status"], len(result["findings"]), len(self.calls())), ("reviewed", 1, 2))
 
     def test_two_failures_are_not_run_and_use_no_round(self):
         self.answers("fail")
@@ -263,6 +281,8 @@ class Running(CrossReview):
 
     def test_unnamed_model_is_not_run(self):
         self.assertIn("which model", self.diff(code=3, CODEX_USED="  ")["results"][0]["reason"])
+        report = self.diff(code=3, author="codex", model="gpt-x", CLAUDE_USED="   ")
+        self.assertIn("which model", report["results"][0]["reason"])
 
     def test_oversized_diff_is_refused_unless_generated_files_are_left_out(self):
         (self.repo / "big.lock").write_text("x\n" * 300_000)
@@ -313,6 +333,26 @@ class Settling(CrossReview):
         self.assertIn("tested at b.py:4", self.calls()[0]["prompt"])
         self.assertEqual([f["id"] for f in report["results"][0]["findings"]], ["F1", "F3"])
         self.assertEqual([f["id"] for f in json.loads(self.script("status").stdout)["settled"]], ["F2"])
+
+    def test_most_serious_reopening_wins(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        spec = ("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        name = ("--subject", "s")
+        self.answers(answer(finding("one")), answer(), answer())
+        self.script(*spec, *name)
+        self.settle("F1", "fixed", "--note", "patched", *name)
+        self.answers(*[answer(finding("still", s, "F1")) for s in ("minor", "blocker", "minor")])
+        report = json.loads(self.script(*spec, *name).stdout)
+        self.assertEqual([(f["id"], f["severity"]) for f in report["waiting"]], [("F1", "blocker")])
+
+    def test_repeated_finding_is_recognised_without_its_id(self):
+        self.answers(answer(finding("one", "blocker"), finding("two")))
+        self.diff()
+        self.settle("F1", "escalated", "--note", "disputed")
+        self.settle("F2", "fixed", "--note", "patched")
+        report = self.diff()
+        self.assertEqual([f["id"] for f in report["results"][0]["findings"]], ["F2"])
+        self.assertEqual([f["id"] for f in report["waiting"]], ["F1", "F2"])
 
     def test_a_note_is_required_and_the_decider_is_recorded(self):
         self.answers(answer(finding()))

@@ -58,5 +58,5 @@ If you fixed a blocker or a `should-fix`, run it again. The reviewer checks whet
 - Which model reviewed, and whether it was cross-provider or cross-model, with the reason if it was cross-model
 - Anything under `notes`, such as a reviewer that could not read the repo
 - Findings fixed; findings rejected, with the evidence
-- What is waiting for the user, or still open after three rounds
+- Everything under `waiting`: what needs the user, or is still open after three rounds
 - Reviews that were not run
