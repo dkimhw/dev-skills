@@ -77,7 +77,8 @@ class Skills(unittest.TestCase):
             # Files under templates/ are copied into other repos, so their links point there.
             if "templates" in doc.parts:
                 continue
-            for target in re.findall(r"\]\(([^)#]+)[^)]*\)", doc.read_text()):
+            prose = re.sub(r"```.*?```", "", doc.read_text(), flags=re.S)  # examples link nowhere
+            for target in re.findall(r"\]\(([^)#]+)[^)]*\)", prose):
                 if not re.match(r"[a-z]+:", target):
                     with self.subTest(f"{doc.relative_to(ROOT)} -> {target}"):
                         self.assertTrue((doc.parent / target).exists())
