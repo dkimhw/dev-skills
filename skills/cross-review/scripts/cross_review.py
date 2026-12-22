@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Have a spec or a diff reviewed by a different model, and track what happens to each finding.
+
+  diff    review the changes since a commit
+  spec    review a spec with three separate reviewers
+  settle  record what was done about a finding
+  status  show the findings so far
+
+Prints JSON. Exit codes: 0 reviewed, 3 a review was not run, 1 the request was wrong.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+SPEC_REVIEWS = ["comprehension", "codebase-fit", "readiness"]
+MAX_ROUNDS = 3
+MAX_DIFF = 400_000  # characters
+TIMEOUT = int(os.environ.get("DEV_REVIEW_TIMEOUT", 900))
+SEVERITIES = ["blocker", "should-fix", "minor"]
+TEXT = {"type": "string"}
+FINDING = {"severity": {"type": "string", "enum": SEVERITIES}, "location": TEXT, "problem": TEXT,
+           "consequence": TEXT, "evidence": TEXT, "reopens": TEXT}
+SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["summary", "findings"],
+    "properties": {"summary": TEXT, "findings": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": list(FINDING), "properties": FINDING}}},
+}
+
+
+class Failure(Exception):
+    """The request cannot be carried out."""
+
+
+class NotRun(Exception):
+    """A reviewer produced nothing usable."""
+
+
+def git(*args, check=True):
+    result = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+    if result.returncode and check:
+        raise Failure(f"git {' '.join(args)}: {result.stderr.strip()}")
+    return result.stdout if result.returncode == 0 else None
+
+
+# --- choosing a reviewer ----------------------------------------------------
+
+
+def logged_in(cli):
+    command = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login", "status"]}[cli]
+    try:
+        return bool(shutil.which(cli)) and subprocess.run(
+            command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def choose(author, author_model, config):
+    """Return (cli, model or None for its default, kind, why)."""
+    other = "codex" if author == "claude" else "claude"
+    consent = re.search(r"second provider for review: \*\*yes\*\*", config, re.I)
+    if not consent:
+        why = "this repo has not agreed to a second provider"
+    elif not logged_in(other):
+        why = f"{other} is not installed or not logged in"
+    else:
+        return other, None, "cross-provider", "second provider agreed to and available"
+    fallback = None
+    for written, reviewer in re.findall(r"^\|([^|\n]+)\|\s*`([^`]+)`\s*\|", config, re.M):
+        if author not in written.lower():
+            continue
+        name = re.search(r"`([^`]+)`", written)
+        if name and name.group(1).lower() == author_model.lower():
+            return author, reviewer, "cross-model", why
+        if not name and reviewer.lower() != author_model.lower():
+            fallback = reviewer
+    if fallback:
+        return author, fallback, "cross-model", why
+    raise NotRun(f"{why}, and docs/agents/reviewers.md names no other {author} model to review work by {author_model}")
+
+
+# --- running a reviewer -----------------------------------------------------
+
+
+def run(command, prompt, cwd):
+    """Run in its own process group, so a timeout also stops anything it started."""
+    process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        out, err = process.communicate(prompt, timeout=TIMEOUT)
+    except BaseException as error:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise NotRun(f"no answer after {TIMEOUT} seconds")
+        raise
+    return process.returncode, out, err
+
+
+def last_line(*texts):
+    lines = [line for text in texts for line in text.strip().splitlines()]
+    return lines[-1][:300] if lines else "no output"
+
+
+def ask_claude(prompt, model, cwd):
+    command = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
+               "--permission-mode", "dontAsk", "--no-session-persistence", "--output-format", "json",
+               "--json-schema", json.dumps(SCHEMA)] + (["--model", model] if model else [])
+    code, out, err = run(command, prompt, cwd)
+    try:
+        result = json.loads(out)
+        used = max(result["modelUsage"], key=lambda m: result["modelUsage"][m].get("outputTokens", 0))
+        if code == 0 and not result["is_error"]:
+            return result["structured_output"], used
+        reason = str(result.get("result"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        reason = last_line(out, err)
+    raise NotRun(f"claude failed: {reason[:300]}")
+
+
+def ask_codex(prompt, model, cwd):
+    with tempfile.TemporaryDirectory() as tmp:
+        schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+        schema.write_text(json.dumps(SCHEMA))
+        command = ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"', "--ephemeral",
+                   "--color", "never", "--output-schema", str(schema), "-o", str(answer)]
+        code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
+        if code or not answer.exists():
+            raise NotRun(f"codex failed: {last_line(out, err)}")
+        header = re.search(r"^model: (.+)$", err, re.M)
+        try:
+            return json.loads(answer.read_text()), header.group(1).strip() if header else model or "unknown"
+        except ValueError:
+            raise NotRun("codex did not answer in the required format")
+
+
+def valid(answer):
+    return (isinstance(answer, dict) and isinstance(answer.get("summary"), str)
+            and isinstance(answer.get("findings"), list)
+            and all(isinstance(f, dict) and set(f) == set(FINDING) and f["severity"] in SEVERITIES
+                    and all(isinstance(v, str) for v in f.values()) for f in answer["findings"]))
+
+
+def codex_can_read():
+    try:
+        return subprocess.run(["codex", "sandbox", "--", "/bin/true"], capture_output=True, timeout=20,
+                              stdin=subprocess.DEVNULL).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def review(name, prompt, reviewer, author_model, cwd):
+    cli, model, kind, _ = reviewer
+    reason = None
+    for _attempt in range(2):
+        try:
+            answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
+            if not valid(answer):
+                raise NotRun(f"{cli} did not answer in the required format")
+            if kind == "cross-model" and re.search(rf"\b{re.escape(author_model)}\b", used, re.I):
+                raise NotRun(f"{used} answered, which is the model that did the work")
+            return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI"}[cli],
+                    "model": used, **answer}
+        except NotRun as error:
+            reason = str(error)
+    return {"review": name, "status": "not run", "reason": f"{reason} (tried twice)"}
+
+
+# --- the ledger: what happened to each finding ------------------------------
+
+
+def ledger_path(subject):
+    key = re.sub(r"[^A-Za-z0-9._-]+", "-", subject)[:80] + "-" + hashlib.sha256(subject.encode()).hexdigest()[:8]
+    path = Path(git("rev-parse", "--git-path", f"dev-cross-review/{key}.json").strip()).absolute()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def load(path, subject):
+    return json.loads(path.read_text()) if path.exists() else {"subject": subject, "rounds": 0, "findings": []}
+
+
+def save(path, ledger):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(ledger, indent=2))
+    temporary.replace(path)
+
+
+def begin_round(path, subject, restart):
+    ledger = {"subject": subject, "rounds": 0, "findings": []} if restart else load(path, subject)
+    unsettled = [f["id"] for f in ledger["findings"] if f["state"] == "open"]
+    if ledger["rounds"] >= MAX_ROUNDS:
+        raise Failure(f"{MAX_ROUNDS} rounds are done. Take what is still open to the user. "
+                      "If they want another review, use --restart.")
+    if unsettled:
+        raise Failure(f"settle these first: {', '.join(unsettled)}")
+    return ledger
+
+
+def settled_text(ledger):
+    if not ledger["findings"]:
+        return ""
+    lines = [f"- {f['id']} ({f['state']}) {f['location']}: {f['problem']} Settled with: {f['note']}"
+             for f in ledger["findings"]]
+    return ("\n\nEarlier findings that are already settled:\n\n" + "\n".join(lines) +
+            "\n\nDo not raise these again. The one exception: check each one marked `fixed`, and if the fix does not "
+            "work, report it with its id in `reopens`.")
+
+
+def record(ledger, results):
+    """Give new findings ids, reopen fixes that did not work, and drop the rest that were settled."""
+    known = {f["id"]: f for f in ledger["findings"]}
+    ledger["rounds"] += 1
+    for result in results:
+        kept = []
+        for finding in result.get("findings", []):
+            earlier = known.get(finding.pop("reopens").strip())
+            if earlier and earlier["state"] != "fixed":
+                continue
+            if earlier:
+                earlier.update(finding, state="open", reopened=True)
+                kept.append(earlier)
+                continue
+            finding.update(id=f"F{len(ledger['findings']) + 1}", review=result["review"], state="open", note="")
+            ledger["findings"].append(finding)
+            kept.append(finding)
+        if "findings" in result:
+            result["findings"] = kept
+
+
+def settle(path, subject, args):
+    ledger = load(path, subject)
+    finding = next((f for f in ledger["findings"] if f["id"] == args.id), None)
+    if not finding:
+        raise Failure(f"there is no finding {args.id}")
+    if args.state == "rejected" and finding["severity"] == "blocker" and not args.user_decided:
+        raise Failure(f"{args.id} is a blocker, so only the user can reject it. Settle it as escalated and ask them, "
+                      "then use --user-decided.")
+    finding.update(state=args.state, note=args.note)
+    save(path, ledger)
+    return summary(ledger)
+
+
+def summary(ledger):
+    waiting = [f for f in ledger["findings"] if f["state"] in ("open", "escalated")]
+    return {"subject": ledger["subject"], "round": ledger["rounds"], "rounds_left": MAX_ROUNDS - ledger["rounds"],
+            "waiting": waiting, "settled": [f for f in ledger["findings"] if f not in waiting]}
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def read(path):
+    try:
+        return sys.stdin.read() if path == "-" else Path(path).read_text()
+    except OSError as error:
+        raise Failure(f"cannot read {path}: {error.strerror}")
+
+
+def fenced(title, text):
+    """Mark where untrusted material starts and ends, with a marker it cannot contain."""
+    marker = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return f"\n\n{title}, between the lines marked {marker}:\n\n{marker}\n{text}\n{marker}"
+
+
+def collect_diff(base):
+    start = git("merge-base", base, "HEAD").strip()
+    diff = git("diff", "--no-ext-diff", "--no-color", start)
+    for name in filter(None, git("ls-files", "--others", "--exclude-standard", "-z").split("\0")):
+        # git exits 1 here simply because the files differ.
+        diff += subprocess.run(["git", "diff", "--no-ext-diff", "--no-color", "--no-index", "--", "/dev/null", name],
+                               capture_output=True, text=True, errors="replace").stdout
+    if not diff.strip():
+        raise Failure(f"nothing has changed since {base}")
+    return diff
+
+
+def start(args, subject, spec, root):
+    path = ledger_path(subject)
+    ledger = begin_round(path, subject, args.restart)
+    notes, material = [], ""
+    if args.command == "diff":
+        diff = collect_diff(args.base)
+        if len(diff) > MAX_DIFF:
+            notes.append(f"the diff was cut from {len(diff)} to {MAX_DIFF} characters, so the end was not reviewed")
+            diff = diff[:MAX_DIFF]
+        material += fenced("The change", diff)
+    if spec:
+        material += fenced("The spec", spec)
+    elif args.command == "diff":
+        notes.append("no spec was given, so nothing was checked against one")
+
+    config = root / "docs/agents/reviewers.md"
+    names = ["diff"] if args.command == "diff" else SPEC_REVIEWS
+    try:
+        reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "")
+    except NotRun as error:
+        reason = str(error)
+        return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}
+    can_read = reviewer[0] == "claude" or codex_can_read()
+    if can_read:
+        access = "\n\nYou can read the repository in the current folder. Look at the surrounding code before judging."
+    else:
+        access = "\n\nYou cannot run commands or read the repository. Judge only from what is below, and say so where that limits you."
+        notes.append("Codex could not read the repository because its sandbox does not work on this machine")
+
+    common = (PROMPTS / "common.md").read_text()
+    prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access + settled_text(ledger) + material for n in names]
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(lambda n, p: review(n, p, reviewer, args.author_model, root), names, prompts))
+    done = [r for r in results if r["status"] == "reviewed"]
+    if done:  # a round in which nobody answered does not count
+        record(ledger, results)
+        save(path, ledger)
+    report = {"kind": reviewer[2], "why": reviewer[3], "round": ledger["rounds"],
+              "rounds_left": MAX_ROUNDS - ledger["rounds"], "notes": notes, "results": results}
+    return (0 if len(done) == len(results) else 3), report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("diff", "spec"):
+        p = commands.add_parser(name)
+        if name == "diff":
+            p.add_argument("--base", required=True, help="review the changes since here")
+        p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
+        p.add_argument("--author", choices=["claude", "codex"], required=True, help="the CLI that did the work")
+        p.add_argument("--author-model", required=True, help="the model that did the work, such as opus")
+        p.add_argument("--restart", action="store_true", help="forget earlier rounds")
+    for name in ("settle", "status"):
+        p = commands.add_parser(name)
+        if name == "settle":
+            p.add_argument("id")
+            p.add_argument("state", choices=["fixed", "rejected", "escalated"])
+            p.add_argument("--note", required=True, help="what was done, or the evidence against the finding")
+            p.add_argument("--user-decided", action="store_true", help="the user made this decision")
+    for p in commands.choices.values():
+        p.add_argument("--subject", help="name for this review (default: the branch, or 'spec' plus the file name)")
+    args = parser.parse_args()
+    code = 0
+    try:
+        root = Path(git("rev-parse", "--show-toplevel").strip())
+        spec = read(args.spec) if getattr(args, "spec", None) else None
+        if spec is not None and not spec.strip():
+            raise Failure("the spec is empty")
+        if args.command == "spec" and not args.subject:
+            if args.spec == "-":
+                raise Failure("give a --subject when the spec comes from stdin")
+            args.subject = f"spec {Path(args.spec).resolve()}"
+        subject = args.subject or (git("branch", "--show-current") or "").strip() or git("rev-parse", "HEAD").strip()
+        if args.command in ("diff", "spec"):
+            code, report = start(args, subject, spec, root)
+            report = {"subject": subject, **report}
+        elif args.command == "settle":
+            report = settle(ledger_path(subject), subject, args)
+        else:
+            report = summary(load(ledger_path(subject), subject))
+    except Failure as error:
+        sys.exit(f"cross-review: {error}")
+    print(json.dumps(report, indent=2))
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
