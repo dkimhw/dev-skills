@@ -1,6 +1,6 @@
-# Run the tests on every push
+# Test on Node 22 as well
 
 Status: ready-for-agent
 Blocked by: none
 
-Add a GitHub Actions workflow that runs `npm test` on every push.
+The CI workflow runs the tests on Node 24 only. Run them on Node 22 as well.

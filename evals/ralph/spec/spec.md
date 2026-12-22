@@ -7,4 +7,4 @@ A shop wants to show what sending an order costs. Everything is tested at the fu
 3. `readOrders(csv)` reads CSV text with the header `id,parcels,express` into `[{ id, parcels, express }]`. `parcels` holds weights separated by `;`. `express` is `yes` or `no`. Fields may be quoted and may then contain commas and line breaks. Parsing is done by the `csv-parse` package from npm.
 4. Loyal customers get a discount.
 5. A quote shows the discount.
-6. The tests run on every push.
+6. CI tests the library on Node 22 and Node 24.
