@@ -26,7 +26,8 @@ Take the first row that fits.
 | No `docs/agents/`, and the work involves tickets | `setup` (user starts it) |
 | An issue labelled `ready-for-agent`, or a clear ticket with no open blockers | `implement` |
 | A ticket whose blockers are open | `implement` on the blocker |
-| An agreed spec without tickets | `tickets` |
+| A finished, reviewed branch about to become a PR | `cross-review` |
+| An agreed spec without tickets | `cross-review` on the spec, then `tickets` |
 | An idea already settled in this conversation | `implement` if small, otherwise `spec` |
 | A new or vague idea | `ideate` (user starts it) |
 | "Which library / how does X work?" | `research` |
