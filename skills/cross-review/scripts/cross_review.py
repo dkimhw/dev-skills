@@ -216,7 +216,8 @@ def begin_round(path, subject, restart):
     ledger = {"subject": subject, "rounds": 0, "findings": []} if restart else load(path, subject)
     unsettled = [f["id"] for f in ledger["findings"] if f["state"] == "open"]
     if ledger["rounds"] >= MAX_ROUNDS:
-        raise Failure(f"{MAX_ROUNDS} rounds are done. Take what is still open to the user. "
+        waiting = ", ".join(f["id"] for f in summary(ledger)["waiting"]) or "nothing"
+        raise Failure(f"{MAX_ROUNDS} rounds are done. Still open: {waiting}. Take that to the user. "
                       "If they want another review, use --restart.")
     if unsettled:
         raise Failure(f"settle these first: {', '.join(unsettled)}")
@@ -294,13 +295,12 @@ def fenced(title, text):
 def collect_diff(base, root):
     start = git("merge-base", base, "HEAD").strip()
     diff = git("diff", "--no-ext-diff", "--no-color", start, cwd=root)
-    for name in filter(None, git("ls-files", "--others", "--exclude-standard", "-z", cwd=root).split("\0")):
-        # git exits 1 here simply because the files differ.
-        diff += subprocess.run(["git", "diff", "--no-ext-diff", "--no-color", "--no-index", "--", "/dev/null", name],
-                               cwd=root, capture_output=True, text=True, errors="replace").stdout
+    # Untracked files may be private, such as a stray .env, so they are named but never sent.
+    untracked = git("ls-files", "--others", "--exclude-standard", cwd=root).splitlines()
     if not diff.strip():
-        raise Failure(f"nothing has changed since {base}")
-    return diff
+        raise Failure(f"nothing tracked has changed since {base}" +
+                      (f"; not in git: {', '.join(untracked)}" if untracked else ""))
+    return diff, untracked
 
 
 def start(args, subject, spec, root):
@@ -308,7 +308,9 @@ def start(args, subject, spec, root):
     ledger = begin_round(path, subject, args.restart)
     notes, material = [], ""
     if args.command == "diff":
-        diff = collect_diff(args.base, root)
+        diff, untracked = collect_diff(args.base, root)
+        if untracked:
+            notes.append(f"not reviewed, because they are not in git (git add them to include them): {', '.join(untracked)}")
         if len(diff) > MAX_DIFF:
             notes.append(f"the diff was cut from {len(diff)} to {MAX_DIFF} characters, so the end was not reviewed")
             diff = diff[:MAX_DIFF]
@@ -339,6 +341,8 @@ def start(args, subject, spec, root):
     done = [r for r in results if r["status"] == "reviewed"]
     if done:  # a round in which nobody answered does not count
         with locked(path):
+            if not args.restart:
+                ledger = load(path, subject)  # findings may have been settled while the reviewers ran
             record(ledger, results)
             save(path, ledger)
     report = {"kind": reviewer[2], "why": reviewer[3], "round": ledger["rounds"],

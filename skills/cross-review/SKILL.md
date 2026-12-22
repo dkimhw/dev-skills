@@ -13,7 +13,7 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 ## 1. Run it
 
-Commit or finish the work first. Write the spec's text to a temporary file if it lives on a tracker.
+Commit the work first; files that are not in git are listed under `notes` but never sent to the reviewer. Write the spec's text to a temporary file if it lives on a tracker.
 
 ```sh
 # a branch

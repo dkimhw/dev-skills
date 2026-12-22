@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -141,7 +142,9 @@ class Choosing(CrossReview):
         self.configure("no")
         with open(self.repo / "docs/agents/reviewers.md", "a") as f:
             f.write("\n| Any other Codex model | `gpt-x` |\n")
-        self.assertEqual(self.diff(author="codex", model="gpt-x-mini")["results"][0]["model"], "gpt-x")
+        for author in ("gpt-x-mini", "gpt"):  # one longer than the reviewer's name, one contained in it
+            report = self.diff("--restart", author="codex", model=author)
+            self.assertEqual(report["results"][0].get("model"), "gpt-x", report)
 
     def test_full_model_id_picks_the_same_pair(self):
         self.configure("no")
@@ -163,7 +166,8 @@ class Running(CrossReview):
         self.assertIn("dontAsk", claude)
 
     def test_reviewer_sees_the_diff_and_spec_but_not_the_reasoning(self):
-        (self.repo / "untracked.py").write_text("brand new\n")
+        (self.repo / "staged.py").write_text("brand new\n")
+        self.git("add", "staged.py")
         (self.tmp / "spec.md").write_text("Must be new.")
         report = self.diff("--spec", str(self.tmp / "spec.md"))
         prompt = self.calls()[0]["prompt"]
@@ -172,12 +176,14 @@ class Running(CrossReview):
         self.assertNotIn("SECRET REASONING", prompt)
         self.assertEqual(report["notes"], [])
 
-    def test_new_files_are_included_from_a_subfolder(self):
-        (self.repo / "untracked.py").write_text("brand new\n")
+    def test_untracked_files_are_named_but_never_sent(self):
+        (self.repo / ".env").write_text("KEY=hunter2\n")
         (self.repo / "sub").mkdir()
-        subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude", "--author-model",
-                        "opus"], cwd=self.repo / "sub", env=self.env, check=True, capture_output=True)
-        self.assertIn("+brand new", self.calls()[0]["prompt"])
+        out = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude",
+                              "--author-model", "opus"], cwd=self.repo / "sub", env=self.env, check=True,
+                             capture_output=True, text=True).stdout
+        self.assertIn(".env", " ".join(json.loads(out)["notes"]))
+        self.assertNotIn("hunter2", self.calls()[0]["prompt"])
 
     def test_one_failure_is_retried(self):
         for bad in ("fail", {"nonsense": 1}):
@@ -205,7 +211,7 @@ class Running(CrossReview):
 
     def test_nothing_to_review_and_bad_reference_stop_early(self):
         self.git("checkout", "-q", "main")
-        self.assertIn("nothing has changed", self.diff(code=1))
+        self.assertIn("nothing tracked has changed", self.diff(code=1))
         self.git("checkout", "-q", "work")
         self.assertEqual(self.script("diff", "--base", "nope", "--author", "claude", "--author-model", "opus").returncode, 1)
         self.assertEqual(self.calls(), [])
@@ -267,11 +273,29 @@ class Settling(CrossReview):
                              env=self.env, capture_output=True, text=True).stdout
         self.assertEqual(json.loads(out)["round"], 1)
 
+    def test_settling_during_a_review_is_kept(self):
+        self.answers(answer(finding(severity="blocker")))
+        self.diff()
+        self.settle("F1", "escalated", "--note", "disputed")
+        self.answers("hang", answer(finding("new")))
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude",
+                                    "--author-model", "opus"], cwd=self.repo, stdout=subprocess.DEVNULL,
+                                   env={**self.env, "DEV_REVIEW_TIMEOUT": "2"})
+        while not self.calls():
+            time.sleep(0.05)
+        self.settle("F1", "rejected", "--note", "user says no", "--user-decided")
+        self.assertEqual(running.wait(), 0)
+        status = json.loads(self.script("status").stdout)
+        self.assertEqual([f["id"] for f in status["settled"]], ["F1"])
+        self.assertEqual([f["id"] for f in status["waiting"]], ["F2"])
+
     def test_stops_after_three_rounds(self):
-        for _ in range(3):
-            report = self.diff()
-        self.assertEqual(report["rounds_left"], 0)
-        self.assertIn("3 rounds are done", self.diff(code=1))
+        self.diff()
+        self.diff()
+        self.answers(answer(finding()))
+        self.assertEqual(self.diff()["rounds_left"], 0)
+        self.assertIn("3 rounds are done. Still open: F1.", self.diff(code=1))
+        self.answers(answer())
         self.assertEqual(self.diff("--restart")["round"], 1)
 
 
