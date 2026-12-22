@@ -24,9 +24,11 @@ install)
     echo "This machine does not have the restriction this script works around. Nothing changed." >&2
     exit 1
   fi
+  # Folders make grep return an error even when it finds something, hence "|| true".
+  other=$(grep -lsE -d skip '^[[:space:]]*(profile .*)?/usr/bin/bwrap' /etc/apparmor.d/* || true)
   if [ -e "$profile" ]; then
     echo "$profile already exists; leaving its contents alone."
-  elif other=$(grep -lE '^[[:space:]]*profile .*/usr/bin/bwrap' /etc/apparmor.d/* 2>/dev/null); then
+  elif [ -n "$other" ]; then
     echo "Another profile already covers bwrap: $other. Nothing changed." >&2
     exit 1
   fi

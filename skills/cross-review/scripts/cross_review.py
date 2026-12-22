@@ -66,11 +66,13 @@ def logged_in(cli):
         return False
 
 
-def family(model):
-    """`claude-opus-5-6` and `opus` are the same reviewer; `gpt-5` and `gpt-5.1` are not."""
-    model = model.lower()
-    match = re.match(r"claude-([a-z]+)", model)
-    return match.group(1) if match else model
+def family(model, cli):
+    """`claude-opus-5-6`, `opus[1m]` and `opus` are the same reviewer; `gpt-5` and `gpt-5.1` are not."""
+    model = model.strip().lower()
+    if cli == "claude":
+        words = [word for word in re.findall(r"[a-z]+", model) if word != "claude"]
+        return words[0] if words else model
+    return model
 
 
 def choose(author, author_model, config):
@@ -88,9 +90,9 @@ def choose(author, author_model, config):
         if author not in written.lower():
             continue
         name = re.search(r"`([^`]+)`", written)
-        if name and family(name.group(1)) == family(author_model):
+        if name and family(name.group(1), author) == family(author_model, author):
             return author, reviewer, "cross-model", why
-        if not name and family(reviewer) != family(author_model):
+        if not name and family(reviewer, author) != family(author_model, author):
             fallback = reviewer
     if fallback:
         return author, fallback, "cross-model", why
@@ -141,6 +143,7 @@ def ask_codex(prompt, model, cwd):
         schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
         schema.write_text(json.dumps(SCHEMA))
         command = ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"', "--ephemeral",
+                   "--skip-git-repo-check",
                    "--color", "never", "--output-schema", str(schema), "-o", str(answer)]
         code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
         if code or not answer.exists():
@@ -175,7 +178,7 @@ def review(name, prompt, reviewer, author_model, cwd):
             answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
-            if kind == "cross-model" and family(used) == family(author_model):
+            if kind == "cross-model" and family(used, cli) == family(author_model, cli):
                 raise NotRun(f"{used} answered, which is the model that did the work")
             return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI"}[cli],
                     "model": used, **answer}
@@ -295,12 +298,33 @@ def fenced(title, text):
 def collect_diff(base, root):
     start = git("merge-base", base, "HEAD").strip()
     diff = git("diff", "--no-ext-diff", "--no-color", start, cwd=root)
-    # Untracked files may be private, such as a stray .env, so they are named but never sent.
+    # Untracked files may be private, such as a stray .env, so they are named in the report, and left out of the diff and the reviewer's copy.
     untracked = git("ls-files", "--others", "--exclude-standard", cwd=root).splitlines()
     if not diff.strip():
         raise Failure(f"nothing tracked has changed since {base}" +
                       (f"; not in git: {', '.join(untracked)}" if untracked else ""))
     return diff, untracked
+
+
+def copy_tracked(root, folder):
+    """Copy the files git knows about, as they are now, without touching the repo's own index."""
+    index = Path(folder, "index")
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    shutil.copy(Path(root, git("rev-parse", "--git-path", "index", cwd=root).strip()), index)
+    copy = Path(folder, "repo")
+    copy.mkdir()
+    for command in (["add", "-u"], ["checkout-index", "--all", f"--prefix={copy}/"]):
+        result = subprocess.run(["git", *command], cwd=root, env=env, capture_output=True, text=True)
+        if result.returncode:
+            raise Failure(f"could not copy the repo for the reviewer: {result.stderr.strip()}")
+    return copy
+
+
+def access(can_read):
+    if can_read:
+        return "\n\nYou can read a copy of the repository in the current folder. Look at the surrounding code before judging."
+    return ("\n\nYou cannot run commands or read the repository. Judge only from what is below, and say so where that "
+            "limits you.")
 
 
 def start(args, subject, spec, root):
@@ -328,16 +352,14 @@ def start(args, subject, spec, root):
         reason = str(error)
         return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}
     can_read = reviewer[0] == "claude" or codex_can_read()
-    if can_read:
-        access = "\n\nYou can read the repository in the current folder. Look at the surrounding code before judging."
-    else:
-        access = "\n\nYou cannot run commands or read the repository. Judge only from what is below, and say so where that limits you."
+    if not can_read:
         notes.append("Codex could not read the repository because its sandbox does not work on this machine")
 
     common = (PROMPTS / "common.md").read_text()
-    prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access + settled_text(ledger) + material for n in names]
-    with ThreadPoolExecutor() as pool:
-        results = list(pool.map(lambda n, p: review(n, p, reviewer, args.author_model, root), names, prompts))
+    prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access(can_read) + settled_text(ledger) + material for n in names]
+    with tempfile.TemporaryDirectory(prefix="cross-review-") as folder, ThreadPoolExecutor() as pool:
+        copy = copy_tracked(root, folder)
+        results = list(pool.map(lambda n, p: review(n, p, reviewer, args.author_model, copy), names, prompts))
     done = [r for r in results if r["status"] == "reviewed"]
     if done:  # a round in which nobody answered does not count
         with locked(path):

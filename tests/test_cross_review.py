@@ -26,7 +26,7 @@ with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = len(log.readlines())
-    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt}) + "\n")
+    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
 answers = json.loads((fake / "answers.json").read_text())
 answer = answers[min(count, len(answers) - 1)]
 if answer == "hang":
@@ -148,7 +148,9 @@ class Choosing(CrossReview):
 
     def test_full_model_id_picks_the_same_pair(self):
         self.configure("no")
-        self.assertEqual(self.diff(model="claude-opus-5-6")["results"][0]["model"], "claude-fable-5")
+        for name in ("claude-opus-5-6", "opus[1m]", "Opus 5.6"):
+            with self.subTest(name):
+                self.assertEqual(self.diff("--restart", model=name)["results"][0]["model"], "claude-fable-5")
 
     def test_no_pair_for_codex_is_not_run(self):
         self.configure("no")
@@ -184,6 +186,16 @@ class Running(CrossReview):
                              capture_output=True, text=True).stdout
         self.assertIn(".env", " ".join(json.loads(out)["notes"]))
         self.assertNotIn("hunter2", self.calls()[0]["prompt"])
+        self.assertNotIn(".env", self.calls()[0]["files"])
+
+    def test_reviewer_reads_a_copy_with_uncommitted_changes(self):
+        (self.repo / "a.py").write_text("uncommitted\n")
+        self.diff()
+        call = self.calls()[0]
+        self.assertEqual(call["a"], "uncommitted\n")
+        self.assertFalse(Path(call["cwd"]).exists())  # removed afterwards
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(status.stdout, " M a.py\n")  # the user's index is untouched
 
     def test_one_failure_is_retried(self):
         for bad in ("fail", {"nonsense": 1}):

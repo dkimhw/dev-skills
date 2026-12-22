@@ -13,7 +13,7 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 ## 1. Run it
 
-Commit the work first; files that are not in git are listed under `notes` but never sent to the reviewer. Write the spec's text to a temporary file if it lives on a tracker.
+Commit the work first; the reviewer works in a temporary copy that holds only files in git, and `notes` lists the ones left out. This keeps a stray `.env` out of its way; it is not a wall, because a Codex reviewer can read other files on the machine if it goes looking. Write the spec's text to a temporary file if it lives on a tracker.
 
 ```sh
 # a branch

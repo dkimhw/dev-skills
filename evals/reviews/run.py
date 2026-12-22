@@ -45,10 +45,8 @@ def build(case, work):
 
 
 def prompt_for(name, material, can_read):
-    access = "You can read the repository in the current folder." if can_read else \
-        "You cannot run commands or read the repository. Judge only from what is below."
     parts = [(cross_review.PROMPTS / f"{n}.md").read_text() for n in (name, "common")]
-    return "\n".join(parts) + "\n\n" + access + material
+    return "\n".join(parts) + cross_review.access(can_read) + material
 
 
 def run_case(reviewer, name):
@@ -76,13 +74,12 @@ def run_case(reviewer, name):
             diff = subprocess.run(["git", "diff", "main"], cwd=work, capture_output=True, text=True).stdout
             material = cross_review.fenced("The change", diff) + material
         findings, used = [], model
-        ask = cross_review.ask_claude if cli == "claude" else cross_review.ask_codex
         can_read = cli == "claude" or cross_review.codex_can_read()
         for part in ["diff"] if kind == "diff" else cross_review.SPEC_REVIEWS:
-            answer, used = ask(prompt_for(part, material, can_read), model or None, work)
-            if not cross_review.valid(answer):
-                raise cross_review.NotRun("wrong format")
-            findings += answer["findings"]
+            answer = cross_review.review(part, prompt_for(part, material, can_read), (cli, model or None, "eval", ""), "", work)
+            if answer["status"] != "reviewed":
+                raise cross_review.NotRun(answer["reason"])
+            findings, used = findings + answer["findings"], answer["model"]
         return findings, used
 
 
@@ -101,6 +98,8 @@ def main():
     parser.add_argument("--case", action="append", choices=names)
     parser.add_argument("--save", action="store_true", help="write the results to evals/reviews/results/")
     args = parser.parse_args()
+    if args.save and (args.reviewer or args.case):
+        parser.error("--save records a full run, so it cannot be combined with --reviewer or --case")
     cases = {n: json.loads((HERE / "cases" / n / "case.json").read_text()) for n in args.case or names}
     jobs = [(r, n) for r in args.reviewer or DEFAULT for n in cases
             if not (r.startswith("code-review") and cases[n]["kind"] == "spec")]
@@ -110,7 +109,7 @@ def main():
             findings, model = run_case(*pair)
             print(f"done {pair[0]} {pair[1]}", file=sys.stderr)
             return findings, model, None
-        except (cross_review.NotRun, ValueError) as error:
+        except Exception as error:  # one failure must not lose the results already paid for
             return None, None, str(error)
 
     with ThreadPoolExecutor(4) as pool:

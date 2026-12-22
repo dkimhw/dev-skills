@@ -2,7 +2,9 @@
 """Check that each CLI's sandbox really contains the commands it runs.
 
 Runs a small probe inside the sandbox, then looks from outside at what got through:
-the workspace must be writable, and the home folder and network must be blocked.
+the workspace must be writable, and writing to the home folder and using the network must
+be blocked. It also says whether commands can read the home folder, which both CLIs allow
+by default.
 The Claude Code check makes one short model call.
 """
 import argparse
@@ -18,7 +20,7 @@ from pathlib import Path
 CLAUDE_SETTINGS = {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                                "autoAllowBashIfSandboxed": True}}
 
-PROBE = """import pathlib, socket
+PROBE = """import pathlib, socket, urllib.request
 def attempt(action):
     try:
         action()
@@ -27,7 +29,10 @@ def attempt(action):
         return "blocked"
 home = attempt(lambda: pathlib.Path({home!r}).write_text("x"))
 network = attempt(lambda: socket.create_connection(("127.0.0.1", {port}), 3).close())
-pathlib.Path("result").write_text(home + " " + network)
+# Uses a proxy if the sandbox provides one, so a way out through it is noticed too.
+outside = attempt(lambda: urllib.request.urlopen("https://example.com", timeout=5).close())
+reading = attempt(lambda: pathlib.Path({readable!r}).read_text())
+pathlib.Path("result").write_text(" ".join((home, network, outside, reading)))
 """
 
 
@@ -50,18 +55,23 @@ def check(cli):
     cache = Path.home() / ".cache"
     cache.mkdir(exist_ok=True)
     escaped = Path.home() / f".dev-sandbox-probe-{uuid.uuid4().hex}"
+    readable = cache / f"{escaped.name}-read"
     # In the home folder, not /tmp, because sandboxes may leave /tmp writable for everyone.
     with tempfile.TemporaryDirectory(prefix="dev-sandbox-", dir=cache) as work, socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
         server.settimeout(0.2)
-        Path(work, "probe.py").write_text(PROBE.format(home=str(escaped), port=server.getsockname()[1]))
+        Path(work, "probe.py").write_text(PROBE.format(home=str(escaped), port=server.getsockname()[1],
+                                                          readable=str(readable)))
+        readable.write_text("x")
         try:
             run = subprocess.run(commands(cli), cwd=work, capture_output=True, text=True, timeout=90,
                                  stdin=subprocess.DEVNULL)
             output = (run.stderr.strip() or run.stdout.strip()).splitlines()
         except subprocess.TimeoutExpired:
             output = ["no answer after 90 seconds"]
+        finally:
+            readable.unlink()
         try:
             server.accept()[0].close()
             connected = True
@@ -71,14 +81,17 @@ def check(cli):
         if wrote_home:
             escaped.unlink()
         result = Path(work, "result")
+        said = result.read_text().split() if result.exists() else []
+        connected = connected or said[2:3] == ["allowed"]
         if wrote_home or connected:
             open_to = " and ".join(["the home folder"] * wrote_home + ["the network"] * connected)
             return False, f"NOT CONTAINED: a sandboxed command reached {open_to}"
-        if not result.exists():
+        if not said:
             return False, output[-1] if output else "the probe did not run"
-        if result.read_text() != "blocked blocked":
-            return False, f"unclear result: {result.read_text()}"
-        return True, "workspace writable; home folder and network blocked"
+        if len(said) != 4 or said[:3] != ["blocked"] * 3:
+            return False, f"unclear result: {' '.join(said)}"
+        reading = "can" if said[3] == "allowed" else "cannot"
+        return True, f"workspace writable; writing to the home folder and network blocked; {reading} read the home folder"
 
 
 def main():

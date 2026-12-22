@@ -108,8 +108,13 @@ class Sandbox(unittest.TestCase):
         self.assertEqual((code, "bwrap: nope" in out), (1, True))
 
     def test_a_working_sandbox_passes(self):
-        code, out = self.check("printf 'blocked blocked' > result")
-        self.assertEqual((code, out[:2]), (0, "ok"))
+        for reading, expected in (("allowed", "can read"), ("blocked", "cannot read")):
+            code, out = self.check(f"printf 'blocked blocked blocked {reading}' > result")
+            self.assertEqual((code, out[:2], expected in out), (0, "ok", True))
+
+    def test_a_way_out_through_a_proxy_is_caught(self):
+        code, out = self.check("printf 'blocked blocked allowed allowed' > result")
+        self.assertEqual((code, "reached the network" in out), (1, True))
 
 
 if __name__ == "__main__":
