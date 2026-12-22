@@ -117,5 +117,77 @@ class Sandbox(unittest.TestCase):
         self.assertEqual((code, "reached the network" in out), (1, True))
 
 
+class UbuntuFix(unittest.TestCase):
+    """Runs a copy of the root script with its paths moved and every system command faked."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.profile = self.tmp / "etc/bwrap-userns-restrict"
+        (self.tmp / "etc/abstractions").mkdir(parents=True)
+        self.loaded = self.tmp / "loaded"
+        self.loaded.write_text("other (enforce)\n")
+        tools = self.tmp / "bin"
+        tools.mkdir()
+        log = self.tmp / "log"
+        log.touch()
+        fakes = {
+            "id": "echo 0", "sysctl": "echo 1",
+            "runuser": 'echo "${CONFINED-unprivileged_userns (enforce)}"',
+            "apt-get": "touch apparmor-profiles_1.deb",
+            "dpkg-deb": "d=files/usr/share/apparmor/extra-profiles; mkdir -p $d; echo shipped > $d/bwrap-userns-restrict",
+            "apparmor_parser": f'[ -z "$PARSER_FAILS" ] || exit 1; case $1 in -r) echo "bwrap (enforce)" >> {self.loaded};; '
+                               f'-R) echo "other (enforce)" > {self.loaded};; esac',
+        }
+        for name, body in fakes.items():
+            (tools / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n{body}\n')
+            (tools / name).chmod(0o755)
+        self.log = log
+        text = (SCRIPT.parent / "ubuntu_sandbox.sh").read_text()
+        text = text.replace("/etc/apparmor.d", str(self.tmp / "etc"))
+        text = text.replace("/sys/kernel/security/apparmor/profiles", str(self.loaded))
+        self.script = self.tmp / "fix.sh"
+        self.script.write_text(text)
+        self.path = f"{tools}:{os.environ['PATH']}"
+
+    def fix(self, *args, **env):
+        return subprocess.run(["bash", str(self.script), *args], cwd=self.tmp, capture_output=True, text=True,
+                              env=dict(os.environ, PATH=self.path, **env))
+
+    def test_install_then_undo(self):
+        for _ in range(2):  # running it again is harmless
+            self.assertEqual(self.fix().returncode, 0)
+        self.assertIn("shipped", self.profile.read_text())
+        self.assertEqual(self.fix("undo").returncode, 0)
+        self.assertFalse(self.profile.exists())
+        self.assertNotIn("bwrap", self.loaded.read_text())
+
+    def test_changes_nothing_unless_the_cause_is_confirmed(self):
+        for confined in ("", "unconfined"):
+            self.assertEqual(self.fix(CONFINED=confined).returncode, 1)
+        self.assertNotIn("apt-get", self.log.read_text())
+        self.assertFalse(self.profile.exists())
+
+    def test_leaves_profiles_it_did_not_install(self):
+        for path in (self.profile, self.tmp / "etc/custom"):
+            with self.subTest(path.name):
+                path.write_text("profile bwrap /usr/bin/bwrap {}\n")
+                self.assertEqual(self.fix().returncode, 1)
+                self.assertNotIn("apparmor_parser", self.log.read_text())
+                if path == self.profile:
+                    self.assertEqual(self.fix("undo").returncode, 1)
+                self.assertTrue(path.exists())
+                path.unlink()
+
+    def test_undo_keeps_the_file_if_it_cannot_unload(self):
+        self.fix()
+        self.assertNotEqual(self.fix("undo", PARSER_FAILS="1").returncode, 0)
+        self.assertTrue(self.profile.exists())
+        self.loaded.unlink()
+        self.assertNotEqual(self.fix("undo").returncode, 0)
+        self.assertTrue(self.profile.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

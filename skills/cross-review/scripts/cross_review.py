@@ -26,6 +26,7 @@ from pathlib import Path
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
 SPEC_REVIEWS = ["comprehension", "codebase-fit", "readiness"]
 MAX_ROUNDS = 3
+BLIND = "COULD NOT READ THE REPOSITORY"
 MAX_DIFF = 400_000  # characters
 TIMEOUT = int(os.environ.get("DEV_REVIEW_TIMEOUT", 900))
 SEVERITIES = ["blocker", "should-fix", "minor"]
@@ -58,7 +59,7 @@ def default_branch():
     for name in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
         if git("rev-parse", "--verify", "-q", name, check=False):
             return name
-    return "HEAD"
+    return None  # not HEAD: that would let a branch vouch for itself
 
 
 # --- choosing a reviewer ----------------------------------------------------
@@ -164,7 +165,7 @@ def ask_codex(prompt, model, cwd):
         code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
-        header = re.search(r"^model: (.+)$", err, re.M)
+        header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
         if not header:
             raise NotRun("codex did not say which model answered")
         try:
@@ -174,7 +175,7 @@ def ask_codex(prompt, model, cwd):
 
 
 def valid(answer):
-    return (isinstance(answer, dict) and isinstance(answer.get("summary"), str)
+    return (isinstance(answer, dict) and set(answer) == set(SCHEMA["required"]) and isinstance(answer["summary"], str)
             and isinstance(answer.get("findings"), list)
             and all(isinstance(f, dict) and set(f) == set(FINDING) and f["severity"] in SEVERITIES
                     and all(isinstance(v, str) for v in f.values()) for f in answer["findings"]))
@@ -196,6 +197,8 @@ def review(name, prompt, reviewer, author_model, cwd):
             answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
+            if name == "codebase-fit" and BLIND in answer["summary"]:
+                raise NotRun("it needs to read the repository, and could not")
             if kind == "cross-model" and family(used, cli) == family(author_model, cli):
                 raise NotRun(f"{used} answered, which is the model that did the work")
             return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI"}[cli],
@@ -340,7 +343,8 @@ def copy_tracked(root, folder):
 
 def access(can_read):
     if can_read:
-        return "\n\nYou can read a copy of the repository in the current folder. Look at the surrounding code before judging."
+        return ("\n\nYou can read a copy of the repository in the current folder. Look at the surrounding code before judging. "
+                f"If reading it fails, start `summary` with exactly: {BLIND}")
     return ("\n\nYou cannot run commands or read the repository. Judge only from what is below, and say so where that "
             "limits you.")
 
@@ -374,10 +378,11 @@ def one_round(args, subject, spec, root, path):
         notes.append("no spec was given, so nothing was checked against one")
 
     config = root / "docs/agents/reviewers.md"
+    base = args.base or default_branch()
     names = ["diff"] if args.command == "diff" else SPEC_REVIEWS
     try:
         reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "",
-                          git("show", f"{args.base or default_branch()}:docs/agents/reviewers.md", check=False))
+                          git("show", f"{base}:docs/agents/reviewers.md", check=False) if base else "")
     except NotRun as error:
         reason = str(error)
         return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}

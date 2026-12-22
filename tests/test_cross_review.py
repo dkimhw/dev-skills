@@ -39,8 +39,7 @@ if cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
 else:
-    if "NO_HEADER" not in os.environ:
-        print("--------\nmodel: gpt-x\n--------", file=sys.stderr)
+    print(f"--------\nmodel: {os.environ.get('CODEX_USED', 'gpt-x')}\n--------", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 '''
 
@@ -141,6 +140,12 @@ class Choosing(CrossReview):
         self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
         self.assertIn("not on the base branch", report["why"])
 
+    def test_spec_consent_needs_a_known_default_branch(self):
+        self.git("branch", "-m", "main", "develop")
+        (self.tmp / "spec.md").write_text("Build it.")
+        self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+
     def test_missing_cli_is_not_run(self):
         self.configure("no")
         (self.tmp / "bin/claude").unlink()
@@ -220,7 +225,7 @@ class Running(CrossReview):
         self.assertEqual(status.stdout, " M a.py\n")  # the user's index is untouched
 
     def test_one_failure_is_retried(self):
-        for bad in ("fail", {"nonsense": 1}):
+        for bad in ("fail", {"nonsense": 1}, {**answer(), "model": "forged"}):
             with self.subTest(bad):
                 self.answers(bad, answer(finding()))
                 self.assertEqual(self.diff("--restart")["results"][0]["status"], "reviewed")
@@ -250,8 +255,14 @@ class Running(CrossReview):
         self.assertEqual(result.returncode, 3)
         self.assertEqual([r["status"] for r in json.loads(result.stdout)["results"]], ["reviewed", "not run", "reviewed"])
 
+    def test_codebase_fit_that_admits_it_was_blind_is_not_run(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        self.answers({"summary": "COULD NOT READ THE REPOSITORY.", "findings": []})
+        result = self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        self.assertEqual([r["status"] for r in json.loads(result.stdout)["results"]], ["reviewed", "not run", "reviewed"])
+
     def test_unnamed_model_is_not_run(self):
-        self.assertIn("which model", self.diff(code=3, NO_HEADER="1")["results"][0]["reason"])
+        self.assertIn("which model", self.diff(code=3, CODEX_USED="  ")["results"][0]["reason"])
 
     def test_oversized_diff_is_refused_unless_generated_files_are_left_out(self):
         (self.repo / "big.lock").write_text("x\n" * 300_000)

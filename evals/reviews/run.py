@@ -76,6 +76,8 @@ def run_case(reviewer, name):
         findings, used = [], model
         can_read = cli == "claude" or cross_review.codex_can_read()
         for part in ["diff"] if kind == "diff" else cross_review.SPEC_REVIEWS:
+            if part == "codebase-fit" and not can_read:
+                raise cross_review.NotRun("the reviewer cannot read the repository")
             answer = cross_review.review(part, prompt_for(part, material, can_read), (cli, model or None, "eval", ""), "", work)
             if answer["status"] != "reviewed":
                 raise cross_review.NotRun(answer["reason"])
@@ -84,9 +86,24 @@ def run_case(reviewer, name):
 
 
 def score(findings, planted):
-    """Which planted problems were found, and which findings match none of them."""
+    """Which planted problems were found, and which findings match none of them.
+
+    One finding counts for one planted problem at most, so vague findings cannot score twice.
+    """
     texts = [" ".join(f[k] for k in ("location", "problem", "consequence", "evidence")) for f in findings]
-    caught = [p for p, pattern in planted.items() if any(re.search(pattern, t, re.I) for t in texts)]
+    matches = {p: [i for i, t in enumerate(texts) if re.search(pattern, t, re.I)] for p, pattern in planted.items()}
+    owner = {}  # finding -> planted problem
+
+    def assign(problem, tried):
+        for i in matches[problem]:
+            if i not in tried:
+                tried.add(i)
+                if i not in owner or assign(owner[i], tried):
+                    owner[i] = problem
+                    return True
+        return False
+
+    caught = [p for p in planted if assign(p, set())]
     extra = [f for f, t in zip(findings, texts) if not any(re.search(p, t, re.I) for p in planted.values())]
     return caught, extra
 

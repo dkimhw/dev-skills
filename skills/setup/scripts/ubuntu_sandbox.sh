@@ -30,14 +30,20 @@ install)
     exit 1
   fi
   # Confirm that this is the cause, as the user whose sandbox fails.
-  if runuser -u "${SUDO_USER:-nobody}" -- unshare --user --map-root-user true 2>/dev/null; then
-    echo "Unprivileged namespaces work for ${SUDO_USER:-nobody}, so something else is wrong. Nothing changed." >&2
+  confined=$(runuser -u "${SUDO_USER:-nobody}" -- unshare --user cat /proc/self/attr/current || true)
+  if [[ "$confined" != unprivileged_userns* ]]; then
+    echo "Could not confirm that Ubuntu's restriction is the cause: a new namespace runs as '$confined'," >&2
+    echo "not 'unprivileged_userns'. Nothing changed." >&2
     exit 1
   fi
   # Folders make grep return an error even when it finds something, hence "|| true".
   other=$(grep -lsE -d skip '^[[:space:]]*(profile .*)?/usr/bin/bwrap' /etc/apparmor.d/* || true)
-  if [ -e "$profile" ]; then
-    echo "$profile already exists; leaving its contents alone."
+  if [ -e "$profile" ] && ! grep -qxF "$mark" "$profile"; then
+    echo "$profile already exists and is not from this script. Load it yourself if you trust it:" >&2
+    echo "  sudo apparmor_parser -r $profile" >&2
+    exit 1
+  elif [ -e "$profile" ]; then
+    echo "$profile is already installed; loading it again."
   elif [ -n "$other" ]; then
     echo "Another profile already covers bwrap: $other. Nothing changed." >&2
     exit 1
@@ -62,7 +68,8 @@ undo)
     exit 1
   fi
   if [ -e "$profile" ]; then
-    if grep -q '^bwrap ' /sys/kernel/security/apparmor/profiles; then
+    loaded=$(cat /sys/kernel/security/apparmor/profiles)  # stops here if it cannot be read
+    if grep -q '^bwrap ' <<< "$loaded"; then
       apparmor_parser -R "$profile"  # stops here if it fails, with the file still in place
     fi
     rm "$profile"

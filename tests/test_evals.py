@@ -29,6 +29,14 @@ class Evals(unittest.TestCase):
                        "problem": "ConnectionError is swallowed", "evidence": "except ConnectionError: continue"}
         self.assertEqual(run.score([only_errors], planted)[0], ["connection errors are swallowed"])
 
+    def test_one_vague_finding_scores_once_but_two_findings_score_twice(self):
+        def finding(problem):
+            return {"severity": "blocker", "location": "", "problem": problem, "consequence": "", "evidence": ""}
+        planted = {"skipped page": "last page|final page", "swallowed error": "silently"}
+        self.assertEqual(len(run.score([finding("silently skips the final page")], planted)[0]), 1)
+        both = [finding("silently skips the final page"), finding("errors on the last page vanish")]
+        self.assertEqual(len(run.score(both, planted)[0]), 2)
+
     def test_scoring(self):
         def finding(problem, severity="blocker"):
             return {"severity": severity, "location": "", "problem": problem, "consequence": "", "evidence": ""}
