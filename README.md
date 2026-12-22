@@ -74,6 +74,8 @@ Try local changes in Claude Code without installing: `claude --plugin-dir .`
 
 Run the tests: `python3 tests/run.py`
 
+Two evals call paid models: `evals/reviews/run.py` measures the reviewers, and `evals/ralph/run.py` runs the whole Ralph loop on a synthetic project.
+
 Bump `version` in both `plugin.json` files when you release, or installed copies will not update.
 
 ## Licences

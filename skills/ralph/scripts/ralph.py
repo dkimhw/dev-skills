@@ -434,7 +434,11 @@ class Ralph:
                 "standards": standards.replace("`<paths>`", ", ".join(rules) or "no file; use only the list below"),
                 "spec": spec.replace("`<full text of the ticket and spec>`",
                                      cross_review.fenced("The ticket and spec", self.material(item)).strip())}
-            full = {n: "\n\n".join([common, intro, p]) + cross_review.access(True) + cross_review.settled_text(ledger)
+            # Every finding above minor costs an attempt, so it has to be worth one.
+            worth = ("Nobody is watching this loop, and each `blocker` or `should-fix` sends the work back. Use them for "
+                     "broken rules, missed requirements, and failures that a realistic caller or input would meet. Rate "
+                     "anything that takes contrived input `minor`.")
+            full = {n: "\n\n".join([common, intro, p, worth]) + cross_review.access(True) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
             reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice

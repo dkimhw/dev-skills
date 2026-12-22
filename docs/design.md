@@ -127,6 +127,7 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 - Scripts: automated tests using fake `claude`, `codex` and `gh` commands.
 - Review skills: specs and diffs with planted problems, scored on how many are caught and how many false alarms are raised.
+- The loop: `evals/ralph/run.py` runs `ralph` for real on a synthetic project whose tickets include a missing decision, a new package and a protected folder, interrupts it once, and scores the branch with tests the agents never saw.
 - End to end: one real `rumbo` ticket before `factory watch` is used.
 
 ## Build order
