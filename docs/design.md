@@ -1,0 +1,142 @@
+# Dev skills: design
+
+Status: agreed 2026-12-22, not yet built. Terms are defined in [CONTEXT.md](../CONTEXT.md).
+
+A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code or Codex can drive, and each can call the other as a reviewer.
+
+## Flow
+
+```
+ideate -> spec -> [cross-review] -> tickets -> implement or ralph -> [cross-review] -> draft PR -> you merge
+                                                    ^
+             factory runs everything from "spec" on, for a labelled issue
+```
+
+## Skills
+
+| Skill | Does | Based on | Started by |
+|---|---|---|---|
+| `start` | Suggests the next step | ask-matt, egm | You |
+| `setup` | Writes per-repo config, checks tools and sandbox | setup-matt-pocock-skills | You |
+| `ideate` | Interview; updates glossary and ADRs | grill-with-docs, grilling, domain-modeling | You |
+| `research` | Answers a question from primary sources | research | Either |
+| `prototype` | Throwaway code to settle a design question | prototype | Either |
+| `code-design` | Deep-module design; compares several designs | codebase-design | Either |
+| `spec` | Turns the conversation into a spec | to-spec | Either |
+| `tickets` | Cuts a spec into tickets with blocking links | to-tickets | Either |
+| `implement` | Pre-flight, then builds one ticket | implement | Either |
+| `tdd` | Red-green reference | tdd | Either |
+| `code-review` | Standards and Spec review of a diff | code-review | Either |
+| `cross-review` | Review of a spec or diff by another model | egm-review, new | Either |
+| `diagnose` | Reproduce-first debugging loop | diagnosing-bugs | Either |
+| `worktree` | Create, reuse, list and clean worktrees | new | Either |
+| `ralph` | Unattended loop over a spec's tickets | new | You |
+| `factory` | Labelled issue to draft PR | new | You |
+
+"You" means no agent can start it. `ralph` and `factory` launch unattended agents, so an agent may only suggest the command.
+
+## Per-repo config
+
+Reuses `docs/agents/issue-tracker.md`, `triage-labels.md` and `domain.md` from mattpocock-skills. GitHub is the primary tracker; local Markdown files are supported. Adds:
+
+- `docs/agents/reviewers.md`: available providers, cross-model pairs, and consent to send code to a second provider.
+- `docs/agents/factory.json`: check commands, limits, and the worktree setup hook.
+
+## implement and pre-flight
+
+1. Check the ticket is clear, unblocked, and that the repo's checks pass before any change.
+2. Choose a route:
+   - **Build now**: one behaviour that fits in one fresh context.
+   - **Split**: several independently testable behaviours, or a migration plus UI. Propose tickets for approval, then suggest `ralph`.
+   - **Send back**: a design decision is missing. Name it and suggest `ideate` or `spec`.
+3. Warn when the diff is likely to exceed about 1,000 lines.
+4. Build with `tdd`, then run `code-review`, then commit.
+
+## Reviews
+
+- `code-review` runs on every ticket. `cross-review` runs on the spec before tickets are cut, and on the full diff before the PR is marked reviewed.
+- Reviewers are goldfish. They get the spec or diff and the repo, never the conversation or the author's reasoning.
+- A spec gets three in parallel: **comprehension** (paraphrases it), **codebase fit** (checks claims against code), **readiness** (could someone build it without deciding anything?).
+- Cross-provider if a second provider is installed, logged in and consented to; otherwise cross-model. The report always names the model used.
+- Cross-provider uses the other CLI's default model. Cross-model uses the pair in `reviewers.md`.
+- Each finding ends as **fixed**, **rejected** with evidence, or **escalated**. You settle disputed blockers.
+- At most 3 rounds. Settled findings stay closed. A reviewer that fails is retried once, then reported as **not run**, never as "no findings".
+
+## worktree
+
+- Location: `../<repo>-worktrees/<issue>-<slug>`. Every skill goes through this script.
+- An existing worktree for the same issue is reused.
+- A per-repo hook installs dependencies and copies env files.
+- `clean` lists worktrees that are clean and merged, and asks before removing them. It never touches others.
+
+## ralph
+
+One spec, one branch, one draft PR, one commit per ticket, one ticket at a time.
+
+Each iteration, the script:
+1. picks the next unblocked ticket;
+2. starts a fresh sandboxed agent in the worktree;
+3. runs the repo's checks itself;
+4. starts a fresh agent for `code-review`, and returns findings to a builder;
+5. commits and records progress.
+
+At the end it runs `cross-review`, pushes, and opens or updates the draft PR. It never merges. Tickets close when the PR merges.
+
+A disputed blocker marks the ticket `ready-for-human`; the loop moves to the next unblocked ticket.
+
+| Limit | Default |
+|---|---|
+| Failed attempts per ticket | 3 |
+| CI fix rounds | 2 |
+| No output | 10 minutes |
+| One iteration | 60 minutes |
+| Total iterations | 2 x tickets |
+
+**Containment.** Agents run in the CLI's OS sandbox and hold no GitHub credentials. `ralph` refuses to start if its sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
+
+## factory
+
+`factory run` makes one pass; `factory watch` keeps polling. Runs on your machine, one issue at a time by default, two at most.
+
+| Label | Meaning | Applied by |
+|---|---|---|
+| `ready-for-spec` (new) | Draft a spec for this issue | You |
+| `needs-approval` (new) | Spec and ticket breakdown are ready to read | Factory |
+| `ready-for-agent` | Approved; build it | You |
+| `ready-for-human` | Stopped; a comment says what was tried | Factory |
+
+- **Gates:** you approve the spec together with its ticket breakdown, and you merge the PR.
+- **Bugs** skip the spec but need a failing test that reproduces them: reproduce, diagnose, confirm it is a bug, test, fix.
+- **Holdout scenarios** are written by a goldfish after approval and stored outside the worktree. A different goldfish runs them at the end. The builder is told which behaviour failed, not the scenario. This discourages gaming but is not airtight on one machine.
+- **Trust:** acts only on issues you labelled, ignores comments from people without write access, and stops if the issue was edited by someone else after you labelled it.
+- **The factory never applies `ready-for-spec`, or `ready-for-agent` to a parent issue.** It shares your GitHub login, so its labels would look like your approval.
+
+## Implementation choices
+
+- One `skills/` folder with a manifest each for Claude Code and Codex.
+- Scripts in Python 3, standard library only.
+- Each skill stays short; detail goes in files read only when needed.
+
+## Testing
+
+- Scripts: automated tests using fake `claude`, `codex` and `gh` commands.
+- Review skills: specs and diffs with planted problems, scored on how many are caught and how many false alarms are raised.
+- End to end: one real `rumbo` ticket before `factory watch` is used.
+
+## Build order
+
+1. Core skills and `worktree`
+2. `cross-review`
+3. `ralph`
+4. `factory`: first for approved issues, then drafting specs
+
+## Known problems and things to verify
+
+- **Codex's sandbox fails on this machine** (`bwrap: loopback: Failed RTM_NEWADDR`). Likely cause: Ubuntu 24.04's limit on unprivileged user namespaces. Needs a one-time `sudo` fix before step 3. It may also stop Codex reviewers running commands in step 2; if so, the diff goes in the prompt and the report says so.
+- **Claude Code's sandbox** has not been tested here. There is no system `bwrap` on the PATH.
+- **No network in the sandbox** means a ticket that adds a dependency cannot install it. Planned handling: the script installs from the changed lockfile between iterations, or the ticket goes to `ready-for-human`.
+- **Built-in worktree commands** in either CLI may ignore our location. Check whether they can be redirected.
+
+## Not included
+
+`triage`, `wayfinder`, `teach`, `wizard`, `handoff`, `retro`, the writing skills, parallel tickets within a spec, hosted runs, and automatic merging.
