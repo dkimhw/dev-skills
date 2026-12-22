@@ -65,7 +65,7 @@ def check(cli):
         try:
             server.accept()[0].close()
             connected = True
-        except TimeoutError:
+        except socket.timeout:  # not the same as TimeoutError before Python 3.10
             connected = False
         wrote_home = escaped.exists()
         if wrote_home:

@@ -14,6 +14,7 @@
 set -euo pipefail
 
 profile=/etc/apparmor.d/bwrap-userns-restrict
+mark="# Installed by dev-skills ubuntu_sandbox.sh"
 
 [ "$(id -u)" = 0 ] || { echo "Run this with sudo." >&2; exit 1; }
 
@@ -37,11 +38,16 @@ install)
     chmod 755 "$work"
     (cd "$work" && apt-get download apparmor-profiles && dpkg-deb -x apparmor-profiles_*.deb files)
     install -m 0644 "$work/files/usr/share/apparmor/extra-profiles/bwrap-userns-restrict" "$profile"
+    echo "$mark" >> "$profile"
   fi
   apparmor_parser -r "$profile"
   echo "Done. To undo: sudo bash $0 undo"
   ;;
 undo)
+  if [ -e "$profile" ] && ! grep -qxF "$mark" "$profile"; then
+    echo "$profile was not installed by this script, so it is left alone." >&2
+    exit 1
+  fi
   if [ -e "$profile" ]; then
     apparmor_parser -R "$profile" || true
     rm "$profile"

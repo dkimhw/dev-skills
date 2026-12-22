@@ -9,6 +9,8 @@
 Prints JSON. Exit codes: 0 reviewed, 3 a review was not run, 1 the request was wrong.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -45,8 +47,8 @@ class NotRun(Exception):
     """A reviewer produced nothing usable."""
 
 
-def git(*args, check=True):
-    result = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+def git(*args, check=True, cwd=None):
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
     if result.returncode and check:
         raise Failure(f"git {' '.join(args)}: {result.stderr.strip()}")
     return result.stdout if result.returncode == 0 else None
@@ -64,6 +66,13 @@ def logged_in(cli):
         return False
 
 
+def family(model):
+    """`claude-opus-5-6` and `opus` are the same reviewer; `gpt-5` and `gpt-5.1` are not."""
+    model = model.lower()
+    match = re.match(r"claude-([a-z]+)", model)
+    return match.group(1) if match else model
+
+
 def choose(author, author_model, config):
     """Return (cli, model or None for its default, kind, why)."""
     other = "codex" if author == "claude" else "claude"
@@ -79,9 +88,9 @@ def choose(author, author_model, config):
         if author not in written.lower():
             continue
         name = re.search(r"`([^`]+)`", written)
-        if name and name.group(1).lower() == author_model.lower():
+        if name and family(name.group(1)) == family(author_model):
             return author, reviewer, "cross-model", why
-        if not name and reviewer.lower() != author_model.lower():
+        if not name and family(reviewer) != family(author_model):
             fallback = reviewer
     if fallback:
         return author, fallback, "cross-model", why
@@ -152,7 +161,7 @@ def valid(answer):
 
 def codex_can_read():
     try:
-        return subprocess.run(["codex", "sandbox", "--", "/bin/true"], capture_output=True, timeout=20,
+        return subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, timeout=20,
                               stdin=subprocess.DEVNULL).returncode == 0
     except subprocess.TimeoutExpired:
         return False
@@ -166,7 +175,7 @@ def review(name, prompt, reviewer, author_model, cwd):
             answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
-            if kind == "cross-model" and re.search(rf"\b{re.escape(author_model)}\b", used, re.I):
+            if kind == "cross-model" and family(used) == family(author_model):
                 raise NotRun(f"{used} answered, which is the model that did the work")
             return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI"}[cli],
                     "model": used, **answer}
@@ -180,9 +189,17 @@ def review(name, prompt, reviewer, author_model, cwd):
 
 def ledger_path(subject):
     key = re.sub(r"[^A-Za-z0-9._-]+", "-", subject)[:80] + "-" + hashlib.sha256(subject.encode()).hexdigest()[:8]
-    path = Path(git("rev-parse", "--git-path", f"dev-cross-review/{key}.json").strip()).absolute()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    # Shared by all of the repo's worktrees, and still there after one is removed.
+    folder = Path(git("rev-parse", "--git-common-dir").strip()).absolute() / "dev-cross-review"
+    folder.mkdir(exist_ok=True)
+    return folder / f"{key}.json"
+
+
+@contextlib.contextmanager
+def locked(path):
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def load(path, subject):
@@ -211,7 +228,7 @@ def settled_text(ledger):
         return ""
     lines = [f"- {f['id']} ({f['state']}) {f['location']}: {f['problem']} Settled with: {f['note']}"
              for f in ledger["findings"]]
-    return ("\n\nEarlier findings that are already settled:\n\n" + "\n".join(lines) +
+    return (fenced("Earlier findings that are already settled", "\n".join(lines)) +
             "\n\nDo not raise these again. The one exception: check each one marked `fixed`, and if the fix does not "
             "work, report it with its id in `reopens`.")
 
@@ -238,6 +255,8 @@ def record(ledger, results):
 
 
 def settle(path, subject, args):
+    if not args.note.strip():
+        raise Failure("the note is empty; say what was done, or give the evidence")
     ledger = load(path, subject)
     finding = next((f for f in ledger["findings"] if f["id"] == args.id), None)
     if not finding:
@@ -245,7 +264,7 @@ def settle(path, subject, args):
     if args.state == "rejected" and finding["severity"] == "blocker" and not args.user_decided:
         raise Failure(f"{args.id} is a blocker, so only the user can reject it. Settle it as escalated and ask them, "
                       "then use --user-decided.")
-    finding.update(state=args.state, note=args.note)
+    finding.update(state=args.state, note=args.note, decided_by="user" if args.user_decided else "author")
     save(path, ledger)
     return summary(ledger)
 
@@ -272,13 +291,13 @@ def fenced(title, text):
     return f"\n\n{title}, between the lines marked {marker}:\n\n{marker}\n{text}\n{marker}"
 
 
-def collect_diff(base):
+def collect_diff(base, root):
     start = git("merge-base", base, "HEAD").strip()
-    diff = git("diff", "--no-ext-diff", "--no-color", start)
-    for name in filter(None, git("ls-files", "--others", "--exclude-standard", "-z").split("\0")):
+    diff = git("diff", "--no-ext-diff", "--no-color", start, cwd=root)
+    for name in filter(None, git("ls-files", "--others", "--exclude-standard", "-z", cwd=root).split("\0")):
         # git exits 1 here simply because the files differ.
         diff += subprocess.run(["git", "diff", "--no-ext-diff", "--no-color", "--no-index", "--", "/dev/null", name],
-                               capture_output=True, text=True, errors="replace").stdout
+                               cwd=root, capture_output=True, text=True, errors="replace").stdout
     if not diff.strip():
         raise Failure(f"nothing has changed since {base}")
     return diff
@@ -289,7 +308,7 @@ def start(args, subject, spec, root):
     ledger = begin_round(path, subject, args.restart)
     notes, material = [], ""
     if args.command == "diff":
-        diff = collect_diff(args.base)
+        diff = collect_diff(args.base, root)
         if len(diff) > MAX_DIFF:
             notes.append(f"the diff was cut from {len(diff)} to {MAX_DIFF} characters, so the end was not reviewed")
             diff = diff[:MAX_DIFF]
@@ -319,8 +338,9 @@ def start(args, subject, spec, root):
         results = list(pool.map(lambda n, p: review(n, p, reviewer, args.author_model, root), names, prompts))
     done = [r for r in results if r["status"] == "reviewed"]
     if done:  # a round in which nobody answered does not count
-        record(ledger, results)
-        save(path, ledger)
+        with locked(path):
+            record(ledger, results)
+            save(path, ledger)
     report = {"kind": reviewer[2], "why": reviewer[3], "round": ledger["rounds"],
               "rounds_left": MAX_ROUNDS - ledger["rounds"], "notes": notes, "results": results}
     return (0 if len(done) == len(results) else 3), report
@@ -362,7 +382,9 @@ def main():
             code, report = start(args, subject, spec, root)
             report = {"subject": subject, **report}
         elif args.command == "settle":
-            report = settle(ledger_path(subject), subject, args)
+            path = ledger_path(subject)
+            with locked(path):
+                report = settle(path, subject, args)
         else:
             report = summary(load(ledger_path(subject), subject))
     except Failure as error:

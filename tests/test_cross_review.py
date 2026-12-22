@@ -137,6 +137,16 @@ class Choosing(CrossReview):
         report = self.diff(code=3, CLAUDE_USED="claude-opus-5")
         self.assertIn("is the model that did the work", report["results"][0]["reason"])
 
+    def test_similar_model_names_are_different_models(self):
+        self.configure("no")
+        with open(self.repo / "docs/agents/reviewers.md", "a") as f:
+            f.write("\n| Any other Codex model | `gpt-x` |\n")
+        self.assertEqual(self.diff(author="codex", model="gpt-x-mini")["results"][0]["model"], "gpt-x")
+
+    def test_full_model_id_picks_the_same_pair(self):
+        self.configure("no")
+        self.assertEqual(self.diff(model="claude-opus-5-6")["results"][0]["model"], "claude-fable-5")
+
     def test_no_pair_for_codex_is_not_run(self):
         self.configure("no")
         report = self.diff(code=3, author="codex", model="gpt-x")
@@ -161,6 +171,13 @@ class Running(CrossReview):
             self.assertIn(expected, prompt)
         self.assertNotIn("SECRET REASONING", prompt)
         self.assertEqual(report["notes"], [])
+
+    def test_new_files_are_included_from_a_subfolder(self):
+        (self.repo / "untracked.py").write_text("brand new\n")
+        (self.repo / "sub").mkdir()
+        subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude", "--author-model",
+                        "opus"], cwd=self.repo / "sub", env=self.env, check=True, capture_output=True)
+        self.assertIn("+brand new", self.calls()[0]["prompt"])
 
     def test_one_failure_is_retried(self):
         for bad in ("fail", {"nonsense": 1}):
@@ -228,6 +245,27 @@ class Settling(CrossReview):
         self.assertIn("tested at b.py:4", self.calls()[0]["prompt"])
         self.assertEqual([f["id"] for f in report["results"][0]["findings"]], ["F1", "F3"])
         self.assertEqual([f["id"] for f in json.loads(self.script("status").stdout)["settled"]], ["F2"])
+
+    def test_a_note_is_required_and_the_decider_is_recorded(self):
+        self.answers(answer(finding()))
+        self.diff()
+        self.assertIn("note is empty", self.settle("F1", "rejected", "--note", " ", code=1))
+        self.assertEqual(self.settle("F1", "rejected", "--note", "x", "--user-decided")["settled"][0]["decided_by"], "user")
+
+    def test_settling_in_parallel_loses_nothing(self):
+        self.answers(answer(*[finding(str(n)) for n in range(8)]))
+        self.diff()
+        running = [subprocess.Popen([sys.executable, str(SCRIPT), "settle", f"F{n}", "fixed", "--note", "x"],
+                                    cwd=self.repo, env=self.env, stdout=subprocess.DEVNULL) for n in range(1, 9)]
+        self.assertEqual([p.wait() for p in running], [0] * 8)
+        self.assertEqual(json.loads(self.script("status").stdout)["waiting"], [])
+
+    def test_rounds_are_shared_between_worktrees(self):
+        self.diff("--subject", "spec-1")
+        self.git("worktree", "add", "-q", str(self.tmp / "other"))
+        out = subprocess.run([sys.executable, str(SCRIPT), "status", "--subject", "spec-1"], cwd=self.tmp / "other",
+                             env=self.env, capture_output=True, text=True).stdout
+        self.assertEqual(json.loads(out)["round"], 1)
 
     def test_stops_after_three_rounds(self):
         for _ in range(3):
