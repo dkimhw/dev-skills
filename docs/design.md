@@ -1,6 +1,6 @@
 # Dev skills: design
 
-Status: agreed 2026-12-22. Steps 1 and 2 are built; steps 3 and 4 are not. Terms are defined in [CONTEXT.md](../CONTEXT.md).
+Status: agreed 2026-12-22. Steps 1 to 3 are built; step 4 is not. Terms are defined in [CONTEXT.md](../CONTEXT.md).
 
 A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code or Codex can drive, and each can call the other as a reviewer.
 
@@ -40,7 +40,7 @@ ideate -> spec -> [cross-review] -> tickets -> implement or ralph -> [cross-revi
 Reuses `docs/agents/issue-tracker.md`, `triage-labels.md` and `domain.md` from mattpocock-skills. GitHub is the primary tracker; local Markdown files are supported. Adds:
 
 - `docs/agents/reviewers.md`: available providers, cross-model pairs, and consent to send code to a second provider.
-- `docs/agents/factory.json`: check commands, limits, and the worktree setup hook.
+- `docs/agents/factory.json`: check commands, limits, the worktree setup hook, the command that adds a package, and folders in the home folder that checks may read. `ralph` reads it from the base branch, so a run cannot change its own rules.
 
 ## implement and pre-flight
 
@@ -92,7 +92,11 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 | One iteration | 60 minutes |
 | Total iterations | 2 x tickets |
 
-**Containment.** Agents run in the CLI's OS sandbox and hold no GitHub credentials. `ralph` refuses to start if its sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
+**Containment.** Agents run in the CLI's OS sandbox with no network, no GitHub credentials and no view of the home folder. The repo's checks and package installs run agent-written or third-party code, so the script contains those too, with `bwrap`; only installs get network access, and `.env` files are hidden from them. `ralph` refuses to start if a sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
+
+**Files only a person may change.** A ticket that touches `.github/`, `docs/agents/` or `.gitmodules` is handed over, because those could run code with the repo's secrets or change the rules of the run.
+
+**What is not covered.** Agents can read ignored files in the worktree, such as a `.env` that the setup hook copied, so put only development values there. Once the branch is pushed, CI runs its code with whatever secrets CI gives pull requests.
 
 ## factory
 
@@ -132,9 +136,9 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 ## Known problems and things to verify
 
-- **Codex's sandbox fails on a fresh Ubuntu 24.04**, and every shell command in a non-interactive run fails with it (`bwrap: loopback: Failed RTM_NEWADDR`). Ubuntu denies all capabilities inside unprivileged user namespaces. Fixed here on 2026-12-22 with `skills/setup/scripts/ubuntu_sandbox.sh`. Where it is not fixed, a Codex reviewer sees only the diff, and the report says so.
-- **Claude Code's sandbox does not work with the profile that fixes Codex's.** It creates a second namespace inside the first, which Ubuntu's strict profile blocks. Claude Code's docs give a looser profile for `bwrap`. Decide before step 3 whether to use that, or to run unattended builders in Codex only.
-- **No network in the sandbox** means a ticket that adds a dependency cannot install it. Planned handling: the script installs from the changed lockfile between iterations, or the ticket goes to `ready-for-human`.
+- **Codex's sandbox fails on a fresh Ubuntu 24.04**, and every shell command in a non-interactive run fails with it (`bwrap: loopback: Failed RTM_NEWADDR`). Ubuntu denies all capabilities inside unprivileged user namespaces. Fixed here on 2026-12-22 with `skills/setup/scripts/ubuntu_sandbox.sh`. Where it is not fixed, a Codex reviewer sees only the diff, and the report says so. By default both CLIs let commands read the home folder; `containment.py` closes that for unattended agents, Codex reviewers and the sandbox check.
+- **Claude Code's sandbox does not work with the profile that fixes Codex's.** It creates a second namespace inside the first, which Ubuntu's strict profile blocks. Claude Code's docs give a looser profile for `bwrap`. Until that is decided, `ralph` builds with Codex on this machine: it picks the first CLI whose sandbox passes. Building with Claude Code is tested with a fake CLI only.
+- **No network in the sandbox** means checks that need one, or a database outside the worktree, fail under `ralph`. New packages are installed by the script between iterations with the repo's own command, or the ticket goes to `ready-for-human`.
 - **Built-in worktree commands**: Claude Code's are redirected to our location by a hook in the plugin. Codex's CLI has no documented setting for it, so start Codex inside a worktree made by our script.
 - **Worktrees sit outside the session's folder**, so either CLI may refuse to edit them until given access. Unattended runs must start the agent inside the worktree.
 

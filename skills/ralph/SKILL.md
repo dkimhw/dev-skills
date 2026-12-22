@@ -1,0 +1,56 @@
+---
+name: ralph
+description: Build all of a spec's tickets unattended, one fresh sandboxed agent per attempt, ending in one cross-reviewed draft pull request. Started by the user only.
+disable-model-invocation: true
+---
+
+# Ralph
+
+A script works through a spec's tickets. For each one it starts a fresh agent in a sandbox, runs the repo's checks itself, has two other fresh agents review the change, and commits. When no more tickets can be built, a different model reviews the whole branch, and the script opens a draft pull request. It never merges.
+
+The script is `scripts/ralph.py` in this skill's folder. It does the work, not you: leave the tickets, the worktree and the tracker alone while it runs.
+
+## 1. Before starting
+
+- The spec is cut into tickets with blocking links (`dev:tickets`), and the user has read them. Nobody answers questions during a run, so vague tickets come back unbuilt. If the spec had no `dev:cross-review`, say so.
+- `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail.
+- Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets plus reviews, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
+
+## 2. Run
+
+```sh
+python3 <this skill's folder>/scripts/ralph.py run <spec>
+```
+
+`<spec>` is the issue number, or the folder in `.scratch/`. It can take hours, so run it in the background, or give the user the command for a terminal of their own. It needs the network, `gh` and the CLI's login, so from inside Codex ask to run it outside the sandbox.
+
+| Option | For |
+|---|---|
+| `--ticket <id>` | One ticket, without the pull request. A good first try in a repo |
+| `--builder claude` or `codex` | Which CLI builds. Default: the first whose sandbox works |
+| `--model <name>` | The builder's model |
+| `--base <branch>` | Building on something other than the default branch |
+
+It refuses to start without a working sandbox. `--dangerously-skip-sandbox` exists for disposable machines; never suggest it as a way past a failing check, and use it only if the user asks for it by name. `setup` explains how to fix a sandbox.
+
+## 3. While it runs
+
+It prints one line per step. `ralph.py status <spec>` shows where it stands and where the agents' full output is. To stop it, interrupt it; running the same command again continues without repeating finished tickets.
+
+| It stops or skips when | What happens |
+|---|---|
+| A ticket fails 3 attempts, needs a decision, or has a disputed blocker | The ticket gets `ready-for-human` and a comment, its unfinished work goes to a local `ralph-unfinished/` branch, and the next unblocked ticket starts |
+| An agent is silent for 10 minutes or runs for 60 | The attempt ends and counts |
+| It has used twice as many attempts as there were tickets | The run stops. Running it again continues |
+| The CLI or a reviewer does not work | The run stops with the work kept, because the tickets are not to blame |
+| CI fails | Up to 2 rounds of fixes, then it is the user's |
+
+The limits are in `factory.json`.
+
+## 4. Report
+
+- The pull request's link, and which tickets are in it
+- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run, failing CI
+- For a handed-over ticket: once the user has answered on the ticket, they remove `ready-for-human` and run the command again. The same pull request is updated
+
+The tickets close when the user merges.

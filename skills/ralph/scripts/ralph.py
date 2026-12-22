@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""Build a spec's tickets unattended, one fresh sandboxed agent at a time, ending in one draft pull request.
+
+  run     work through the tickets; run it again to continue after a stop
+  status  show where a run stands
+
+This script owns git and GitHub. Agents only edit files. Exit codes: 0 every ticket is built and nothing
+needs a person, 2 finished with something for a person, 1 stopped early, 130 interrupted.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+SKILLS = Path(__file__).resolve().parents[2]
+for folder in ("cross-review/scripts", "setup/scripts"):
+    sys.path.insert(0, str(SKILLS / folder))
+import containment  # noqa: E402
+import cross_review  # noqa: E402
+import sandbox_check  # noqa: E402
+from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
+
+PROMPTS = SKILLS / "ralph/prompts"
+CONFIG = "docs/agents/factory.json"
+LIMITS = {"attemptsPerTicket": 3, "ciFixRounds": 2, "noOutputMinutes": 10, "iterationMinutes": 60, "iterationsPerTicket": 2}
+POLL = float(os.environ.get("DEV_RALPH_POLL", 20))  # seconds between looks at CI
+MAX_INSTALLS = 3
+NO_CI = "not run: the pull request has no checks"
+PROTECTED = re.compile(r"(\.github|docs/agents)/|\.gitmodules$")
+PACKAGE = re.compile(r"(@[\w.-]+/)?[A-Za-z0-9][\w.-]*(\[[\w,-]+\])?((@|==|[~^<>=!]=?)[\w.*^~<>=-]+)?")
+SECRET_FILE = re.compile(r"(^|/)(\.env[^/]*|\.npmrc|\.netrc|\.pypirc)$")
+LOCKFILES = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock", "Cargo.lock", "go.sum"]
+MANIFESTS = {*LOCKFILES, "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "Gemfile"}
+TEXT, WORDS = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
+FIELDS = {"status": {"type": "string", "enum": ["done", "needs_human", "needs_dependency"]}, "summary": TEXT,
+          "question": TEXT, "dependencies": WORDS, "notes": TEXT,
+          "disputes": {"type": "array", "items": {
+              "type": "object", "additionalProperties": False, "required": ["id", "evidence"],
+              "properties": {"id": TEXT, "evidence": TEXT}}}}
+OUTCOME = {"type": "object", "additionalProperties": False, "required": list(FIELDS), "properties": FIELDS}
+
+
+class Stop(Exception):
+    """The run cannot go on. Work so far is kept."""
+
+
+class HandOver(Exception):
+    """This piece of work needs a person; others may still go on."""
+
+
+class TimedOut(Exception):
+    pass
+
+
+def say(text):
+    print(f"{time.strftime('%H:%M')} {text}", flush=True)
+
+
+def tail(text, size=4000):
+    return text if len(text) <= size else "[...]\n" + text[-size:]
+
+
+def plain(text):
+    """Text from an agent or a log, made unable to mention people, close issues or hide in comments on GitHub."""
+    text = re.sub(r"@(?=\w)", "@\u200b", text)
+    text = re.sub(r"#(?=\d)|(?<=/issues/)(?=\d)|(?<=/pull/)(?=\d)|\bGH-(?=\d)", lambda m: m.group() + "\u200b", text)
+    return text.replace("<!--", "<\u200b!--").strip()
+
+
+def git(*args, cwd, check=True, raw=False):
+    """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd,
+                            capture_output=True, text=True, errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    if result.returncode:
+        if check:
+            raise Stop(f"git {args[0]} failed: {result.stderr.strip()}")
+        return None
+    return result.stdout if raw else result.stdout.strip()
+
+
+def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None):
+    """Run in its own process group. Stop it after `silent` seconds without output or `limit` seconds in all."""
+    try:
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        return 127, "", str(error)
+    began = last = time.monotonic()
+    chunks = {process.stdout: [], process.stderr: []}
+
+    def read(stream):
+        nonlocal last
+        while data := stream.read1(65536):
+            last = time.monotonic()
+            chunks[stream].append(data)
+            if log:
+                log.write(data)
+                log.flush()
+
+    def write():
+        try:
+            process.stdin.write(prompt.encode())
+            process.stdin.close()
+        except OSError:
+            pass  # it ended without reading everything
+
+    readers = [threading.Thread(target=read, args=(s,), daemon=True) for s in chunks]
+    for thread in [*readers, threading.Thread(target=write, daemon=True)]:
+        thread.start()
+    try:
+        while process.poll() is None:
+            now = time.monotonic()
+            if limit and now - began > limit:
+                raise TimedOut(f"it was stopped after {limit / 60:g} minutes")
+            if silent and now - last > silent:
+                raise TimedOut(f"it was stopped after {silent / 60:g} minutes without output")
+            time.sleep(0.05)
+    finally:
+        try:  # also whatever it left running
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+    for thread in readers:
+        thread.join(5)
+    out, err = (b"".join(chunks[s]).decode(errors="replace") for s in (process.stdout, process.stderr))
+    return process.returncode, out, err
+
+
+def valid(outcome):
+    return (isinstance(outcome, dict) and set(outcome) == set(FIELDS)
+            and outcome["status"] in FIELDS["status"]["enum"]
+            and all(isinstance(outcome[k], str) for k in ("summary", "question", "notes"))
+            and isinstance(outcome["dependencies"], list) and all(isinstance(d, str) for d in outcome["dependencies"])
+            and isinstance(outcome["disputes"], list)
+            and all(isinstance(d, dict) and set(d) == {"id", "evidence"} for d in outcome["disputes"]))
+
+
+def review_prompts():
+    """The two reviewers' prompts, from the code-review skill, so there is one copy of them."""
+    text = (SKILLS / "code-review/SKILL.md").read_text().split("## Reviewer prompts", 1)[1]
+    parts = re.split(r"^### (.+)$", text, flags=re.M)
+    quoted = {name: "\n".join(line[1:].lstrip(" ") for line in body.splitlines() if line.startswith(">"))
+              for name, body in zip(parts[1::2], parts[2::2])}
+    return quoted["Both prompts start with"], quoted["Standards"], quoted["Spec"]
+
+
+def describe(findings):
+    return "\n\n".join(f"{f['id']} ({f['severity']}) {f['location']}\n{f['problem']}\n{f['consequence']}\n"
+                       f"Evidence: {f['evidence']}" for f in findings)
+
+
+class Ralph:
+    def __init__(self, args):
+        self.args = args
+        self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
+        self.tracker = open_tracker(self.root, args.spec)
+        self.id = self.tracker.id
+        self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        path = self.folder / "state.json"
+        self.state = json.loads(path.read_text()) if path.exists() else {
+            "tickets": {}, "current": None, "model": None, "finish": {}}
+        self.iterations, self.handed = 0, set()
+
+    def save(self):
+        temporary = self.folder / "state.tmp"
+        temporary.write_text(json.dumps(self.state, indent=2))
+        temporary.replace(self.folder / "state.json")
+
+    # --- getting ready --------------------------------------------------------
+
+    def prepare(self):
+        self.base = self.args.base or cross_review.default_branch()
+        if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
+            raise Stop("cannot find the branch to build on; name it with --base")
+        self.base = git("rev-parse", "--abbrev-ref", self.base, cwd=self.root) or self.base  # origin/HEAD -> origin/main
+        # From the base, because the branch being built must not change its own checks or limits.
+        try:
+            config = json.loads(git("show", f"{self.base}:{CONFIG}", cwd=self.root, check=False) or "")
+            self.checks = config["checks"]
+            self.limits = {**LIMITS, **config.get("limits", {})}
+            self.install = (config.get("dependencies") or {}).get("install")
+            self.readable = (config.get("sandbox") or {}).get("readable") or []
+        except (ValueError, KeyError, AttributeError):
+            raise Stop(f"{CONFIG} is missing or unreadable on {self.base}. Run setup, and merge what it writes")
+        if not self.checks:
+            raise Stop(f"{CONFIG} on {self.base} lists no checks, so nothing could tell a good change from a bad one")
+        settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
+        if re.search(r"://[^/\s@]*:[^/\s@]+@|authorization:", settings, re.I):
+            raise Stop("this repo's git config holds a password or token, which agents could read. "
+                       "Move it to a credential helper")
+        self.choose_builder()
+
+        spec = self.tracker.spec()
+        self.spec = f"# {spec['title']}\n\n{spec['body']}"
+        self.spec_title = spec["title"]
+        slug = re.sub(r"[^a-z0-9]+", "-", spec["title"].lower()).strip("-")[:40].strip("-") or "spec"
+        made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug,
+                               "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
+        if made.returncode:
+            raise Stop("the worktree could not be made")
+        self.work = Path(made.stdout.strip())
+        self.branch = git("branch", "--show-current", cwd=self.work)
+        if not self.branch or self.branch == self.base.removeprefix("origin/"):
+            raise Stop(f"{self.work} is not on a branch of its own")
+        self.guard()
+        current = self.state["current"]
+        if self.dirty() and not current:
+            raise Stop(f"{self.work} has changes that ralph did not make. Commit or remove them")
+        if not current and not self.done():
+            say("Running the checks before any change")
+            failure = self.run_checks()
+            self.drop_unstaged()
+            if failure:
+                raise Stop(f"the checks already fail, before any change.\n{failure}")
+
+    def choose_builder(self):
+        wanted = [self.args.builder] if self.args.builder else ["claude", "codex"]
+        if self.args.dangerously_skip_sandbox:
+            say("WARNING: no sandbox. Agents can reach everything this user can, credentials included")
+            self.builder = wanted[0]
+            return
+        good, why = sandbox_check.check("checks")
+        if not good:
+            raise Stop(f"the sandbox for running checks does not work: {why}. See setup")
+        reasons = []
+        for cli in wanted:
+            good, why = sandbox_check.check(cli)
+            if good:
+                self.builder = cli
+                for reason in reasons:
+                    say(f"Not using {reason}")
+                return
+            reasons.append(f"{cli}: {why}")
+        raise Stop("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
+
+    # --- the worktree ---------------------------------------------------------
+
+    def dirty(self):
+        return bool(git("status", "--porcelain", cwd=self.work))
+
+    def head(self):
+        return git("rev-parse", "HEAD", cwd=self.work)
+
+    def done(self):
+        """Tickets committed on this branch. Git is the record, so a lost state file repeats nothing."""
+        out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{self.base}..HEAD", cwd=self.work)
+        return set(out.split())
+
+    def guard(self):
+        """A repo inside the worktree could bring its own git config, which git would then run commands from."""
+        for folder, names, files in os.walk(self.work):
+            if Path(folder) != self.work and ".git" in names + files and git(
+                    "check-ignore", "-q", os.path.relpath(folder, self.work), cwd=self.work, check=False) is None:
+                raise Stop(f"there is another git repository in {folder}; ralph does not work with those")
+            names[:] = [n for n in names if n not in (".git", "node_modules", ".venv")]
+
+    def stage(self, start):
+        self.guard()
+        if self.head() != start:  # only possible without a sandbox
+            git("reset", "--soft", start, cwd=self.work)
+        git("add", "-A", cwd=self.work)
+        changed = git("diff", "--cached", "--name-only", "--no-renames", "-z", cwd=self.work).split("\0")
+        if touched := [name for name in changed if PROTECTED.match(name)]:
+            raise HandOver(f"The change touches {', '.join(touched)}, which only a person may change.")
+        return any(changed)
+
+    def drop_unstaged(self):
+        """Remove what the checks left behind, so only what the builder made is reviewed and committed."""
+        git("checkout-index", "--all", "--force", cwd=self.work)
+        git("clean", "-fdq", cwd=self.work)
+
+    def set_aside(self, name):
+        """Move unfinished work to a branch of its own, and return the branch."""
+        self.guard()
+        git("add", "-A", cwd=self.work)
+        branch = None
+        if git("diff", "--cached", "--quiet", cwd=self.work, check=False) is None:
+            tree = git("write-tree", cwd=self.work)
+            commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"Unfinished: {name}", cwd=self.work)
+            branch = stem = f"ralph-unfinished/{name}"
+            count = 1
+            while git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=self.work, check=False):
+                count += 1
+                branch = f"{stem}-{count}"
+            git("update-ref", f"refs/heads/{branch}", commit, cwd=self.work)
+        git("reset", "-q", "--hard", cwd=self.work)
+        git("clean", "-fdq", cwd=self.work)
+        return branch
+
+    # --- running things -------------------------------------------------------
+
+    def contained(self, command, network=False, masked=()):
+        minutes = self.limits["iterationMinutes"]
+        if self.args.dangerously_skip_sandbox:
+            argv = ["bash", "-c", command]
+        else:
+            argv = containment.bwrap(command, self.work, self.readable, network, masked)
+        try:
+            code, out, err = watch(argv, self.work, containment.clean_env(), limit=minutes * 60)
+        except TimedOut as error:
+            return False, str(error)
+        return code == 0, tail(out + err)
+
+    def run_checks(self):
+        """Return what failed, or None."""
+        for command in self.checks:
+            good, output = self.contained(command)
+            if not good:
+                return f"`{command}` failed:\n{output}"
+        return None
+
+    def ask_builder(self, prompt, log):
+        """Return the outcome, or None if the CLI gave nothing usable."""
+        model = self.args.model or ("opus" if self.builder == "claude" else None)
+        limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.limits["iterationMinutes"] * 60}
+        choice = ["--model", model] if model else []
+        env = containment.clean_env(self.builder)
+        with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, open(log, "wb") as output:
+            if self.builder == "claude":
+                command = (["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+                            "--dangerously-skip-permissions"] if self.args.dangerously_skip_sandbox
+                           else containment.claude_run(self.work, self.readable))
+                command += ["--tools", "Bash,Read,Edit,Write,Grep,Glob", "--output-format", "stream-json", "--verbose",
+                            "--json-schema", json.dumps(OUTCOME), *choice]
+                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                outcome = used = None
+                for line in out.splitlines():
+                    try:
+                        event = json.loads(line)
+                        if event.get("type") == "result" and not event["is_error"]:
+                            outcome, usage = event.get("structured_output"), event["modelUsage"]
+                            used = max(usage, key=lambda m: usage[m].get("outputTokens", 0))
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+            else:
+                schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+                schema.write_text(json.dumps(OUTCOME))
+                command = containment.codex_exec(self.work, True, self.readable)
+                if self.args.dangerously_skip_sandbox:
+                    command = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config",
+                               "--ephemeral", "--color", "never"]
+                command += ["--output-schema", str(schema), "-o", str(answer), *choice, "-"]
+                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
+                used = header and header.group(1).strip()
+                try:
+                    outcome = json.loads(answer.read_text())
+                except (OSError, ValueError):
+                    outcome = None
+        if code or not used or not valid(outcome):
+            self.problem = cross_review.last_line(out if code == 0 or not err.strip() else err)
+            return None
+        self.state["model"] = used
+        return outcome
+
+    def code_review(self, item, ledger):
+        """Two fresh, read-only reviewers. Returns their results, or stops the run if either gave nothing."""
+        diff = git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", cwd=self.work, raw=True)
+        if len(diff) > cross_review.MAX_DIFF:
+            raise HandOver(f"The change is {len(diff):,} characters long, which is too big to review. Split the ticket.")
+        intro, standards, spec = review_prompts()
+        common = (cross_review.PROMPTS / "common.md").read_text()
+        with tempfile.TemporaryDirectory(prefix="ralph-review-") as tmp:
+            copy = cross_review.copy_tracked(self.work, tmp)
+            (copy / ".ralph-change.diff").write_text(diff)
+            rules = [n for n in ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "docs/adr/") if (copy / n).exists()]
+            intro = intro.replace("with `<diff command>`", "in `.ralph-change.diff`").replace("`<list>`", "none")
+            prompts = {
+                "standards": standards.replace("`<paths>`", ", ".join(rules) or "no file; use only the list below"),
+                "spec": spec.replace("`<full text of the ticket and spec>`",
+                                     cross_review.fenced("The ticket and spec", self.material(item)).strip())}
+            full = {n: "\n\n".join([common, intro, p]) + cross_review.access(True) + cross_review.settled_text(ledger)
+                    for n, p in prompts.items()}
+            reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
+            with cross_review.ThreadPoolExecutor() as pool:
+                results = list(pool.map(lambda n: cross_review.review(n, full[n], reviewer, "", copy), full))
+        for result in results:
+            if result["status"] != "reviewed":
+                raise Stop(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
+        return results
+
+    # --- one piece of work ----------------------------------------------------
+
+    def material(self, item):
+        parts = [f"Ticket {item['id']}: {item['title']}\n\n{item['body']}"]
+        parts += [f"Comment:\n{comment}" for comment in item.get("comments", [])]
+        return "\n\n---\n\n".join(parts + [f"The spec it belongs to:\n\n{self.spec}"])
+
+    def prompt(self, item, current):
+        text = (PROMPTS / "build.md").read_text() + "\n## Checks\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
+        text += "\n\n## Test-driven development\n\n" + (SKILLS / "tdd/SKILL.md").read_text().split("---", 2)[2]
+        text += cross_review.fenced("The ticket and its spec", self.material(item))
+        if self.dirty():
+            text += ("\n\nAn earlier agent worked on this, and its uncommitted changes are in the worktree. "
+                     "Read them first, then keep, change or remove them as needed.")
+        if current["feedback"]:
+            text += cross_review.fenced("What happened last time", current["feedback"])
+        if findings := [f for f in current["ledger"]["findings"] if f["state"] == "open"]:
+            text += "\n\n" + (PROMPTS / "findings.md").read_text() + cross_review.fenced("The findings", describe(findings))
+        return text
+
+    def add_packages(self, wanted, current):
+        if not wanted:
+            raise HandOver("The agent asked for a dependency but did not name one.")
+        listed = ", ".join(f"`{name}`" for name in wanted)
+        if bad := [name for name in wanted if not PACKAGE.fullmatch(name)]:
+            raise HandOver(f"It needs {listed}. {', '.join(bad)} is not a plain package name, so it was not installed.")
+        if not self.install or "{packages}" not in self.install:
+            raise HandOver(f"It needs {listed}, and `dependencies.install` in {CONFIG} does not say how to add packages.")
+        current["installs"] += 1
+        if current["installs"] > MAX_INSTALLS:
+            raise HandOver(f"It kept asking for packages, most recently {listed}.")
+        say(f"  Installing {', '.join(wanted)}")
+        ignored = git("ls-files", "--others", "--ignored", "--exclude-standard", "-z", cwd=self.work).split("\0")
+        # The package's code runs with network access, so it must find no credentials.
+        masked = [self.work / name for name in ignored if SECRET_FILE.search(name) and "node_modules/" not in name]
+        good, output = self.contained(self.install.replace("{packages}", containment.quoted(wanted)), True, masked)
+        self.guard()
+        if not good:
+            raise HandOver(f"It needs {listed}, and installing failed:\n\n```\n{tail(output, 1500)}\n```")
+        current["packages"] += wanted
+        current["feedback"] = f"These packages are now installed: {', '.join(wanted)}. Continue the ticket."
+
+    def settle(self, outcome, current, item):
+        """Record what the builder did about each open finding."""
+        disputes = {d["id"].strip(): d["evidence"] for d in outcome["disputes"] if d["evidence"].strip()}
+        for finding in current["ledger"]["findings"]:
+            if finding["state"] != "open":
+                continue
+            if finding["id"] not in disputes:
+                finding.update(state="fixed", note="changed by the builder")
+            elif finding["severity"] != "blocker":
+                finding.update(state="rejected", note=disputes[finding["id"]])
+            else:
+                finding.update(state="escalated", note=disputes[finding["id"]])
+                if not item.get("fix"):
+                    raise HandOver(f"A reviewer and the builder disagree on a blocker.\n\n{describe([finding])}\n\n"
+                                   f"The builder's answer: {finding['note']}")
+
+    def build(self, item, limit=None):
+        """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
+        current = self.state["current"]
+        if not current or current["id"] != item["id"]:
+            current = self.state["current"] = {
+                "id": item["id"], "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "",
+                "feedback": item.get("feedback", ""), "ledger": {"rounds": 0, "findings": item.get("findings", [])}}
+        ledger, allowed, broken = current["ledger"], self.limits["attemptsPerTicket"], 0
+
+        def failed(why, detail=""):
+            current["history"].append(why)
+            current["feedback"] = f"{why}\n{detail}".strip()
+            say(f"  {why.splitlines()[0]}")
+
+        while True:
+            if current["attempts"] >= allowed:
+                raise HandOver(f"It did not succeed in {allowed} attempts. The last problem:\n\n{tail(current['feedback'], 1500)}")
+            if limit and self.iterations >= limit:
+                raise Stop(f"the limit of {limit} iterations is reached. Run it again to continue")
+            self.iterations += 1
+            current["attempts"] += 1
+            self.save()
+            say(f"  Attempt {current['attempts']} with {self.builder}")
+            start = self.head()
+            log = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-{self.iterations}.log"
+            try:
+                outcome = self.ask_builder(self.prompt(item, current), log)
+            except TimedOut as error:
+                failed(f"The agent did not finish: {error}.")
+                continue
+            except KeyboardInterrupt:
+                current["attempts"] -= 1
+                raise
+            if outcome is None:  # the CLI's fault, not the ticket's
+                current["attempts"] -= 1
+                broken += 1
+                if broken == 2:
+                    raise Stop(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
+                say(f"  {self.builder} gave no usable answer; trying once more")
+                continue
+            broken = 0
+            current["notes"] += [outcome["notes"]] if outcome["notes"].strip() else []
+            changed = self.stage(start)
+            if outcome["status"] == "needs_human":
+                raise HandOver(outcome["question"].strip() or outcome["summary"])
+            if outcome["status"] == "needs_dependency":
+                current["attempts"] -= 1
+                self.add_packages(outcome["dependencies"], current)
+                current["feedback"] += f"\nThe last agent's notes: {outcome['notes']}"
+                continue
+            current["summary"] = outcome["summary"]
+            self.settle(outcome, current, item)
+            if not changed:
+                if item.get("findings"):
+                    return False
+                failed("The agent said it was done, but changed nothing.")
+                continue
+            say("  Running the checks")
+            failure = self.run_checks()
+            self.drop_unstaged()
+            if failure:
+                failed("The checks failed.", failure)
+                continue
+            say("  Reviewing")
+            results = self.code_review(item, ledger)
+            cross_review.record(ledger, results)
+            for finding in ledger["findings"]:
+                if finding["state"] == "open" and finding["severity"] == "minor":
+                    finding.update(state="noted", note="minor; left for the user")
+            left = [f for f in ledger["findings"] if f["state"] == "open"]
+            if left:
+                failed(f"Review found {len(left)} problem{'s' * (len(left) > 1)}.")
+                if current["attempts"] < allowed or any(f["severity"] == "blocker" for f in left):
+                    current["feedback"] = "Review found problems." if current["attempts"] < allowed else describe(left)
+                    continue
+                for finding in left:
+                    finding.update(state="unresolved", note=f"still open after {allowed} attempts")
+            return True
+
+    def commit(self, subject, current, trailers=()):
+        body = plain(current["summary"])
+        footer = "\n".join([*trailers, *([f"Dependencies: {', '.join(current['packages'])}"] if current["packages"] else [])])
+        git("commit", "-q", "-m", "\n\n".join(p for p in (subject, body, footer) if p), cwd=self.work)
+
+    def keep(self, current, **extra):
+        """What the pull request needs to know once the work is no longer current."""
+        return {"summary": current["summary"], "notes": current["notes"], "packages": current["packages"],
+                "attempts": current["attempts"], "findings": current["ledger"]["findings"], **extra}
+
+    def close_current(self):
+        self.state["current"] = None
+        self.save()
+
+    def do_ticket(self, ticket, limit):
+        say(f"{self.tracker.ref(ticket['id'])} {ticket['title']}")
+        try:
+            self.build(ticket, limit)
+        except HandOver as reason:
+            current = self.state["current"]
+            branch = self.set_aside(ticket["id"])
+            text = f"Ralph stopped on this ticket.\n\n{plain(str(reason))}"
+            if current["history"]:
+                text += "\n\nWhat was tried:\n" + "\n".join(f"{n}. {plain(h)}" for n, h in enumerate(current["history"], 1))
+            text += f"\n\nThe unfinished work is on the local branch `{branch}`." if branch else ""
+            text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
+            self.handed.add(ticket["id"])
+            self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason))
+            self.close_current()
+            self.tracker.hand_over(ticket["id"], text)
+            say(f"  Handed over: {str(reason).splitlines()[0]}")
+            return
+        current = self.state["current"]
+        self.commit(f"{ticket['title']} ({self.tracker.ref(ticket['id'])})", current, [f"Ralph-Ticket: {ticket['id']}"])
+        self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="done")
+        self.close_current()
+        say("  Committed")
+
+    def fix(self, title, feedback="", findings=()):
+        """Build a follow-up fix. Returns the findings as settled, and why it was handed over, if it was."""
+        number = self.state["fixes"] = self.state.get("fixes", 0) + 1
+        item = {"id": f"fix-{number}", "title": title, "body": "Fix what is described below, and nothing else.", "fix": True,
+                "feedback": feedback, "findings": [dict(f) for f in findings]}
+        say(title)
+        reason = None
+        try:
+            if self.build(item):
+                self.commit(title, self.state["current"])
+        except HandOver as error:
+            reason = str(error)
+            branch = self.set_aside(item["id"])
+            reason += f"\nThe unfinished fix is on the local branch `{branch}`." if branch else ""
+        current = self.state["current"]
+        self.state["finish"].setdefault("fixes", []).append(self.keep(current, title=title, reason=reason))
+        self.close_current()
+        return {f["id"]: f for f in current["ledger"]["findings"]}, reason
+
+    # --- the loop -------------------------------------------------------------
+
+    def sort_out(self, tickets):
+        """Return (tickets that can be built now, tickets that cannot, with the reason)."""
+        done, ready, waiting = self.done(), [], []
+        for ticket in tickets:
+            if ticket["closed"] or ticket["id"] in done:
+                continue
+            blockers = [b["id"] for b in ticket["blockers"] if not b["closed"] and b["id"] not in done]
+            if HUMAN in ticket["labels"] or ticket["id"] in self.handed:
+                waiting.append((ticket, "needs a person"))
+            elif blockers:
+                waiting.append((ticket, "waits for " + ", ".join(self.tracker.ref(b) for b in blockers)))
+            else:
+                ready.append(ticket)
+        current = self.state["current"]
+        ready.sort(key=lambda t: not (current and t["id"] == current["id"]))  # finish what was started
+        return ready, waiting
+
+    def run(self):
+        self.prepare()
+        tickets = self.tracker.tickets()
+        if not tickets:
+            raise Stop("this spec has no tickets. Cut it up with dev:tickets first")
+        ready, waiting = self.sort_out(tickets)
+        limit = max(self.limits["attemptsPerTicket"], self.limits["iterationsPerTicket"] * len(ready + waiting))
+        current = self.state["current"]
+        if current and current["id"] not in [t["id"] for t in ready]:
+            branch = self.set_aside(current["id"])
+            say(f"Set aside unfinished work on {current['id']}" + (f" in {branch}" if branch else ""))
+            self.close_current()
+        if self.args.ticket:
+            wanted = self.args.ticket.lstrip("#")
+            chosen = next((t for t in ready if t["id"] == wanted), None)
+            if not chosen:
+                why = next((w for t, w in waiting if t["id"] == wanted), "it is done, or not part of this spec")
+                raise Stop(f"{self.args.ticket} cannot be built now: {why}")
+            if current and self.state["current"] and current["id"] != wanted:
+                raise Stop(f"{current['id']} is unfinished; continue that first")
+            self.do_ticket(chosen, limit)
+            say(f"The branch {self.branch} is in {self.work}. Run without --ticket to do the rest and open the pull request")
+            return 2 if self.handed else 0
+        while ready:
+            self.do_ticket(ready[0], limit)
+            tickets = self.tracker.tickets()  # read again: a person may have changed something meanwhile
+            ready, waiting = self.sort_out(tickets)
+        for ticket, why in waiting:
+            say(f"{self.tracker.ref(ticket['id'])} not built: {why}")
+        if self.head() == git("merge-base", self.base, "HEAD", cwd=self.work):
+            say("Nothing was built, so there is no pull request")
+            return 2
+        return self.finish(tickets, waiting)
+
+    # --- finishing ------------------------------------------------------------
+
+    def changed_files(self):
+        start = git("merge-base", self.base, "HEAD", cwd=self.work)
+        return git("diff", "--name-only", "-z", start, "HEAD", cwd=self.work).split("\0")
+
+    def cross_review(self, tickets, waiting):
+        script = str(SKILLS / "cross-review/scripts/cross_review.py")
+        subject = ["--subject", f"ralph-{self.id}"]
+        done = self.done()
+        text = self.spec + "".join(f"\n\n---\n\nTicket {t['id']}: {t['title']}\n\n{t['body']}" for t in tickets if t["id"] in done)
+        if waiting:
+            text += "\n\n---\n\nNot built yet, so not missing from this change: " + ", ".join(t["title"] for t, _ in waiting)
+        excluded = [part for name in self.changed_files() if Path(name).name in LOCKFILES for part in ("--exclude", name)]
+        review = self.state["finish"]["review"] = {"rounds": 0, "reason": None, "findings": []}
+
+        def call(*args):
+            result = subprocess.run([sys.executable, script, *args, *subject], cwd=self.work, capture_output=True, text=True)
+            try:
+                return json.loads(result.stdout)
+            except ValueError:
+                return {"error": cross_review.last_line(result.stderr)}
+
+        def settle(finding, state, note):
+            call("settle", finding["id"], state, "--note", note)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".md") as spec:
+            spec.write(text)
+            spec.flush()
+            for number in range(1, cross_review.MAX_ROUNDS + 1):
+                say(f"Cross-review, round {number}")
+                report = call("diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
+                              self.state["model"] or "unknown", *excluded, *(["--restart"] if number == 1 else []))
+                result = report.get("results", [{"status": "not run", "reason": report.get("error")}])[0]
+                if result["status"] != "reviewed":
+                    review["reason"] = result["reason"]
+                    say(f"  Not run: {result['reason']}")
+                    break
+                review.update(rounds=number, kind=report["kind"], why=report["why"], model=result["model"], notes=report["notes"])
+                serious = [f for f in result["findings"] if f["severity"] != "minor"]
+                for finding in result["findings"]:
+                    if finding["severity"] == "minor":
+                        settle(finding, "escalated", "minor; left for the user")
+                say(f"  {result['model']}: {len(serious)} to settle, {len(result['findings']) - len(serious)} minor")
+                if not serious or number == cross_review.MAX_ROUNDS:
+                    break
+                settled, reason = self.fix(f"Address cross-review findings, round {number}", findings=serious)
+                for finding in serious:
+                    after = settled[finding["id"]]
+                    if reason or after["state"] not in ("fixed", "rejected"):
+                        settle(finding, "escalated", (reason or after["note"]).strip() or "not settled")
+                    else:
+                        settle(finding, after["state"], after["note"])
+                if reason:
+                    break
+        ledger = call("status")
+        review["findings"] = ledger.get("settled", []) + ledger.get("waiting", [])
+        self.save()
+
+    def finish(self, tickets, waiting):
+        finish = self.state["finish"]
+        if finish.get("head") != self.head():
+            finish = self.state["finish"] = {}
+            self.cross_review(tickets, waiting)
+            finish["head"] = finish["reviewed"] = self.head()
+            self.save()
+        if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \
+                subprocess.run(["gh", "repo", "view"], cwd=self.root, capture_output=True).returncode:
+            say(f"There is no GitHub repository to push to. The finished branch is {self.branch}, in {self.work}")
+            finish["ci"] = "not run: there is no GitHub repository"
+        else:
+            number = self.publish(tickets, waiting)
+            self.follow_ci(number)
+            finish["head"] = self.head()
+            self.publish(tickets, waiting)  # now with the CI result
+        self.save()
+        problems = self.needs_you(waiting)
+        for problem in problems:
+            say(f"Needs you: {problem.splitlines()[0]}")
+        return 2 if problems else 0
+
+    def gh(self, *args, check=True, text=None):
+        result = subprocess.run(["gh", *args], cwd=self.work, capture_output=True, text=True, input=text, timeout=180)
+        if result.returncode and check:
+            raise Stop(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
+        return result.stdout
+
+    def publish(self, tickets, waiting):
+        """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+        git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+        start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
+        text = f"{start}\n{self.description(tickets, waiting)[:60000]}\n{end}"
+        found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "open", "--json", "number,body,url"))
+        if found:
+            body = found[0]["body"].replace("\r\n", "\n")
+            old = re.compile(re.escape(start) + ".*?" + re.escape(end), re.S)
+            body = old.sub(lambda _: text, body, count=1) if old.search(body) else f"{body}\n\n{text}"
+            self.gh("pr", "edit", str(found[0]["number"]), "--body-file", "-", text=body)
+            number, url = found[0]["number"], found[0]["url"]
+        else:
+            url = self.gh("pr", "create", "--draft", "--base", self.base.removeprefix("origin/"), "--head", self.branch,
+                          "--title", self.spec_title, "--body-file", "-", text=text).strip().splitlines()[-1]
+            number = int(url.rstrip("/").rsplit("/", 1)[1])
+        self.state["finish"]["url"] = url
+        self.save()
+        say(f"Draft pull request: {url}")
+        return number
+
+    def ci_result(self, number):
+        """Wait for CI on the current commit. Returns (state, failed checks)."""
+        deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
+        expected = (self.work / ".github/workflows").is_dir()
+        empty = 0
+        while time.monotonic() < deadline:
+            seen = json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid"))["headRefOid"] == self.head()
+            try:
+                checks = json.loads(self.gh("pr", "checks", str(number), "--json", "name,bucket,link", check=False) or "[]")
+            except ValueError:
+                checks = []
+            if seen and checks and not any(c["bucket"] == "pending" for c in checks):
+                bad = [c for c in checks if c["bucket"] in ("fail", "cancel")]
+                return ("failed" if bad else "passed"), bad
+            if seen and not checks:
+                empty += 1
+                if not expected or empty > 6:  # it can take a moment for them to appear
+                    return "none", []
+            time.sleep(POLL)
+        return "still running", []
+
+    def follow_ci(self, number):
+        rounds = self.limits["ciFixRounds"]
+        for attempt in range(rounds + 1):
+            say("Waiting for CI")
+            state, bad = self.ci_result(number)
+            names = ", ".join(c["name"] for c in bad)
+            self.state["finish"]["ci"] = {"passed": "passed", "none": NO_CI,
+                                          "still running": "still running when ralph stopped waiting"}.get(state, f"failed: {names}")
+            say(f"  CI: {self.state['finish']['ci']}")
+            if state != "failed" or attempt == rounds:
+                return
+            log = ""
+            for check in bad:
+                run = re.search(r"/actions/runs/(\d+)", check["link"] or "")
+                output = self.gh("run", "view", run.group(1), "--log-failed", check=False) if run else ""
+                log += f"{check['name']} failed: {check['link']}\n{tail(output, 6000)}\n\n"
+            before = self.head()
+            _, reason = self.fix(f"Fix failing CI, round {attempt + 1}", feedback=log)
+            if reason or self.head() == before:
+                self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
+                return
+            git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+
+    # --- reporting ------------------------------------------------------------
+
+    def needs_you(self, waiting):
+        """Everything a person has to look at, one string each."""
+        ref, state, finish = self.tracker.ref, self.state["tickets"], self.state["finish"]
+        found = []
+        for ticket, why in waiting:
+            reason = state.get(ticket["id"], {}).get("reason") if why == "needs a person" else None
+            found.append(f"{ref(ticket['id'])} {ticket['title']}: {why}" + (f". {plain(reason)}" if reason else ""))
+        done = self.done()
+        works = [(ref(i), t) for i, t in state.items() if i in done]
+        works += [(f["title"], f) for f in finish.get("fixes", [])]
+        for name, work in works:
+            found += [f"{name}: unresolved {f['severity']} at {plain(f['location'])}: {plain(f['problem'])}"
+                      for f in work["findings"] if f["state"] == "unresolved"]
+        review = finish.get("review", {})
+        if review.get("reason"):
+            found.append(f"The cross-review was not run: {plain(review['reason'])}")
+        found += [f"Cross-review {f['id']} ({f['severity']}, {f['state']}) at {plain(f['location'])}: {plain(f['problem'])}"
+                  + (f" Note: {plain(f['note'])}" if f["note"] else "")
+                  for f in review.get("findings", []) if f["state"] in ("open", "escalated") and f["severity"] != "minor"]
+        if finish.get("ci", "passed") not in ("passed", NO_CI):
+            found.append(f"CI {plain(finish['ci'])}")
+        return found
+
+    def description(self, tickets, waiting):
+        github, done, state = self.tracker.kind == "github", self.done(), self.state["tickets"]
+        finish, titles = self.state["finish"], {t["id"]: t["title"] for t in tickets}
+        works = [state[i] for i in state if i in done] + finish.get("fixes", [])
+        lines = ["## Tickets", ""]
+        for ticket in [t for t in titles if t in done]:
+            lines.append(f"- {'Closes ' if github else ''}{self.tracker.ref(ticket)}: {titles[ticket]}")
+            if summary := state.get(ticket, {}).get("summary"):
+                lines.append("  " + plain(summary).replace("\n", "\n  "))
+        if github and not waiting:
+            lines += ["", f"Closes #{self.id}"]
+        lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting)] or ["Nothing."])
+        review = finish.get("review", {})
+        lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit passed the "
+                  "checks and a review by two fresh agents using the same CLI."]
+        if review.get("model"):
+            lines.append(f"- {review['kind'].capitalize()} review by {review['model']}, {review['rounds']} round(s) ({plain(review['why'])}).")
+            lines += [f"- {plain(note)}" for note in review["notes"]]
+            if finish.get("reviewed") != self.head():
+                lines.append("- The CI fixes came after that review, so it did not cover them.")
+        rejected = [f for w in works for f in w["findings"] if f["state"] == "rejected"]
+        rejected += [f for f in review.get("findings", []) if f["state"] == "rejected" and f["id"] not in {r["id"] for r in rejected}]
+        lines += [f"- The builder rejected: {plain(f['problem'])} Evidence: {plain(f['note'])}".replace("\n", " ") for f in rejected]
+        minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
+        minor += [f for f in review.get("findings", []) if f["severity"] == "minor" and f["state"] == "escalated"]
+        lines += [f"- Minor, not fixed, {plain(f['location'])}: {plain(f['problem'])}".replace("\n", " ") for f in minor]
+        if finish.get("ci"):
+            lines.append(f"- CI: {plain(finish['ci'])}")
+        lines += ["- Checks: " + ", ".join(f"`{c}`" for c in self.checks)]
+        added = [p for w in works for p in w["packages"]]
+        manifests = [n for n in self.changed_files() if Path(n).name in MANIFESTS]
+        if added or manifests:
+            lines += ["", "## Dependencies", ""] + [f"- Added `{p}`" for p in added]
+            lines += [f"- Changed: {', '.join(f'`{n}`' for n in manifests)}"] if manifests else []
+        notes = [n for w in works for n in w["notes"]]
+        if notes:
+            lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]
+        return "\n".join(lines)
+
+    def show(self):
+        state = self.state
+        for number, ticket in state["tickets"].items():
+            print(f"{self.tracker.ref(number)} {ticket['title']}: {ticket['outcome']}, {ticket['attempts']} attempt(s)")
+        if current := state["current"]:
+            print(f"In progress: {current['id']}, {current['attempts']} attempt(s)")
+        if state["finish"].get("url"):
+            print(f"{state['finish']['url']} (CI: {state['finish'].get('ci', 'unknown')})")
+        print(f"Logs: {self.folder}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "status"):
+        p = commands.add_parser(name)
+        p.add_argument("spec", help="the spec's issue number, or its folder in .scratch/")
+        if name == "run":
+            p.add_argument("--ticket", help="build only this ticket, and stop before the pull request")
+            p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
+            p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
+            p.add_argument("--base", help="the branch to build on (default: the default branch)")
+            p.add_argument("--dangerously-skip-sandbox", action="store_true",
+                           help="for disposable machines only: agents can reach everything you can")
+    args = parser.parse_args()
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    ralph = None
+    try:
+        ralph = Ralph(args)
+        if args.command == "status":
+            return ralph.show()
+        with open(ralph.folder / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another run is working on this spec")
+            code = ralph.run()
+    except (Stop, TrackerError, cross_review.Failure, subprocess.TimeoutExpired) as error:
+        if ralph and args.command == "run" and "another run" not in str(error):
+            ralph.save()
+        sys.exit(f"ralph: {error}")
+    except KeyboardInterrupt:
+        if ralph:
+            ralph.save()
+        print("ralph: interrupted. Run the same command to continue", file=sys.stderr)
+        cross_review.stop_all()
+        os._exit(130)  # without waiting for the threads that ran them
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

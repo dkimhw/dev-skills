@@ -25,3 +25,4 @@ Every adapted file has been changed from the original.
 | `implement` | mattpocock/skills `implement` | 1.2.3 |
 | `start` | mattpocock/skills `ask-matt` | 1.2.3 |
 | `cross-review` | google/elephant-goldfish-model review workflow and reviewer roles | 0.2.0 |
+| `ralph` | New; the name and the idea of a fresh agent per iteration are Geoffrey Huntley's | |

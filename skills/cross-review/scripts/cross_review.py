@@ -23,6 +23,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "setup/scripts"))
+import containment  # noqa: E402
+
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
 SPEC_REVIEWS = ["comprehension", "codebase-fit", "readiness"]
 MAX_ROUNDS = 3
@@ -119,6 +122,15 @@ def choose(author, author_model, config, base_config):
 # --- running a reviewer -----------------------------------------------------
 
 
+RUNNING = set()
+
+
+def stop_all():
+    for process in list(RUNNING):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
 def run(command, prompt, cwd):
     """Run in its own process group, so a timeout also stops anything it started."""
     try:
@@ -126,6 +138,7 @@ def run(command, prompt, cwd):
                                    stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     except OSError as error:
         raise NotRun(f"could not start {command[0]}: {error.strerror}")
+    RUNNING.add(process)
     try:
         out, err = process.communicate(prompt, timeout=TIMEOUT)
     except BaseException as error:
@@ -134,6 +147,8 @@ def run(command, prompt, cwd):
         if isinstance(error, subprocess.TimeoutExpired):
             raise NotRun(f"no answer after {TIMEOUT} seconds")
         raise
+    finally:
+        RUNNING.discard(process)
     return process.returncode, out, err
 
 
@@ -164,9 +179,7 @@ def ask_codex(prompt, model, cwd):
     with tempfile.TemporaryDirectory() as tmp:
         schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
         schema.write_text(json.dumps(SCHEMA))
-        command = ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"', "--ephemeral",
-                   "--skip-git-repo-check",
-                   "--color", "never", "--output-schema", str(schema), "-o", str(answer)]
+        command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(schema), "-o", str(answer)]
         code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
@@ -188,8 +201,10 @@ def valid(answer):
 
 def codex_can_read():
     try:
-        return subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, timeout=20,
-                              stdin=subprocess.DEVNULL).returncode == 0
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "file").touch()
+            return subprocess.run(["codex", "sandbox", *containment.codex_config(tmp, write=False), "--", "cat", "file"],
+                                  cwd=tmp, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

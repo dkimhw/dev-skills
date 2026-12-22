@@ -207,7 +207,8 @@ class Running(CrossReview):
         self.diff()
         self.diff("--restart", author="codex", model="gpt-x")
         codex, claude = (c["args"] for c in self.calls())
-        self.assertEqual(codex[codex.index("--sandbox") + 1], "read-only")
+        self.assertIn('permissions.dev.extends=":read-only"', codex)
+        self.assertIn("permissions.dev.network.enabled=false", codex)
         self.assertEqual(claude[claude.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("dontAsk", claude)
 

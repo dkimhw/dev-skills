@@ -1,11 +1,13 @@
 """Runs setup_repo.py in temporary repos, with fake CLIs on the PATH."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "skills/setup/scripts/setup_repo.py"
 WRITE = ("write", "--tracker", "github", "--second-provider", "no", "--check", "make lint", "--check", "make test")
@@ -108,13 +110,65 @@ class Sandbox(unittest.TestCase):
         self.assertEqual((code, "bwrap: nope" in out), (1, True))
 
     def test_a_working_sandbox_passes(self):
-        for reading, expected in (("allowed", "can read"), ("blocked", "cannot read")):
-            code, out = self.check(f"printf 'blocked blocked blocked {reading}' > result")
-            self.assertEqual((code, out[:2], expected in out), (0, "ok", True))
+        code, out = self.check("printf 'blocked blocked blocked blocked' > result")
+        self.assertEqual((code, out[:2]), (0, "ok"))
+
+    def test_a_readable_home_folder_is_caught(self):
+        code, out = self.check("printf 'blocked blocked blocked allowed' > result")
+        self.assertEqual((code, "NOT CONTAINED: a sandboxed command could read the home folder" in out), (1, True))
 
     def test_a_way_out_through_a_proxy_is_caught(self):
         code, out = self.check("printf 'blocked blocked allowed allowed' > result")
         self.assertEqual((code, "reached the network" in out), (1, True))
+
+
+class Containment(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import containment
+        self.containment = containment
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.root = self.home / "code/work"
+        for path in (self.root, self.home / "code/other", self.home / ".config/gh", self.home / ".nvm"):
+            path.mkdir(parents=True)
+        (self.home / ".netrc").touch()
+        os.symlink(self.home / "code", self.home / "link")
+        patch = mock.patch.dict(os.environ, {"HOME": str(self.home), "GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x",
+                                             "SSH_AUTH_SOCK": "x", "OPENAI_API_KEY": "x", "LC_ALL": "C"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_everything_in_the_home_folder_but_the_work_is_hidden_from_codex(self):
+        hidden = self.containment.others({self.root, self.home / ".nvm"}, self.home)
+        self.assertEqual([str(Path(p).relative_to(self.home)) for p in hidden], [".config", ".netrc", "code/other"])
+        config = " ".join(self.containment.codex_config(self.root, readable=["~/.nvm"]))
+        self.assertIn('.config"="deny"', config)
+        self.assertNotIn(".nvm", config)
+
+    def test_no_tokens_in_the_environment(self):
+        agent, checks = self.containment.clean_env("codex"), self.containment.clean_env()
+        for name in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK"):
+            self.assertNotIn(name, agent)
+        self.assertEqual((agent["OPENAI_API_KEY"], agent["LC_ALL"]), ("x", "C"))
+        self.assertNotIn("OPENAI_API_KEY", checks)
+
+    @unittest.skipUnless(shutil.which("bwrap") and subprocess.run(
+        ["bwrap", "--ro-bind", "/", "/", "--unshare-all", "true"], capture_output=True).returncode == 0, "no working bwrap")
+    def test_real_bwrap(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / ".env").write_text("private")
+        command = "cat ~/.nvm/x ~/code/other/x .env; echo ok > made; touch .git/x || true; ls -A ~; git status -s"
+        (self.home / ".nvm/x").write_text("tool")
+        (self.home / "code/other/x").write_text("private")
+        run = subprocess.run(self.containment.bwrap(command, self.root, readable=["~/.nvm"], masked=[self.root / ".env"]),
+                             capture_output=True, text=True)
+        self.assertNotIn("private", run.stdout)
+        self.assertIn("tool", run.stdout)
+        self.assertNotIn(".config", run.stdout)
+        self.assertTrue((self.root / "made").exists())
+        self.assertFalse((self.root / ".git/x").exists())
 
 
 class UbuntuFix(unittest.TestCase):
