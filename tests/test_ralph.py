@@ -182,7 +182,8 @@ class Ralph(unittest.TestCase):
 
     def lines(self, name):
         path = self.fake / name
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        # A line without its end is still being written.
+        return [json.loads(line) for line in path.read_text().splitlines(True) if line.endswith("\n")] if path.exists() else []
 
     def calls(self, role):
         return [c for c in self.lines("log") if c["role"] == role]

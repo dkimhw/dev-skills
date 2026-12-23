@@ -178,13 +178,27 @@ class Ralph:
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
-        self.tracker = open_tracker(self.root, args.spec)
+        self.tracker = self.open_tracker()
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.load()
         self.iterations, self.handed = 0, set()
         self.deadline = float("inf")
+
+    # The factory changes these four. See skills/factory/scripts/build.py.
+
+    def open_tracker(self):
+        return open_tracker(self.root, self.args.spec)
+
+    def accept(self, tickets, waiting, last=False):
+        """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
+
+    def more_needs(self):
+        return []
+
+    def more_sections(self):
+        return []
 
     def load(self):
         path = self.folder / "state.json"
@@ -198,7 +212,8 @@ class Ralph:
 
     # --- getting ready --------------------------------------------------------
 
-    def prepare(self):
+    def configure(self):
+        """Everything that needs no worktree: the base branch, its config, and a builder whose sandbox works."""
         self.base = self.args.base or cross_review.default_branch()
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
@@ -221,6 +236,8 @@ class Ralph:
                        "Move it to a credential helper")
         self.choose_builder()
 
+    def prepare(self):
+        self.configure()
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
@@ -361,7 +378,7 @@ class Ralph:
                                    limit=limit or self.limits["iterationMinutes"] * 60)
         except TimedOut as error:
             return False, str(error)
-        return code == 0, tail(out + err)
+        return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
 
     def run_checks(self):
         """Return what failed, or None."""
@@ -371,8 +388,9 @@ class Ralph:
                 return f"`{command}` failed:\n{output}"
         return None
 
-    def ask_builder(self, prompt, log):
-        """Return the outcome, or None if the CLI gave nothing usable."""
+    def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
+        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write."""
+        place, readable = place or self.work, [*self.readable, *readable]
         model = self.args.model or ("opus" if self.builder == "claude" else None)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left()}
         choice = ["--model", model] if model else []
@@ -381,10 +399,10 @@ class Ralph:
             if self.builder == "claude":
                 command = (["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                             "--dangerously-skip-permissions"] if self.args.dangerously_skip_sandbox
-                           else containment.claude_run(self.work, self.readable))
+                           else containment.claude_run(place, readable))
                 command += ["--tools", "Bash,Read,Edit,Write,Grep,Glob", "--output-format", "stream-json", "--verbose",
-                            "--json-schema", json.dumps(OUTCOME), *choice]
-                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                            "--json-schema", json.dumps(schema), *choice]
+                code, out, err = watch(command, place, env, prompt, output, **limits)
                 outcome = used = None
                 for line in out.splitlines():
                     try:
@@ -395,14 +413,14 @@ class Ralph:
                     except (ValueError, KeyError, TypeError, AttributeError):
                         continue
             else:
-                schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
-                schema.write_text(json.dumps(OUTCOME))
-                command = containment.codex_exec(self.work, True, self.readable)
+                form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+                form.write_text(json.dumps(schema))
+                command = containment.codex_exec(place, True, readable)
                 if self.args.dangerously_skip_sandbox:
                     command = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config",
-                               "--ephemeral", "--color", "never"]
-                command += ["--output-schema", str(schema), "-o", str(answer), *choice, "-"]
-                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                               "--ephemeral", "--skip-git-repo-check", "--color", "never"]
+                command += ["--output-schema", str(form), "-o", str(answer), *choice, "-"]
+                code, out, err = watch(command, place, env, prompt, output, **limits)
                 header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
                 used = header and header.group(1).strip()
                 try:
@@ -458,7 +476,7 @@ class Ralph:
     def material(self, item):
         parts = [f"Ticket {item['id']}: {item['title']}\n\n{item['body']}"]
         parts += [f"Comment:\n{comment}" for comment in item.get("comments", [])]
-        return "\n\n---\n\n".join(parts + [f"The spec it belongs to:\n\n{self.spec}"])
+        return "\n\n---\n\n".join(parts + ([f"The spec it belongs to:\n\n{self.spec}"] if self.spec else []))
 
     def prompt(self, item, current):
         text = (PROMPTS / "build.md").read_text() + "\n## Checks\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
@@ -518,13 +536,18 @@ class Ralph:
                                    f"The builder's answer: {finding['note']}")
         return fixed
 
-    def build(self, item, limit=None):
-        """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
+    def begin(self, item):
+        """The record of this piece of work: a new one, or the one an interrupted run left."""
         current = self.state["current"]
         if not current or current["id"] != item["id"]:
             current = self.state["current"] = {
                 "id": item["id"], "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "",
                 "item": item if item.get("fix") else None, "feedback": "", "ledger": {"rounds": 0, "findings": [dict(f) for f in item.get("findings", [])]}}
+        return current
+
+    def build(self, item, limit=None):
+        """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
+        current = self.begin(item)
         ledger, allowed, broken = current["ledger"], self.limits["attemptsPerTicket"], 0
 
         def failed(why, detail=""):
@@ -811,9 +834,11 @@ class Ralph:
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
-            if not finish.get("review", {}).get("next"):  # otherwise it was interrupted, and goes on where it was
+            if not finish.get("review", {}).get("next") and not finish.get("accepting"):  # otherwise it goes on where it was
                 finish = self.state["finish"] = {}
+            self.accept(tickets, waiting)
             self.cross_review(tickets, waiting)
+            self.accept(tickets, waiting, last=True)
             finish["head"] = finish["reviewed"] = self.head()
             self.save()
         if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \
@@ -944,7 +969,7 @@ class Ralph:
                   for f in review.get("findings", []) if f["state"] in ("open", "escalated") and f["severity"] != "minor"]
         if finish.get("ci", "passed") not in ("passed", NO_CI):
             found.append(f"CI {plain(finish['ci'])}")
-        return found
+        return found + self.more_needs()
 
     def fitting(self, tickets, waiting, size=60000):
         """The description, without its less important parts if GitHub would refuse the length."""
@@ -963,9 +988,10 @@ class Ralph:
             lines.append(f"- {'Closes ' if github else ''}{self.tracker.ref(ticket)}: {plain(titles[ticket])}")
             if not brief and (summary := state.get(ticket, {}).get("summary")):
                 lines.append("  " + plain(summary).replace("\n", "\n  "))
-        if github and not waiting:
+        if github and not waiting and self.id not in done:
             lines += ["", f"Closes #{self.id}"]
         lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting)] or ["Nothing."])
+        lines += self.more_sections()
         review = finish.get("review", {})
         lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit by ralph passed "
                   "the checks and a review by two fresh agents using the same CLI."]
@@ -1001,6 +1027,19 @@ class Ralph:
             lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]
         return "\n".join(lines)
 
+    def run_alone(self):
+        """`run`, unless another process is working on this spec."""
+        with open(self.folder / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another run is working on this spec")
+            self.load()  # again, now that no other run can change it
+            try:
+                return self.run()
+            finally:
+                self.save()
+
     def show(self):
         state = self.state
         for number, ticket in state["tickets"].items():
@@ -1034,16 +1073,7 @@ def main():
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
-        with open(ralph.folder / "lock", "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Stop("another run is working on this spec")
-            ralph.load()  # again, now that no other run can change it
-            try:
-                code = ralph.run()
-            finally:
-                ralph.save()
+        code = ralph.run_alone()
     except (Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:

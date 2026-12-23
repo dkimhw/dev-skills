@@ -21,10 +21,11 @@ Start with `setup` once per repo. After that, `start` suggests what to use.
 | `code-review` | Review a diff against standards and spec | You or the agent |
 | `cross-review` | Have a different model review a spec or a branch | You or the agent |
 | `ralph` | Build all of a spec's tickets unattended, up to a draft pull request | You |
+| `factory` | Take labelled GitHub issues to draft pull requests, stopping for your approval | You |
 | `diagnose` | Find the cause of a bug | You or the agent |
 | `worktree` | Create, list and clean worktrees | You or the agent |
 
-The factory is planned. See the [design](docs/design.md).
+How it fits together is in the [design](docs/design.md).
 
 ## Install
 
@@ -74,7 +75,7 @@ Try local changes in Claude Code without installing: `claude --plugin-dir .`
 
 Run the tests: `python3 tests/run.py`
 
-Two evals call paid models: `evals/reviews/run.py` measures the reviewers, and `evals/ralph/run.py` runs the whole Ralph loop on a synthetic project.
+Three evals call paid models: `evals/reviews/run.py` measures the reviewers, and `evals/ralph/run.py` and `evals/factory/run.py` run the whole Ralph loop and the factory on synthetic projects.
 
 Bump `version` in both `plugin.json` files when you release, or installed copies will not update.
 

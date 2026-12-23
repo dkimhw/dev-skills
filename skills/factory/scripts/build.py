@@ -1,0 +1,385 @@
+"""Ralph, as the factory runs it: on approved issues only, with a failing test before a bug fix, and with
+acceptance scenarios the builder never sees."""
+import contextlib
+import hashlib
+import json
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SKILLS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SKILLS / "ralph/scripts"))
+import ralph  # noqa: E402  (first: it adds the folders the next two are in)
+import containment  # noqa: E402
+import cross_review  # noqa: E402
+from approval import Approved  # noqa: E402
+from ralph import HandOver, Ralph, Stop, TimedOut, git, plain, say, tail  # noqa: E402
+
+PROMPTS = SKILLS / "factory/prompts"
+ACCEPTANCE_ROUNDS = 2
+TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|testdata|fixtures|e2e)/|(^|/)test_[^/]*$|[._-](test|spec)s?\.[^/]+$", re.I)
+TEXT = {"type": "string"}
+
+
+def shape(**fields):
+    return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
+
+
+def many(item):
+    return {"type": "array", "items": item}
+
+
+def choice(*names):
+    return {"type": "string", "enum": list(names)}
+
+
+REPRODUCTION = shape(status=choice("reproduced", "not_reproduced", "intended", "needs_human"), command=TEXT, explanation=TEXT)
+SCENARIOS = shape(scenarios=many(shape(behaviour=TEXT, scenario=TEXT, expected=TEXT)))
+TRIAL = shape(results=many(shape(id=TEXT, result=choice("passed", "failed", "not_run"), evidence=TEXT)))
+
+
+def fits(value, schema):
+    """Whether an agent's answer has the form it was asked for."""
+    kind = schema["type"]
+    if kind == "object":
+        return isinstance(value, dict) and set(value) == set(schema["properties"]) and all(
+            fits(value[name], part) for name, part in schema["properties"].items())
+    if kind == "array":
+        return isinstance(value, list) and all(fits(v, schema["items"]) for v in value)
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    return isinstance(value, str) and value in schema.get("enum", [value])
+
+
+@contextlib.contextmanager
+def checkout(root, commit):
+    """The repo at that commit, in a folder that is gone afterwards."""
+    with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
+        place = Path(tmp, "repo")
+        git("worktree", "add", "-q", "--detach", str(place), commit, cwd=root)
+        try:
+            yield place
+        finally:
+            git("worktree", "remove", "--force", str(place), cwd=root, check=False)
+
+
+def ask(cli, model, prompt, schema, folder, good=lambda answer: True):
+    """One read-only agent, asked again once. Returns (answer, the model that gave it)."""
+    model = model or ("opus" if cli == "claude" else None)
+    for _attempt in range(2):
+        try:
+            answer, used = (cross_review.ask_claude if cli == "claude" else cross_review.ask_codex)(prompt, model, folder, schema)
+            if fits(answer, schema) and good(answer):
+                return answer, used
+            reason = f"{cli} did not answer in the required form"
+        except cross_review.NotRun as error:
+            reason = str(error)
+    raise Stop(f"{reason} (tried twice)")
+
+
+def block(text):
+    """Output as a code block on GitHub, whatever it contains."""
+    return "\n".join("    " + line for line in text.replace("<!--", "<\u200b!--").splitlines()) or "    (no output)"
+
+
+class Build(Ralph):
+    bug = False
+
+    def open_tracker(self):
+        return Approved(self.root, self.args.spec)
+
+    @property
+    def private(self):
+        """Outside the repo and its git data, because the builder can read both. The home folder is hidden from it."""
+        name = f"{self.root.name}-{hashlib.sha256(str(self.root).encode()).hexdigest()[:8]}"
+        folder = Path.home() / ".local/state/dev-factory" / name / self.id
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return folder
+
+    def prepare(self):
+        super().prepare()
+        tickets = self.tracker.tickets()
+        if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
+            self.spec = self.tracker.around()
+        if not self.bug:
+            self.write_scenarios(tickets)
+
+    # --- bugs: a failing test comes first ---------------------------------------
+
+    @property
+    def repro(self):
+        return self.state.get("repro")
+
+    def build(self, item, limit=None):
+        if self.bug and not self.repro and not item.get("fix"):
+            self.reproduce(item)
+        return super().build(item, limit)
+
+    def reproduce(self, item):
+        """Get a test that fails because of the bug, and have a fresh agent confirm it. Nothing is fixed before that."""
+        current = self.begin(item)
+        tried = current.setdefault("reproducing", {"attempts": 0, "feedback": ""})
+        allowed, broken = self.limits["attemptsPerTicket"], 0
+
+        def failed(why):
+            current["history"].append(why)
+            tried["feedback"] = why
+            say(f"  {why.splitlines()[0]}")
+
+        while True:
+            if tried["attempts"] >= allowed:
+                raise HandOver(f"The bug could not be reproduced in {allowed} attempts, so nothing was fixed. The last problem:\n\n"
+                               + tail(tried["feedback"], 1500))
+            tried["attempts"] += 1
+            self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
+            self.save()
+            say(f"  Reproducing the bug, attempt {tried['attempts']} with {self.builder}")
+            start, log = self.head(), self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-reproduce.log"
+            try:
+                answer = self.ask_builder(self.reproduction_prompt(item, tried["feedback"]), log, REPRODUCTION,
+                                          lambda a: fits(a, REPRODUCTION))
+            except TimedOut as error:
+                failed(f"The agent did not finish: {error}.")
+                continue
+            except KeyboardInterrupt:
+                tried["attempts"] -= 1
+                raise
+            if answer is None:
+                tried["attempts"] -= 1
+                broken += 1
+                if broken == 2:
+                    raise Stop(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
+                continue
+            broken = 0
+            self.stage(start)
+            why = answer["explanation"].strip()
+            if answer["status"] == "intended":
+                raise HandOver(f"This looks like intended behaviour, so nothing was changed.\n\n{why}")
+            if answer["status"] == "not_reproduced":
+                raise HandOver(f"The bug could not be reproduced, so nothing was fixed.\n\n{why}")
+            if answer["status"] == "needs_human":
+                raise HandOver(why)
+            changes = [line.split("\t", 1) for line in git("diff", "--cached", "--name-status", "--no-renames", cwd=self.work).splitlines()]
+            command = answer["command"].strip()
+            if not changes or not command or "\n" in command:
+                failed("The agent said the bug is reproduced, but did not leave a test and one command, on one line, that runs it.")
+                continue
+            if wrong := [name for kind, name in changes if kind == "D" or not TEST_FILE.search(name)]:
+                failed(f"Only tests may be added or changed at this point, but these were too: {', '.join(wrong)}. Undo that.")
+                continue
+            runs = [self.contained(command, limit=self.left()) for _ in range(2)]  # twice, so a flaky one is noticed
+            self.drop_unstaged()
+            if any(good for good, _ in runs):
+                failed(f"`{command}` should fail while the bug is there, but it passed"
+                       + (" once in two runs." if not all(good for good, _ in runs) else ".") + f"\n{runs[0][1]}")
+                continue
+            say("  Confirming the bug")
+            if problems := self.doubts(item, command, runs[0][1], why):
+                failed(f"A reviewer does not accept this as the reported bug.\n\n{problems}")
+                continue
+            files = [name for _, name in changes]
+            self.state["repro"] = {"command": command, "why": why, "before": tail(runs[0][1], 1500), "after": None, "files": files,
+                                   "blobs": {name: git("rev-parse", f":{name}", cwd=self.work) for name in files},
+                                   "added": {name: self.added(name) for name in files}}
+            self.save()
+            say(f"  Reproduced: {command}")
+            return
+
+    def reproduction_prompt(self, item, feedback):
+        ways = (SKILLS / "diagnose/SKILL.md").read_text().split("### Ways to construct one", 1)[1].split("### Tighten", 1)[0]
+        text = (PROMPTS / "reproduce.md").read_text() + "\n\n## Ways to construct a reproduction" + ways
+        text += "\n\n## Checks this repo already has\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
+        text += cross_review.fenced("The bug report", self.material(item))
+        if self.dirty():
+            text += "\n\nAn earlier agent left its attempt in the worktree. Read it first, then keep, change or remove it."
+        return text + (cross_review.fenced("Why the last attempt was not accepted", feedback) if feedback else "")
+
+    def doubts(self, item, command, output, why):
+        """What a fresh read-only agent has against the reproduction, or an empty string."""
+        prompt = "\n\n".join(((PROMPTS / "confirm-bug.md").read_text(), (cross_review.PROMPTS / "common.md").read_text()))
+        prompt += cross_review.access(True) + cross_review.fenced("The bug report", super().material(item))
+        prompt += cross_review.fenced("The test that was added", git("diff", "--cached", "--no-ext-diff", "--no-color", cwd=self.work))
+        prompt += cross_review.fenced(f"The output of `{command}`", output) + cross_review.fenced("What its author says", why)
+        with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
+            result = cross_review.review("confirm-bug", prompt, (self.builder, self.args.model or (
+                "opus" if self.builder == "claude" else None), "code-review", ""), "", cross_review.copy_tracked(self.work, tmp))
+        if result["status"] != "reviewed":
+            self.state["current"]["reproducing"]["attempts"] -= 1  # not the bug's fault
+            raise Stop(f"the bug could not be confirmed: {result['reason']}. The work is kept")
+        serious = [dict(f, id=f"{n}.") for n, f in enumerate(result["findings"], 1) if f["severity"] != "minor"]
+        return ralph.describe(serious)
+
+    def added(self, name):
+        diff = git("diff", "--cached", "-U0", "--no-ext-diff", "--no-color", "--", name, cwd=self.work, raw=True)
+        return [line[1:] for line in diff.split("@@", 1)[-1].splitlines() if line.startswith("+")]
+
+    def confirmed(self, names):
+        """Write these files as they were when the reproduction was confirmed."""
+        for name in names:
+            path = self.work / name
+            if path.is_symlink() or not path.parent.resolve().is_relative_to(self.work.resolve()):
+                raise HandOver(f"The change replaces {name}, which reproduces the bug, with a link.")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(git("cat-file", "blob", self.repro["blobs"][name], cwd=self.work, raw=True))
+
+    def restore(self):
+        """Put the confirmed test back where the builder changed or removed it. Tests added beside it stay."""
+        def intact(name):
+            path = self.work / name
+            lines = iter(path.read_text(errors="replace").splitlines() if path.is_file() else [])
+            return all(line in lines for line in self.repro["added"][name])  # all of them, in this order
+        lost = [name for name in self.repro["files"] if not intact(name)]
+        self.confirmed(lost)
+        if lost:
+            git("add", "--", *lost, cwd=self.work)
+
+    def run_checks(self):
+        if self.repro and self.state["current"]:
+            self.restore()
+            self.confirmed(self.repro["files"])  # for this one command, so nothing around the test can switch it off
+            good, output = self.contained(self.repro["command"], limit=self.left())
+            self.drop_unstaged()
+            if not good:
+                return f"The bug is still there. `{self.repro['command']}` failed:\n{output}"
+            self.repro["after"] = tail(output, 1500)
+        return super().run_checks()
+
+    def material(self, item):
+        text = super().material(item)
+        if self.repro:
+            text += (f"\n\n---\n\nThe bug is reproduced by `{self.repro['command']}`, in {', '.join(self.repro['files'])}.\n\n"
+                     f"{self.repro['why']}\n\nIts output before the fix:\n\n{self.repro['before']}")
+        return text
+
+    def prompt(self, item, current):
+        text = super().prompt(item, current)
+        if self.repro:
+            self.restore()
+            text += "\n\n" + (PROMPTS / "fix.md").read_text()
+        return text
+
+    # --- features: scenarios the builder never sees -------------------------------
+
+    def write_scenarios(self, tickets):
+        """Written from the approved text and the base branch, before anything is built from that text."""
+        text = f"{self.spec}\n\n" + "\n\n---\n\n".join(f"Ticket: {t['title']}\n\n{t['body']}" for t in tickets if not t["closed"])
+        digest, path = hashlib.sha256(text.encode()).hexdigest(), self.private / "scenarios.json"
+        if path.exists() and json.loads(path.read_text())["for"] == digest:
+            return
+        for folder in self.readable:
+            opened = Path(folder).expanduser().resolve()
+            if opened == path.resolve() or opened in path.resolve().parents:
+                raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
+        say("Writing acceptance scenarios")
+        with checkout(self.root, self.base) as copy:
+            answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
+                            cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
+        found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
+        path.write_text(json.dumps({"for": digest, "scenarios": found}, indent=2))
+        say(f"  {len(found)} scenarios, kept out of the builder's reach")
+
+    def try_scenarios(self, waiting):
+        """Have a fresh agent run them in a copy of the worktree. Returns one result per scenario."""
+        scenarios = json.loads((self.private / "scenarios.json").read_text())["scenarios"]
+        prompt = (PROMPTS / "accept.md").read_text()
+        if waiting:
+            prompt += "\n\nThese parts are not built yet, so mark scenarios that need them `not_run`: " + ", ".join(
+                t["title"] for t, _ in waiting)
+        prompt += cross_review.fenced("The scenarios", json.dumps(scenarios, indent=2))
+        self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
+        ids = {s["id"] for s in scenarios}
+
+        def complete(answer):
+            return fits(answer, TRIAL) and sorted(r["id"] for r in answer["results"]) == sorted(ids)
+
+        with tempfile.TemporaryDirectory(prefix="factory-accept-") as tmp:
+            copy = Path(tmp, "repo")
+            # With what git ignores, such as installed packages. Without .git, so it is no way back into the repo.
+            shutil.copytree(self.work, copy, symlinks=True, ignore=lambda folder, names: [".git"] if Path(folder) == self.work else [])
+            for _attempt in range(2):
+                try:  # the log holds the scenarios, so it is kept with them
+                    answer = self.ask_builder(prompt, self.private / "accept.log", TRIAL, complete, copy, [self.work])
+                except TimedOut as error:
+                    raise Stop(f"the agent running them did not finish: {error}")
+                if answer:
+                    break
+            else:
+                raise Stop(f"{self.builder} gave no usable answer: {self.problem}")
+        known = {s["id"]: s for s in scenarios}
+        return [{"id": r["id"], "behaviour": known[r["id"]]["behaviour"], "result": r["result"],
+                 "evidence": r["evidence"] if r["result"] == "not_run" else ""} for r in sorted(
+                     answer["results"], key=lambda r: int(r["id"][1:]))]
+
+    def accept(self, tickets, waiting, last=False):
+        if self.bug:
+            return
+        finish = self.state["finish"]
+        state = finish.setdefault("acceptance", {"round": 1, "results": [], "reason": None, "head": None, "notes": []})
+        if state["head"] == self.head() or (last and state["reason"]):
+            return
+        finish["accepting"] = not last
+        while True:
+            say("Trying the acceptance scenarios" + (" once more, after the review's fixes" if last else ""))
+            model = self.state["model"]
+            try:
+                state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
+            except Stop as error:
+                state.update(results=[], reason=str(error))
+                say(f"  Not run: {error}")
+                break
+            finally:
+                self.state["model"] = model  # the one that built it, which decides who may review it
+            failed = [r for r in state["results"] if r["result"] == "failed"]
+            say(f"  {self.tally()}")
+            self.save()
+            if last or not failed or state["round"] > ACCEPTANCE_ROUNDS:
+                break
+            state["round"] += 1
+            before = self.head()
+            # Only the behaviour. The scenario itself stays hidden, or the fix would be made for it.
+            findings = [{"id": f"F{n}", "severity": "should-fix", "location": "acceptance", "problem": f"This does not work: {r['behaviour']}",
+                         "consequence": "The finished work does not do what was approved.", "evidence": "It was tried from the outside, and "
+                         "failed. How it was tried is withheld; go by the spec.", "state": "open", "note": ""} for n, r in enumerate(failed, 1)]
+            settled, reason = self.fix(f"Correct behaviour that failed acceptance, round {state['round'] - 1}", findings=findings)
+            state["notes"] = [f"{f['problem']} The builder disagrees: {f['note']}" for f in settled.values() if f["state"] == "rejected"]
+            if reason or self.head() == before:
+                state["notes"] += [reason] if reason else []
+                break
+        finish["accepting"] = False
+        self.save()
+
+    def tally(self):
+        results = self.state["finish"]["acceptance"]["results"]
+        count = {name: sum(r["result"] == name for r in results) for name in ("passed", "failed", "not_run")}
+        return f"{count['passed']} of {len(results)} acceptance scenarios passed" + "".join(
+            f", {count[name]} {text}" for name, text in (("failed", "failed"), ("not_run", "not run")) if count[name])
+
+    # --- the pull request --------------------------------------------------------
+
+    def more_needs(self):
+        found, state = [], self.state["finish"].get("acceptance")
+        if state:
+            found += [f"Failed acceptance: {plain(r['behaviour'])}" for r in state["results"] if r["result"] == "failed"]
+            found += [f"Acceptance: {plain(note)}" for note in state["notes"]] if found else []
+            if state["reason"]:
+                found.append(f"The acceptance scenarios were not run: {plain(state['reason'])}")
+        return found
+
+    def more_sections(self):
+        lines, state = [], self.state["finish"].get("acceptance")
+        if state and state["results"]:
+            lines += ["", "## Acceptance", "", f"{self.tally()}. They were written from the approved text before the build, by an agent "
+                      "that built nothing, and the builder was told only which behaviour failed.", ""]
+            lines += [f"- {r['result'].replace('_', ' ')}: {plain(r['behaviour'])}" + (f" ({plain(r['evidence'])})" if r["evidence"] else "")
+                      for r in state["results"]]
+            if state["head"] != self.head():
+                lines += ["", "Later commits were not tried against them."]
+        if self.repro and self.repro["after"] is not None:
+            lines += ["", "## The bug", "", plain(self.repro["why"]), "", f"`{self.repro['command']}` before the fix:", "",
+                      block(self.repro["before"]), "", "After it:", "", block(self.repro["after"])]
+        return lines

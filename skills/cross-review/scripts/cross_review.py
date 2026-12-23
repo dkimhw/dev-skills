@@ -163,10 +163,10 @@ def last_line(*texts):
     return lines[-1][:300] if lines else "no output"
 
 
-def ask_claude(prompt, model, cwd):
+def ask_claude(prompt, model, cwd, schema=SCHEMA):
     command = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
                "--permission-mode", "dontAsk", "--no-session-persistence", "--output-format", "json",
-               "--json-schema", json.dumps(SCHEMA)] + (["--model", model] if model else [])
+               "--json-schema", json.dumps(schema)] + (["--model", model] if model else [])
     code, out, err = run(command, prompt, cwd)
     try:
         result = json.loads(out)
@@ -181,11 +181,11 @@ def ask_claude(prompt, model, cwd):
     raise NotRun(f"claude failed: {reason[:300]}")
 
 
-def ask_codex(prompt, model, cwd):
+def ask_codex(prompt, model, cwd, schema=SCHEMA):
     with tempfile.TemporaryDirectory() as tmp:
-        schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
-        schema.write_text(json.dumps(SCHEMA))
-        command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(schema), "-o", str(answer)]
+        form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+        form.write_text(json.dumps(schema))
+        command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(form), "-o", str(answer)]
         code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
