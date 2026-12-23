@@ -88,6 +88,12 @@ def block(text):
     return "\n".join("    " + line for line in text.replace("<!--", "<\u200b!--").splitlines()) or "    (no output)"
 
 
+def digest(ticket, comments=False):
+    """Stands for the text of a ticket. Ralph's own reports in the comments do not count as a change."""
+    said = [c for c in ticket["comments"] if not c.startswith("Ralph stopped on this ticket.")] if comments else []
+    return hashlib.sha256(json.dumps([ticket["title"], ticket["body"], said]).encode()).hexdigest()
+
+
 class Build(Ralph):
     bug = False
 
@@ -117,6 +123,12 @@ class Build(Ralph):
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
+        for ticket in tickets:
+            built = self.state.get("texts", {}).get(ticket["id"])
+            if ticket["id"] in self.done() and built and built != digest(ticket):
+                raise HandOver(f"{self.tracker.ref(ticket['id'])} was changed after it was built, and what is built is not built again. Put the change "
+                               "in a new ticket or issue. Or, to start over, close the pull request, and delete the branch "
+                               f"`{self.branch}` and its worktree.")
         if features := [t for t in tickets if not t["closed"] and not self.is_bug(t)]:
             self.write_scenarios(features)
         else:
@@ -133,9 +145,29 @@ class Build(Ralph):
         return [r for number, r in self.state.get("repros", {}).items() if number in wanted]
 
     def build(self, item, limit=None):
-        if self.is_bug(item) and item["id"] not in self.state.get("repros", {}):
-            self.reproduce(item)
+        if self.is_bug(item):
+            known = self.state.get("repros", {}).get(item["id"])
+            if known and known["for"] != digest(item, comments=True):  # the report says something else now
+                self.set_aside(item["id"])
+                del self.state["repros"][item["id"]]
+                known = None
+            if not known:
+                self.reproduce(item)
         return super().build(item, limit)
+
+    def commit(self, subject, current, trailers=()):
+        super().commit(subject, current, trailers)
+        if self.building:
+            self.state.setdefault("texts", {})[self.building["id"]] = digest(self.building)
+
+    building = None
+
+    def do_ticket(self, ticket, limit):
+        self.building = ticket
+        try:
+            super().do_ticket(ticket, limit)
+        finally:
+            self.building = None
 
     def reproduce(self, item):
         """Get a test that fails because of the bug, and have a fresh agent confirm it. Nothing is fixed before that."""
@@ -204,7 +236,7 @@ class Build(Ralph):
                 continue
             files = [name for _, name in changes]
             self.state.setdefault("repros", {})[item["id"]] = {
-                                   "command": command, "why": why, "start": start, "before": tail(runs[0][1], 1500), "after": None, "files": files,
+                                   "command": command, "why": why, "start": start, "for": digest(item, comments=True), "before": tail(runs[0][1], 1500), "after": None, "files": files,
                                    "blobs": {name: git("rev-parse", f":{name}", cwd=self.work) for name in files},
                                    "added": {name: self.added(name) for name in files}}
             self.save()
@@ -279,8 +311,11 @@ class Build(Ralph):
         changed = [n for n in everything if not TEST_FILE.search(n) and not CONFIG_FILE.search(n)]
         around = [n for n in everything if n not in changed and not (
             n in repro["blobs"] and git("rev-parse", f":{n}", cwd=self.work) == repro["blobs"][n])]
-        if not changed or not around:  # the fix is in the configuration itself, or nothing around the test was touched
+        if not around:
             return False
+        if not changed:
+            raise HandOver(f"The only changes are to tests and configuration ({', '.join(around)}), so it cannot be told apart from switching the "
+                           "test off. A person has to judge it.")
         before = set(git("ls-tree", "-r", "--name-only", "-z", repro["start"], cwd=self.work).split("\0"))
         if old := [n for n in changed if n in before]:
             git("restore", f"--source={repro['start']}", "--worktree", "--", *old, cwd=self.work)
@@ -311,19 +346,20 @@ class Build(Ralph):
         """Written from the approved text and the base branch, before anything is built from that text."""
         text = f"{self.spec}\n\n" + "\n\n---\n\n".join(f"Ticket: {t['title']}\n\n{t['body']}" + "".join(
             f"\n\nComment:\n{c}" for c in t["comments"]) for t in tickets)
-        digest, path = hashlib.sha256(text.encode()).hexdigest(), self.private / "scenarios.json"
-        if path.exists() and json.loads(path.read_text())["for"] == digest:
+        version, path = hashlib.sha256(text.encode()).hexdigest(), self.private / "scenarios.json"
+        if path.exists() and json.loads(path.read_text())["for"] == version:
             return
         say("Writing acceptance scenarios")
         with checkout(self.root, self.base) as copy:
             answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
                             cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
-        path.write_text(json.dumps({"for": digest, "scenarios": found}, indent=2))
+        path.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
         say(f"  {len(found)} scenarios, kept out of the builder's reach")
 
     def try_scenarios(self, waiting):
         """Have a fresh agent run them in a copy of the worktree. Returns one result per scenario."""
+        self.state["finish"]["acceptance"]["for"] = self.scenarios_for()
         scenarios = json.loads((self.private / "scenarios.json").read_text())["scenarios"]
         prompt = (PROMPTS / "accept.md").read_text()
         if waiting:
@@ -395,8 +431,13 @@ class Build(Ralph):
         finish["accepting"] = False
         self.save()
 
+    def scenarios_for(self):
+        path = self.private / "scenarios.json"
+        return json.loads(path.read_text())["for"] if path.exists() else None
+
     def finish(self, tickets, waiting):
-        if (self.state["finish"].get("acceptance") or {}).get("reason"):  # it was left out last time, so it gets another chance
+        state = self.state["finish"].get("acceptance")
+        if state and (state["reason"] or state.get("for") != self.scenarios_for()):  # left out last time, or written anew since
             self.state["finish"]["acceptance"].update(head=None, failures=0)
             self.state["finish"].update(head=None, accepting=True)
         return super().finish(tickets, waiting)
@@ -413,6 +454,7 @@ class Build(Ralph):
         found, state = [], self.state["finish"].get("acceptance")
         if state:
             found += [f"Failed acceptance: {plain(r['behaviour'])}" for r in state["results"] if r["result"] == "failed"]
+            found += [f"Not tried in acceptance: {plain(r['behaviour'])} ({plain(r['evidence'])})" for r in state["results"] if r["result"] == "not_run"]
             found += [f"Acceptance: {plain(note)}" for note in state["notes"]] if found else []
             if state["reason"]:
                 found.append(f"The acceptance scenarios were not run: {plain(state['reason'])}")

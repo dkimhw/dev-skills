@@ -167,6 +167,8 @@ class Factory:
                 if since <= draft["posted"]:
                     return "wait", f"`{self.name(AGENT)}` is older than the draft; remove it and add it again to approve"
                 self.untouched(draft)
+                if reason := self.held_back():
+                    return "wait", reason
                 return "publish", "the draft is approved"
             if self.tracker.said(self.issue, draft["heard"]) or self.reworded(draft):
                 return "draft", "there are comments on the draft, or you changed the description"
@@ -177,15 +179,19 @@ class Factory:
         if AGENT not in labels:
             return "wait", f"its spec is published; `{self.name(AGENT)}` builds it"
         since = self.approved(AGENT)
-        if parent := self.issue["parent"]:
-            if AGENT in self.tracker.fetch(parent["number"])["labels"]:
-                return "wait", f"it is a ticket of #{parent['number']}, which is built as a whole"
         if self.state.get("done") == since:
             return "wait", f"it is built: {self.state['url']}"
-        issue = self.tracker.plain_issue(self.issue)
-        if blockers := [b["id"] for b in issue["blockers"] if not b["closed"]]:
-            return "wait", "it is blocked by " + ", ".join(open_ref(b) for b in blockers)
+        if reason := self.held_back():
+            return "wait", reason
         return "build", "it is approved"
+
+    def held_back(self):
+        """Why an approved issue is not built now, or None."""
+        parent = self.issue["parent"]
+        if parent and AGENT in self.tracker.fetch(parent["number"])["labels"]:
+            return f"it is a ticket of #{parent['number']}, which is built as a whole"
+        blockers = [b["id"] for b in self.tracker.plain_issue(self.issue)["blockers"] if not b["closed"]]
+        return "it is blocked by " + ", ".join(open_ref(b) for b in blockers) if blockers else None
 
     def reworded(self, draft):
         """Whether the approver changed the request since the draft. Changes by others are left out."""
@@ -314,9 +320,9 @@ class Factory:
         if self.issue["subIssues"]["nodes"]:
             raise HandOver(f"It already has tickets, so there is no spec to draft. Label it `{self.name(AGENT)}` to build them.")
         old = self.state.get("draft")
-        comments = self.tracker.said(self.issue, old["heard"] if old else "")
+        comments = self.tracker.said(self.issue, old["heard"] if old else ())
         # Not the time the draft is posted: someone may comment while it is being written.
-        heard = max([c["createdAt"] for c in self.issue["comments"]["nodes"]], default="")
+        heard = self.tracker.heard(self.issue)
         # After the first draft the request is taken from here, so that later edits by others change nothing.
         request = old["request"] if old and not self.reworded(old) else {"title": self.issue["title"], "body": self.issue["body"]}
         self.ralph()
@@ -334,7 +340,7 @@ class Factory:
             changes = f"\n\n{(PROMPTS / 'revise.md').read_text()}" + cross_review.fenced("The current draft", json.dumps(now, indent=2)) if now else ""
             answer, model = self.ask(prompt + changes, DRAFT, copy, lambda d: in_order(d) and (d["change_needed"] or now))
             if not answer["change_needed"]:
-                old.update(request=request, heard=max(old["heard"], heard))
+                old.update(request=request, heard=heard)
                 self.save()
                 say("  The comments ask for no change")
                 return 0
@@ -466,9 +472,9 @@ class Factory:
                     "issue", "create", "--title", title, "--body-file", "-", "--parent", self.number,
                     *(["--blocked-by", ",".join(blockers)] if blockers else []), text=plain(ticket["body"])).strip().rsplit("/", 1)[1]
                 self.save()
-        draft["published"] = True
-        self.save()
         self.label(None, APPROVAL, SPEC)
+        draft["published"] = True  # last, so that everything before it is made up for if GitHub fails
+        self.save()
         say(f"  Published the spec and {len(made)} ticket(s)")
         self.issue = self.tracker.fetch(self.number)
         return self.build()

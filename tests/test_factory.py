@@ -301,6 +301,20 @@ class Approved(Factory):
         self.factory()
         self.assertIn("BELOW", self.calls("build")[0]["prompt"])
 
+    def test_more_changes_than_github_shows(self):
+        self.issues({"1": self.labelled(edits=[["2026-01-01T00:50:00Z", "me"]] * 100)})
+        self.factory(code=2)
+        self.assertIn("changed so often", self.said())
+
+    def test_a_change_after_it_was_built(self):
+        self.issues({"1": self.labelled()})
+        self.factory()
+        self.change("1", lambda issue, _: issue.update(body="SOMETHING ELSE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.drop_label("1", AGENT_LABEL)
+        self.add_label("1", AGENT_LABEL)
+        self.factory(code=2)
+        self.assertIn("changed after it was built", self.said())
+
     def test_old_comments_count_too(self):
         many = [{"databaseId": 900 + n, "body": f"WORDS {n}.", "createdAt": "2026", "lastEditedAt": None, "author": {"login": "me"}} for n in range(250)]
         self.issues({"1": self.labelled(comments=many)})
@@ -447,6 +461,8 @@ class Approved(Factory):
 
     def test_the_repos_own_label_names(self):
         (self.repo / "docs/agents/triage-labels.md").write_text("| `ready-for-agent` | `go` |\n| `ready-for-human` | `help` |\n")
+        self.issues({"1": self.labelled()})
+        self.assertIn("no label that asks for work", self.factory("1"))  # that name was replaced
         self.issues({"1": self.labelled("go")})
         self.plan(preflight=[{"answer": {"route": "send_back", "reason": "Which?"}}])
         self.factory(code=2)
@@ -550,6 +566,22 @@ class Drafts(Factory):
         self.assertEqual(self.github["issues"]["1"]["body"].count("The original request"), 1)
         self.assertIn("PLEASE ADD", self.github["issues"]["1"]["body"])
         self.assertEqual(len(self.calls("draft")), 1)
+        self.assertEqual(self.github["issues"]["1"]["labels"], [AGENT_LABEL])
+
+    def test_an_approved_draft_still_waits_for_its_blockers(self):
+        self.issues({"1": self.labelled(SPEC, blockers=[2]), "2": {"title": "Other"}})
+        self.factory(code=2)
+        self.add_label("1", AGENT_LABEL)
+        self.assertIn("blocked by #2", self.factory())
+        self.assertEqual(self.calls("build"), [])
+
+    def test_an_edited_comment_is_heard(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.say("1", "USE EUROS")
+        self.factory(code=2)
+        self.change("1", lambda issue, _: issue["comments"][0].update(body="USE CENTS", lastEditedAt="2026-01-01T00:50:00Z"))
+        self.factory(code=2)
+        self.assertIn("USE CENTS", self.calls("draft")[1]["prompt"])
 
     def test_a_ticket_that_is_not_in_the_draft_is_not_built(self):
         self.issues({"1": self.labelled(SPEC)})
@@ -641,6 +673,12 @@ class Scenarios(Factory):
         self.assertIn("Failed acceptance: It subtracts", body)
         self.assertNotIn("STEPS", body)
         self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_what_could_not_be_tried_needs_a_person(self):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[self.results("passed", "not_run")])
+        self.factory(code=2)
+        self.assertIn("Not tried in acceptance: It subtracts", self.github["pr"]["body"])
 
     def test_the_builder_may_show_that_a_scenario_is_wrong(self):
         self.issues({"1": self.labelled()})
@@ -745,6 +783,29 @@ class Bugs(Factory):
                 self.git("branch", "-D", "1-add-sums")
                 self.git("push", "-q", "origin", "--delete", "1-add-sums")
                 subprocess.run(["rm", "-r", str(self.repo / ".git/dev-factory"), str(self.repo / ".git/dev-ralph")], check=True)
+
+    def test_changing_only_the_configuration_is_for_a_person_to_judge(self):
+        self.plan(reproduce=[{"answer": {"command": "grep -qs SKIP pytest.ini || ! grep -q BUG app.py"}}], build=[{"write": {"pytest.ini": "SKIP"}}])
+        self.factory(code=2)
+        self.assertIn("A person has to judge", self.said())
+        self.assertNotIn("pr", self.github)
+
+    def test_a_changed_report_is_reproduced_again(self):
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.factory(code=2)
+        self.drop_label("1", HUMAN)
+        self.plan()
+        self.factory()
+        self.assertEqual(self.calls("reproduce"), [])  # ralph's own report is not a change
+        self.issues({"1": self.labelled()})
+        self.git("worktree", "remove", "--force", str(self.folder()))
+        self.git("branch", "-D", "1-add-sums")
+        self.git("push", "-q", "origin", "--delete", "1-add-sums")
+        (self.repo / ".git/dev-factory/1.json").unlink()
+        self.change("1", lambda issue, _: issue.update(body="ANOTHER SYMPTOM"))
+        self.plan()
+        self.factory()
+        self.assertIn("ANOTHER SYMPTOM", self.calls("reproduce")[0]["prompt"])
 
     def test_a_test_that_never_ends_is_not_a_reproduction(self):
         self.config(limits={"iterationMinutes": 0.03}, commit=True)

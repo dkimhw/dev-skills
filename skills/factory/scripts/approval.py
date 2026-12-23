@@ -76,12 +76,12 @@ class Approved(GitHub):
         while page["pageInfo"]["hasPreviousPage"]:  # all of them, because an old one may hold a decision
             page = self.query(number, page["pageInfo"]["startCursor"])["repository"]["issue"]["comments"]
             raw["comments"]["nodes"] = page["nodes"] + raw["comments"]["nodes"]
-        raw["labels"] = [self.meaning.get(label["name"], label["name"]) for label in raw["labels"]["nodes"]]
+        raw["labels"] = [self.known(label["name"]) for label in raw["labels"]["nodes"]]
         return raw
 
     def approved_at(self, raw):
         events = [e for e in raw["timelineItems"]["nodes"] if e["__typename"] == "LabeledEvent"
-                  and self.meaning.get(e["label"]["name"], e["label"]["name"]) == self.label]
+                  and self.known(e["label"]["name"]) == self.label]
         if self.label not in raw["labels"]:
             raise Withdrawn(f"#{raw['number']} is not labelled `{self.label}`")
         if not events or login(events[-1]["actor"]) != self.approver:
@@ -91,6 +91,10 @@ class Approved(GitHub):
 
     def unchanged(self, raw, since):
         """Stop if anyone else changed the title, the text or the list of tickets after the approval."""
+        for nodes, field in ((raw["userContentEdits"]["nodes"], "editedAt"), (raw["timelineItems"]["nodes"], "createdAt")):
+            if len(nodes) >= 100 and min(n[field] for n in nodes) >= since:  # GitHub gives the last 100, so there may be more
+                raise Untrusted(f"#{raw['number']} was changed so often after it was approved that not every change can be checked. Read it, "
+                                f"then remove the `{self.names.get(self.label, self.label)}` label and add it again")
         events = [(e["editedAt"], login(e["editor"]), "edited") for e in raw["userContentEdits"]["nodes"]]
         what = {"RenamedTitleEvent": "renamed", "SubIssueAddedEvent": "added a ticket to", "SubIssueRemovedEvent": "removed a ticket from"}
         events += [(e["createdAt"], login(e["actor"]), what[e["__typename"]])
@@ -114,9 +118,15 @@ class Approved(GitHub):
             self.writers[who] = found.strip() in ("admin", "maintain", "write")
         return self.writers[who]
 
-    def said(self, raw, since=""):
-        """Comments by people with write access, without the factory's own."""
-        return [c for c in raw["comments"]["nodes"] if MARK not in c["body"] and c["createdAt"] > since
+    @staticmethod
+    def heard(raw):
+        """Which comments there are now, and in which version."""
+        return {str(c["databaseId"]): c["lastEditedAt"] or c["createdAt"] for c in raw["comments"]["nodes"]}
+
+    def said(self, raw, heard=()):
+        """Comments by people with write access that are not in `heard`, without the factory's own."""
+        now, heard = self.heard(raw), dict(heard)
+        return [c for c in raw["comments"]["nodes"] if MARK not in c["body"] and heard.get(str(c["databaseId"])) != now[str(c["databaseId"])]
                 and self.can_write(login(c["author"]))]
 
     def draft(self, number):

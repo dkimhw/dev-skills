@@ -38,6 +38,10 @@ class GitHub:
         self.root, self.id, self.names = root, spec.lstrip("#"), label_names(root)
         self.meaning = {name: known for known, name in self.names.items()}
 
+    def known(self, label):
+        """The skills' name for a label. A name the repo has replaced by another means nothing here."""
+        return self.meaning.get(label) or (f"{label} (not used here)" if label in self.names else label)
+
     def gh(self, *args, check=True, text=None):
         try:
             result = subprocess.run(["gh", *args], cwd=self.root, capture_output=True, text=True, timeout=120, input=text)
@@ -57,7 +61,7 @@ class GitHub:
         fields = "number,title,body,state,labels,blockedBy,comments,url"
         raw = json.loads(self.gh("issue", "view", str(number), "--json", fields))
         return {"id": str(raw["number"]), "title": raw["title"], "body": raw["body"], "closed": raw["state"] == "CLOSED",
-                "labels": [self.meaning.get(label["name"], label["name"]) for label in raw["labels"]],
+                "labels": [self.known(label["name"]) for label in raw["labels"]],
                 # One in another repository keeps its address as id, so it is never taken for a ticket here.
                 "blockers": [{"id": str(b["number"]) if self.here(b, raw) else b["url"], "closed": b["state"] == "CLOSED"}
                              for b in self.linked(raw["blockedBy"], f"#{number}")],
