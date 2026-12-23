@@ -599,6 +599,13 @@ class Finishing(Ralph):
         self.assertIn("### First\n\n- NOT THERE YET\n- KEEP ME", body)
         self.assertIn("later parts may have changed it", body)
 
+    def test_a_file_name_cannot_break_out_of_the_description(self):
+        self.plan([{"write": {"a`#9 <!-- ralph:end -->.html": "x"}}])
+        self.ralph()
+        body = self.github["pr"]["body"]
+        self.assertEqual(body.count("<!-- ralph:end -->"), 1)
+        self.assertNotIn("a`#9", body)
+
     def test_notes_checked_before_a_ci_fix_do_not_hide_what_it_added(self):
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}}, ci=["fail", "pass"])
         self.plan([{"outcome": {"notes": "EARLY"}}, {}, {"outcome": {"notes": "FROM THE CI FIX"}}],

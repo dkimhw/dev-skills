@@ -716,6 +716,7 @@ class Ralph:
                 self.commit(title, self.state["current"], [f"Ralph-Fix: {item['id']}"])
                 if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
                     self.state["finish"]["head"] = self.head()
+                    self.state["finish"].get("review", {})["until"] = self.head()
         except HandOver as error:
             reason = str(error)
             branch = self.set_aside(item["id"])
@@ -852,7 +853,8 @@ class Ralph:
                     break
                 review["fixing"] = [f["id"] for f in serious]
                 self.settle_round(*self.fix(f"Address cross-review findings, round {number}", findings=serious))
-        review.update(next=None, head=self.head())
+        if review["next"]:  # not when it was done before
+            review.update(next=None, head=self.head(), until=self.head())  # `until` moves on with the CI fixes
         ledger = call("status")
         review["findings"] = ledger.get("settled", []) + ledger.get("waiting", [])
         self.save()
@@ -897,21 +899,21 @@ class Ralph:
         found = []
         for pattern, text in ((MIGRATION, "This changes the database. Read the migration before merging"),
                               (SCREEN, "Nobody has looked at the changed screens. Try them before merging")):
-            if names := [f for f in files if pattern.search(f)]:
-                found.append(f"{text}: {', '.join(f'`{n}`' for n in names[:8])}" + (f" and {len(names) - 8} more" if len(names) > 8 else ""))
+            if names := [f"`{plain(f.replace('`', chr(39)))}`" for f in files if pattern.search(f)]:
+                found.append(f"{text}: {', '.join(names[:8])}" + (f" and {len(names) - 8} more" if len(names) > 8 else ""))
         return found
 
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
             review = finish.get("review", {})
-            unseen = not review.get("next") and review.get("head") not in (None, self.head())
+            unseen = not review.get("next") and review.get("until") not in (None, self.head())
             if unseen or not review.get("next") and not finish.get("accepting"):  # otherwise it goes on where it was
                 finish = self.state["finish"] = {}
             self.accept(tickets, waiting)
             self.cross_review(tickets, waiting)
             self.accept(tickets, waiting, last=True)
-            finish["head"] = finish["reviewed"] = self.head()
+            finish["head"], finish["reviewed"] = self.head(), finish["review"].get("head", self.head())
             self.save()
         self.tidy()
         if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \

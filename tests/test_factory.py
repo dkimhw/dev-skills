@@ -123,7 +123,11 @@ elif verb == ["pr", "edit"]:
     db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
 elif verb == ["pr", "view"]:
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    print(json.dumps({"headRefOid": head, "statusCheckRollup": []}))
+    result = db["ci"].pop(0) if db.get("ci") else None
+    print(json.dumps({"headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "startedAt": "1", "workflowName": "w",
+        "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}[result], "detailsUrl": "https://github.com/me/r/actions/runs/9/job/1"}] if result else []}))
+elif args[:1] == ["run"]:
+    print("CI LOG")
 path.write_text(json.dumps(db))
 '''
 
@@ -759,6 +763,35 @@ class Scenarios(Factory):
         self.factory()
         self.assertEqual(self.commits(), ["Two (#3)", "One (#2)"])
         self.assertEqual(len(self.calls("cross")), 1)
+
+    def test_a_ticket_changed_before_its_turn_gets_new_scenarios(self):
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}, "3": {"title": "Two", "parent": 1}})
+        self.plan(build=[{"do": "hang"}, {}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while not self.calls("build") and time.monotonic() < end:
+            time.sleep(0.05)
+        self.change("3", lambda issue, _: issue.update(body="IN BLUE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")], check=True)
+        self.assertEqual(running.wait(60), 0)
+        self.assertEqual(["IN BLUE" in c["prompt"] for c in self.calls("scenarios")], [False, True])
+
+    def test_scenarios_tried_again_after_a_ci_fix_keep_its_record(self):
+        self.issues({"1": self.labelled()}, ci=["fail", "pass"])
+        self.plan(build=[{}, {"outcome": {"notes": "FROM THE CI FIX"}}])
+        self.factory()
+        self.assertEqual(len(self.commits()), 2)
+        path = next((self.repo / ".git/dev-ralph").glob("1/state.json"))
+        state = json.loads(path.read_text())
+        state["finish"]["acceptance"]["reason"] = "it was not run"
+        path.write_text(json.dumps(state))
+        self.drop_label("1", AGENT_LABEL)
+        self.add_label("1", AGENT_LABEL)
+        self.plan()
+        self.factory()
+        self.assertEqual((len(self.calls("accept")), self.calls("cross")), (1, []))
+        self.assertIn("The CI fixes came after that review", self.github["pr"]["body"])
 
     def test_answers_in_comments_count(self):
         self.issues({"1": self.labelled()})

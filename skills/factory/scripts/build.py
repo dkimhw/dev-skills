@@ -133,13 +133,13 @@ class Build(Ralph):
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
         self.as_built(tickets)
-        if features := [t for t in tickets if not t["closed"] and not self.is_bug(t)]:
-            self.write_scenarios(features)
-        else:
+        self.tickets = tickets
+        if not self.write_scenarios():
             (self.private / "scenarios.json").unlink(missing_ok=True)
 
     def sort_out(self, tickets):
         self.as_built(tickets)  # they are read again after each one that is built
+        self.tickets = tickets
         return super().sort_out(tickets)
 
     # --- bugs: a failing test comes first ---------------------------------------
@@ -168,11 +168,12 @@ class Build(Ralph):
         if self.building:
             self.state.setdefault("texts", {})[self.building["id"]] = digest(self.building)
 
-    building = None
+    building, tickets = None, ()
 
     def do_ticket(self, ticket, limit):
         self.building = ticket
         try:
+            self.write_scenarios()  # anew if a ticket has changed since
             super().do_ticket(ticket, limit)
         finally:
             self.building = None
@@ -350,13 +351,16 @@ class Build(Ralph):
 
     # --- features: scenarios the builder never sees -------------------------------
 
-    def write_scenarios(self, tickets):
-        """Written from the approved text and the base branch, before anything is built from that text."""
+    def write_scenarios(self):
+        """Written from the approved text and the base branch, before anything is built from that text. False if there are only bugs."""
+        tickets = [t for t in self.tickets if not t["closed"] and not self.is_bug(t)]
+        if not tickets:
+            return False
         text = f"{self.spec}\n\n" + "\n\n---\n\n".join(f"Ticket: {t['title']}\n\n{t['body']}" + "".join(
             f"\n\nComment:\n{c}" for c in t["comments"]) for t in tickets)
         version, path = hashlib.sha256(text.encode()).hexdigest(), self.private / "scenarios.json"
         if path.exists() and json.loads(path.read_text())["for"] == version:
-            return
+            return True
         say("Writing acceptance scenarios")
         with checkout(self.root, self.base) as copy:
             answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
@@ -364,6 +368,7 @@ class Build(Ralph):
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
         path.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
         say(f"  {len(found)} scenarios, kept out of the builder's reach")
+        return True
 
     def try_scenarios(self, waiting):
         """Have a fresh agent run them in a copy of the worktree. Returns one result per scenario."""
