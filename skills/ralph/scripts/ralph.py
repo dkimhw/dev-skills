@@ -37,6 +37,9 @@ REVIEW_SECONDS = cross_review.TIMEOUT
 NO_CI = "not run: the pull request has no checks"
 PROTECTED = re.compile(r"(\.github|docs/agents)/|\.gitmodules$")
 PACKAGE = re.compile(r"(@[\w.-]+/)?[A-Za-z0-9][\w.-]*(\[[\w,-]+\])?((@|==|[~^<>=!]=?)[\w.*^~<>=-]+)?")
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|specs?|fixtures|e2e|stories)/|[._-](test|spec|stories)\.", re.I)
+MIGRATION = re.compile(r"(^|/)(migrations?|migrate)/(?!.*\.(json|md)$|.*__init__\.py$)", re.I)
+SCREEN = re.compile(r"\.(tsx|jsx|vue|svelte|astro|html|erb|css|scss|less)$", re.I)
 SECRET_FILE = re.compile(r"(^|/)(\.env(?!.*\.(example|sample|template)$)[^/]*|\.npmrc|\.yarnrc\.yml|\.netrc|\.pypirc)$")
 LOCKFILES = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock", "Cargo.lock", "go.sum"]
 MANIFESTS = {*LOCKFILES, "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "Gemfile"}
@@ -46,6 +49,7 @@ FIELDS = {"status": {"type": "string", "enum": ["done", "needs_human", "needs_de
           "disputes": {"type": "array", "items": {
               "type": "object", "additionalProperties": False, "required": ["id", "evidence"],
               "properties": {"id": TEXT, "evidence": TEXT}}}}
+TIDIED = {"type": "object", "additionalProperties": False, "required": ["notes", "outdated"], "properties": {"notes": WORDS, "outdated": WORDS}}
 OUTCOME = {"type": "object", "additionalProperties": False, "required": list(FIELDS), "properties": FIELDS}
 
 
@@ -178,13 +182,30 @@ class Ralph:
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
-        self.tracker = open_tracker(self.root, args.spec)
+        self.tracker = self.open_tracker()
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.load()
-        self.iterations, self.handed = 0, set()
+        self.iterations, self.handed, self.coming = 0, set(), []
         self.deadline = float("inf")
+
+    # The factory changes these five. See skills/factory/scripts/build.py.
+
+    def open_tracker(self):
+        return open_tracker(self.root, self.args.spec)
+
+    def confirm_approval(self):
+        """Raise if this may no longer be published."""
+
+    def accept(self, tickets, waiting, last=False):
+        """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
+
+    def more_needs(self):
+        return []
+
+    def more_sections(self):
+        return []
 
     def load(self):
         path = self.folder / "state.json"
@@ -198,7 +219,8 @@ class Ralph:
 
     # --- getting ready --------------------------------------------------------
 
-    def prepare(self):
+    def configure(self):
+        """Everything that needs no worktree: the base branch, its config, and a builder whose sandbox works."""
         self.base = self.args.base or cross_review.default_branch()
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
@@ -221,6 +243,8 @@ class Ralph:
                        "Move it to a credential helper")
         self.choose_builder()
 
+    def prepare(self):
+        self.configure()
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
@@ -361,7 +385,7 @@ class Ralph:
                                    limit=limit or self.limits["iterationMinutes"] * 60)
         except TimedOut as error:
             return False, str(error)
-        return code == 0, tail(out + err)
+        return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
 
     def run_checks(self):
         """Return what failed, or None."""
@@ -371,8 +395,9 @@ class Ralph:
                 return f"`{command}` failed:\n{output}"
         return None
 
-    def ask_builder(self, prompt, log):
-        """Return the outcome, or None if the CLI gave nothing usable."""
+    def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
+        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write."""
+        place, readable = place or self.work, [*self.readable, *readable]
         model = self.args.model or ("opus" if self.builder == "claude" else None)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left()}
         choice = ["--model", model] if model else []
@@ -381,10 +406,10 @@ class Ralph:
             if self.builder == "claude":
                 command = (["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                             "--dangerously-skip-permissions"] if self.args.dangerously_skip_sandbox
-                           else containment.claude_run(self.work, self.readable))
+                           else containment.claude_run(place, readable))
                 command += ["--tools", "Bash,Read,Edit,Write,Grep,Glob", "--output-format", "stream-json", "--verbose",
-                            "--json-schema", json.dumps(OUTCOME), *choice]
-                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                            "--json-schema", json.dumps(schema), *choice]
+                code, out, err = watch(command, place, env, prompt, output, **limits)
                 outcome = used = None
                 for line in out.splitlines():
                     try:
@@ -395,14 +420,14 @@ class Ralph:
                     except (ValueError, KeyError, TypeError, AttributeError):
                         continue
             else:
-                schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
-                schema.write_text(json.dumps(OUTCOME))
-                command = containment.codex_exec(self.work, True, self.readable)
+                form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+                form.write_text(json.dumps(schema))
+                command = containment.codex_exec(place, True, readable)
                 if self.args.dangerously_skip_sandbox:
                     command = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config",
-                               "--ephemeral", "--color", "never"]
-                command += ["--output-schema", str(schema), "-o", str(answer), *choice, "-"]
-                code, out, err = watch(command, self.work, env, prompt, output, **limits)
+                               "--ephemeral", "--skip-git-repo-check", "--color", "never"]
+                command += ["--output-schema", str(form), "-o", str(answer), *choice, "-"]
+                code, out, err = watch(command, place, env, prompt, output, **limits)
                 header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
                 used = header and header.group(1).strip()
                 try:
@@ -438,7 +463,8 @@ class Ralph:
             worth = ("Nobody is watching this loop, and each `blocker` or `should-fix` sends the work back. Use them for "
                      "broken rules, missed requirements, and failures that a realistic caller or input would meet. Rate "
                      "anything that takes contrived input `minor`.")
-            full = {n: "\n\n".join([common, intro, p, worth]) + cross_review.access(True) + cross_review.settled_text(ledger)
+            later = self.later(item)
+            full = {n: "\n\n".join([common, intro, p, worth, *([later] if later else [])]) + cross_review.access(True) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
             reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
@@ -458,12 +484,23 @@ class Ralph:
     def material(self, item):
         parts = [f"Ticket {item['id']}: {item['title']}\n\n{item['body']}"]
         parts += [f"Comment:\n{comment}" for comment in item.get("comments", [])]
-        return "\n\n---\n\n".join(parts + [f"The spec it belongs to:\n\n{self.spec}"])
+        return "\n\n---\n\n".join(parts + ([f"The spec it belongs to:\n\n{self.spec}"] if self.spec else []))
+
+    def later(self, item):
+        """What the builder and its reviewers should know about the tickets that come after this one."""
+        titles = [] if item.get("fix") else [t for i, t in self.coming if i != item["id"]]
+        if not titles:
+            return ""
+        return ("These tickets of the same spec are built next, on this branch, before anyone merges it. What they add is not missing "
+                "from this ticket. It is no problem if code or text that this ticket asks for only comes into use with them, and it "
+                "needs no remark in the code, the documentation or the app that they are still to come." + cross_review.fenced(
+                    "Titles of the tickets that come next", "\n".join(f"- {title}" for title in titles)))
 
     def prompt(self, item, current):
         text = (PROMPTS / "build.md").read_text() + "\n## Checks\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
         text += "\n\n## Test-driven development\n\n" + (SKILLS / "tdd/SKILL.md").read_text().split("---", 2)[2]
         text += cross_review.fenced("The ticket and its spec", self.material(item))
+        text += f"\n\n{later}" if (later := self.later(item)) else ""
         if self.dirty():
             text += ("\n\nAn earlier agent worked on this, and its uncommitted changes are in the worktree. "
                      "Read them first, then keep, change or remove them as needed.")
@@ -518,13 +555,18 @@ class Ralph:
                                    f"The builder's answer: {finding['note']}")
         return fixed
 
-    def build(self, item, limit=None):
-        """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
+    def begin(self, item):
+        """The record of this piece of work: a new one, or the one an interrupted run left."""
         current = self.state["current"]
         if not current or current["id"] != item["id"]:
             current = self.state["current"] = {
                 "id": item["id"], "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "",
                 "item": item if item.get("fix") else None, "feedback": "", "ledger": {"rounds": 0, "findings": [dict(f) for f in item.get("findings", [])]}}
+        return current
+
+    def build(self, item, limit=None):
+        """Build, check and review until it is good, and leave the result staged. False means nothing changed."""
+        current = self.begin(item)
         ledger, allowed, broken = current["ledger"], self.limits["attemptsPerTicket"], 0
 
         def failed(why, detail=""):
@@ -674,6 +716,7 @@ class Ralph:
                 self.commit(title, self.state["current"], [f"Ralph-Fix: {item['id']}"])
                 if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
                     self.state["finish"]["head"] = self.head()
+                    self.state["finish"].get("review", {})["until"] = self.head()
         except HandOver as error:
             reason = str(error)
             branch = self.set_aside(item["id"])
@@ -702,6 +745,13 @@ class Ralph:
                 ready.append(ticket)
         current = self.state["current"]
         ready.sort(key=lambda t: not (current and t["id"] == current["id"]))  # finish what was started
+        # A ticket that waits for a person, directly or not, may never be built.
+        stuck = {t["id"] for t, why in waiting if why == "needs a person"}
+        coming, open_ids = [t["id"] for t in ready], {t["id"] for t in tickets} - stuck
+        for _ in waiting:
+            coming += [t["id"] for t, _why in waiting if t["id"] not in coming and t["id"] in open_ids and all(
+                b["closed"] or b["id"] in done or b["id"] in coming for b in t["blockers"])]
+        self.coming = [(t["id"], t["title"]) for t in tickets if t["id"] in coming]
         return ready, waiting
 
     def run(self):
@@ -780,7 +830,7 @@ class Ralph:
         with tempfile.NamedTemporaryFile("w", suffix=".md") as spec:
             spec.write(text)
             spec.flush()
-            while (number := review["next"]) <= cross_review.MAX_ROUNDS:
+            while (number := review["next"]) and number <= cross_review.MAX_ROUNDS:
                 say(f"Cross-review, round {number}")
                 command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
                            self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
@@ -803,19 +853,69 @@ class Ralph:
                     break
                 review["fixing"] = [f["id"] for f in serious]
                 self.settle_round(*self.fix(f"Address cross-review findings, round {number}", findings=serious))
-        review["next"] = None
+        if review["next"]:  # not when it was done before
+            review.update(next=None, head=self.head(), until=self.head())  # `until` moves on with the CI fixes
         ledger = call("status")
         review["findings"] = ledger.get("settled", []) + ledger.get("waiting", [])
         self.save()
 
+    def works(self):
+        done = self.done()
+        return [w for i, w in self.state["tickets"].items() if i in done] + self.state["finish"].get("fixes", [])
+
+    def tidy(self):
+        """Check the notes and minor findings against the finished code. Without an answer, all of them stay."""
+        finish, works = self.state["finish"], self.works()
+        if len(works) < 2 or finish.get("tidied", {}).get("head") == self.head():
+            return  # nothing came after a single piece of work
+        finish.pop("tidied", None)  # that was about earlier code
+        minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
+        notes = [n for w in works for n in w["notes"]]
+        if not minor and not notes:
+            return
+        say("Checking the notes against the finished code")
+        known = {f"M{n}": f for n, f in enumerate(minor, 1)}
+        prompt = (PROMPTS / "notes.md").read_text() + cross_review.fenced("The notes, oldest first", "\n\n---\n\n".join(notes) or "None.")
+        prompt += cross_review.fenced("The findings", "\n".join(f"{i}: {f['location']}: {f['problem']}" for i, f in known.items()) or "None.")
+        model, cross_review.TIMEOUT = self.args.model or ("opus" if self.builder == "claude" else None), REVIEW_SECONDS
+        try:
+            with tempfile.TemporaryDirectory(prefix="ralph-notes-") as tmp:
+                copy = cross_review.copy_tracked(self.work, tmp)
+                answer, _ = (cross_review.ask_claude if self.builder == "claude" else cross_review.ask_codex)(prompt, model, copy, TIDIED)
+            if not (isinstance(answer, dict) and all(isinstance(answer.get(k), list) and all(isinstance(v, str) for v in answer[k])
+                                                     for k in ("notes", "outdated"))):
+                raise cross_review.NotRun("the answer was not in the required form")
+        except (cross_review.NotRun, cross_review.Failure, OSError) as error:
+            say(f"  Not done, so all of them stay: {error}")
+            return
+        kept = [n.strip() for n in answer["notes"] if n.strip()]
+        outdated = [[f["location"], f["problem"]] for i, f in known.items() if i in answer["outdated"]]
+        finish["tidied"] = {"head": self.head(), "notes": kept, "outdated": outdated}
+        self.save()
+
+    def to_check(self):
+        """What no test or review settles, so a person looks at it before merging. It is no reason to call the run unfinished."""
+        files = [f for f in self.changed_files() if not TEST_FILE.search(f)]
+        found = []
+        for pattern, text in ((MIGRATION, "This changes the database. Read the migration before merging"),
+                              (SCREEN, "Nobody has looked at the changed screens. Try them before merging")):
+            if names := [f"`{plain(f.replace('`', chr(39)))}`" for f in files if pattern.search(f)]:
+                found.append(f"{text}: {', '.join(names[:8])}" + (f" and {len(names) - 8} more" if len(names) > 8 else ""))
+        return found
+
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
-            if not finish.get("review", {}).get("next"):  # otherwise it was interrupted, and goes on where it was
+            review = finish.get("review", {})
+            unseen = not review.get("next") and review.get("until") not in (None, self.head())
+            if unseen or not review.get("next") and not finish.get("accepting"):  # otherwise it goes on where it was
                 finish = self.state["finish"] = {}
+            self.accept(tickets, waiting)
             self.cross_review(tickets, waiting)
-            finish["head"] = finish["reviewed"] = self.head()
+            self.accept(tickets, waiting, last=True)
+            finish["head"], finish["reviewed"] = self.head(), finish["review"].get("head", self.head())
             self.save()
+        self.tidy()
         if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \
                 subprocess.run(["gh", "repo", "view"], cwd=self.root, capture_output=True).returncode:
             say(f"There is no GitHub repository to push to. The finished branch is {self.branch}, in {self.work}")
@@ -824,11 +924,14 @@ class Ralph:
             number = self.publish(tickets, waiting)
             self.follow_ci(number)
             finish["head"] = self.head()
+            self.tidy()  # a CI fix may have changed something
             self.publish(tickets, waiting)  # now with the CI result
         self.save()
         problems = self.needs_you(waiting)
         for problem in problems:
             say(f"Needs you: {problem.splitlines()[0]}")
+        for thing in self.to_check():
+            say(f"Before merging: {thing}")
         return 2 if problems else 0
 
     def gh(self, *args, check=True, text=None):
@@ -849,6 +952,7 @@ class Ralph:
 
     def publish(self, tickets, waiting):
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+        self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
@@ -918,6 +1022,7 @@ class Ralph:
             if reason or self.head() == before:
                 self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
                 return
+            self.confirm_approval()
             self.open_pull_request()  # someone may have taken it over since
             git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
 
@@ -944,7 +1049,7 @@ class Ralph:
                   for f in review.get("findings", []) if f["state"] in ("open", "escalated") and f["severity"] != "minor"]
         if finish.get("ci", "passed") not in ("passed", NO_CI):
             found.append(f"CI {plain(finish['ci'])}")
-        return found
+        return found + self.more_needs()
 
     def fitting(self, tickets, waiting, size=60000):
         """The description, without its less important parts if GitHub would refuse the length."""
@@ -957,15 +1062,16 @@ class Ralph:
     def description(self, tickets, waiting, brief=False):
         github, done, state = self.tracker.kind == "github", self.done(), self.state["tickets"]
         finish, titles = self.state["finish"], {t["id"]: t["title"] for t in tickets}
-        works = [state[i] for i in state if i in done] + finish.get("fixes", [])
+        works, tidied = self.works(), finish.get("tidied", {})
         lines = ["## Tickets", ""]
         for ticket in [t for t in titles if t in done]:
             lines.append(f"- {'Closes ' if github else ''}{self.tracker.ref(ticket)}: {plain(titles[ticket])}")
             if not brief and (summary := state.get(ticket, {}).get("summary")):
                 lines.append("  " + plain(summary).replace("\n", "\n  "))
-        if github and not waiting:
+        if github and not waiting and self.id not in done:
             lines += ["", f"Closes #{self.id}"]
-        lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting)] or ["Nothing."])
+        lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting) + self.to_check()] or ["Nothing."])
+        lines += self.more_sections()
         review = finish.get("review", {})
         lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit by ralph passed "
                   "the checks and a review by two fresh agents using the same CLI."]
@@ -979,7 +1085,8 @@ class Ralph:
         rejected = [f for w in works for f in w["findings"] if f["state"] == "rejected"]
         rejected += [f for f in review.get("findings", []) if f["state"] == "rejected"]
         lines += [f"- The builder rejected: {plain(f['problem'])} Evidence: {plain(f['note'])}".replace("\n", " ") for f in rejected]
-        minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
+        minor = [f for w in works for f in w["findings"] if f["state"] == "noted"
+                 and [f["location"], f["problem"]] not in tidied.get("outdated", [])]
         minor += [f for f in review.get("findings", []) if f["severity"] == "minor" and f["state"] == "escalated"]
         lines += [f"- Minor, not fixed, {plain(f['location'])}: {plain(f['problem'])}".replace("\n", " ") for f in minor if not brief]
         if finish.get("ci"):
@@ -996,10 +1103,27 @@ class Ralph:
                 new = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
                 lines += ["", "Lines added to them:", "", *(f"    {line}" for line in new[:200])]
                 lines += ["", f"{len(new) - 200} more added lines are not shown."] if len(new) > 200 else []
-        notes = [n for w in works for n in w["notes"]]
+        if tidied:
+            notes = [f"- {plain(n)}".replace("\n", "\n  ") for n in tidied["notes"]]
+        else:  # each may be a list already
+            notes = [part for w in works if w["notes"] for part in (f"### {plain(w['title'])}", "", *map(plain, w["notes"]), "")]
         if notes and not brief:
-            lines += ["", "## Notes from the builder", ""] + [f"- {plain(n)}".replace("\n", "\n  ") for n in notes]
+            lines += ["", "## Notes from the builder", "", *([] if tidied else [
+                "Each was written when that part was finished, so later parts may have changed it.", ""]), *notes]
         return "\n".join(lines)
+
+    def run_alone(self):
+        """`run`, unless another process is working on this spec."""
+        with open(self.folder / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another run is working on this spec")
+            self.load()  # again, now that no other run can change it
+            try:
+                return self.run()
+            finally:
+                self.save()
 
     def show(self):
         state = self.state
@@ -1034,16 +1158,7 @@ def main():
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
-        with open(ralph.folder / "lock", "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Stop("another run is working on this spec")
-            ralph.load()  # again, now that no other run can change it
-            try:
-                code = ralph.run()
-            finally:
-                ralph.save()
+        code = ralph.run_alone()
     except (Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:

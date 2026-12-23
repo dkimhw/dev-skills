@@ -159,14 +159,21 @@ def run(command, prompt, cwd):
 
 
 def last_line(*texts):
+    """Why a CLI failed: its last line, or the message in it if that line is one of Claude's JSON results."""
     lines = [line for text in texts for line in text.strip().splitlines()]
+    try:
+        said = json.loads(lines[-1])
+        if said["is_error"] and str(said["result"]).strip():
+            return last_line(str(said["result"]))
+    except (IndexError, ValueError, KeyError, TypeError):
+        pass
     return lines[-1][:300] if lines else "no output"
 
 
-def ask_claude(prompt, model, cwd):
+def ask_claude(prompt, model, cwd, schema=SCHEMA):
     command = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
                "--permission-mode", "dontAsk", "--no-session-persistence", "--output-format", "json",
-               "--json-schema", json.dumps(SCHEMA)] + (["--model", model] if model else [])
+               "--json-schema", json.dumps(schema)] + (["--model", model] if model else [])
     code, out, err = run(command, prompt, cwd)
     try:
         result = json.loads(out)
@@ -181,11 +188,11 @@ def ask_claude(prompt, model, cwd):
     raise NotRun(f"claude failed: {reason[:300]}")
 
 
-def ask_codex(prompt, model, cwd):
+def ask_codex(prompt, model, cwd, schema=SCHEMA):
     with tempfile.TemporaryDirectory() as tmp:
-        schema, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
-        schema.write_text(json.dumps(SCHEMA))
-        command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(schema), "-o", str(answer)]
+        form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
+        form.write_text(json.dumps(schema))
+        command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(form), "-o", str(answer)]
         code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
@@ -206,6 +213,10 @@ def valid(answer):
 
 
 def codex_can_read():
+    return any(codex_reads() for _attempt in range(2))  # see sandbox_check.probe for why once is not enough
+
+
+def codex_reads():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "file").touch()

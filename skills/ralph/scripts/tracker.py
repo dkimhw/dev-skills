@@ -15,6 +15,13 @@ class TrackerError(Exception):
     pass
 
 
+def label_names(root):
+    """The repo's own names for the skills' labels, from docs/agents/triage-labels.md."""
+    path = root / "docs/agents/triage-labels.md"
+    rows = re.findall(r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|", path.read_text(), re.M) if path.exists() else []
+    return dict(rows)
+
+
 def open_tracker(root, spec):
     config = root / "docs/agents/issue-tracker.md"
     if config.exists() and re.search(r"^#.*local", config.read_text().split("\n", 1)[0], re.I):
@@ -28,7 +35,12 @@ class GitHub:
     def __init__(self, root, spec):
         if not re.fullmatch(r"#?\d+", spec):
             raise TrackerError(f"'{spec}' is not an issue number")
-        self.root, self.id = root, spec.lstrip("#")
+        self.root, self.id, self.names = root, spec.lstrip("#"), label_names(root)
+        self.meaning = {name: known for known, name in self.names.items()}
+
+    def known(self, label):
+        """The skills' name for a label. A name the repo has replaced by another means nothing here."""
+        return self.meaning.get(label) or (f"{label} (not used here)" if label in self.names else label)
 
     def gh(self, *args, check=True, text=None):
         try:
@@ -49,7 +61,7 @@ class GitHub:
         fields = "number,title,body,state,labels,blockedBy,comments,url"
         raw = json.loads(self.gh("issue", "view", str(number), "--json", fields))
         return {"id": str(raw["number"]), "title": raw["title"], "body": raw["body"], "closed": raw["state"] == "CLOSED",
-                "labels": [label["name"] for label in raw["labels"]],
+                "labels": [self.known(label["name"]) for label in raw["labels"]],
                 # One in another repository keeps its address as id, so it is never taken for a ticket here.
                 "blockers": [{"id": str(b["number"]) if self.here(b, raw) else b["url"], "closed": b["state"] == "CLOSED"}
                              for b in self.linked(raw["blockedBy"], f"#{number}")],
@@ -72,8 +84,9 @@ class GitHub:
 
     def hand_over(self, ticket, text):
         # Repeating these is harmless: the label may already exist.
-        self.gh("label", "create", HUMAN, "--description", "Stopped; needs a person", check=False)
-        self.gh("issue", "edit", ticket, "--add-label", HUMAN)
+        label = self.names.get(HUMAN, HUMAN)
+        self.gh("label", "create", label, "--description", "Stopped; needs a person", check=False)
+        self.gh("issue", "edit", ticket, "--add-label", label)
         self.gh("issue", "comment", ticket, "--body-file", "-", text=text)
 
     @staticmethod

@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Take GitHub issues that a person labelled to a draft pull request.
+
+  run     make one pass over the labelled issues, or over the ones named
+  status  show what a pass would do, and change nothing
+
+`ready-for-spec` gets a spec and tickets drafted, which then wait for approval. `ready-for-agent` gets
+built. Only a person adds those two labels. Exit codes: 0 nothing needs a person, 2 something does,
+1 stopped early, 130 interrupted.
+"""
+import argparse
+import fcntl
+import functools
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build  # noqa: E402
+from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
+from build import PROMPTS, SKILLS, TEXT, Build, ask, checkout, choice, many, shape  # noqa: E402
+from ralph import HandOver, Stop, containment, cross_review, git, plain, sandbox_check, say  # noqa: E402
+from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
+
+PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
+DRAFT = shape(change_needed={"type": "boolean"}, spec=TEXT,
+              tickets=many(shape(title=TEXT, body=TEXT, blocked_by=many({"type": "integer"}))),
+              questions=many(shape(question=TEXT, recommendation=TEXT)),
+              notes=TEXT, disputes=many(shape(id=TEXT, evidence=TEXT)))
+MAX_COMMENT = 60000
+TROUBLE = (Stop, TrackerError, cross_review.Failure, OSError, subprocess.SubprocessError, json.JSONDecodeError)
+
+
+def public(text):
+    """A reason without the folders of this machine, which would show the user's name and change every time."""
+    text = re.sub(r"\.? Its output is in \S+", "", text)
+    return re.sub(r"(?<![\w:/.])/(?:[\w.@+-]+/)+[\w.@+-]*", "(a folder on this machine)", text)
+
+
+def in_order(draft):
+    """Usable tickets: at least one, each blocked only by earlier ones."""
+    return not draft["change_needed"] or draft["spec"].strip() and draft["tickets"] and all(
+        t["title"].strip() and "\n" not in t["title"].strip() and all(1 <= b < n for b in t["blocked_by"])
+        for n, t in enumerate(draft["tickets"], 1))
+
+
+class Factory:
+    def __init__(self, args):
+        self.args = args
+        self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
+        config = self.root / "docs/agents/issue-tracker.md"
+        if config.exists() and re.search(r"^#.*local", config.read_text().split("\n", 1)[0], re.I):
+            raise Stop("this repo keeps its tickets in local files, and the factory works from GitHub issues. Use ralph")
+        self.names = label_names(self.root)
+        self.folder = containment.git_folder(self.root) / "dev-factory"
+        self.folder.mkdir(exist_ok=True)
+
+    # --- what is known about an issue ----------------------------------------------
+
+    def load(self, number):
+        path = self.folder / f"{number}.json"
+        self.state = json.loads(path.read_text()) if path.exists() else {}
+
+    def save(self):
+        temporary = self.folder / f"{self.number}.tmp"
+        temporary.write_text(json.dumps(self.state, indent=2))
+        temporary.replace(self.folder / f"{self.number}.json")
+
+    def look(self, number, label=AGENT):
+        self.number = str(number)
+        self.load(self.number)
+        self.issue = None
+        self.tracker = Approved(self.root, self.number, label)
+        self.issue = self.tracker.fetch(self.number)
+
+    def approved(self, label):
+        """When the approver gave this label. Raises if they did not, or if someone changed the issue since."""
+        self.tracker.label = label
+        since = self.tracker.approved_at(self.issue)
+        self.tracker.unchanged(self.issue, since)
+        return since
+
+    # --- writing to GitHub ------------------------------------------------------------
+
+    def name(self, label):
+        return self.names.get(label, label)
+
+    def gh(self, *args, **more):
+        return self.tracker.gh(*args, **more)
+
+    def label(self, add, *remove):
+        """The two labels that stand for a person's decision are only ever removed here."""
+        if add not in (APPROVAL, HUMAN, None):
+            raise ValueError(f"the factory never adds {add}")
+        gone = [self.name(label) for label in remove if label in self.issue["labels"]]
+        if add:
+            self.gh("label", "create", self.name(add), "--description",
+                    {APPROVAL: "Spec and tickets are waiting for approval", HUMAN: "Stopped; needs a person"}[add], check=False)
+        if add or gone:
+            self.gh("issue", "edit", self.number, *(["--add-label", self.name(add)] if add else []),
+                    *(["--remove-label", ",".join(gone)] if gone else []))
+
+    def comment(self, text):
+        """Returns the new comment's id."""
+        url = self.gh("issue", "comment", self.number, "--body-file", "-", text=f"{MARK}\n{text}").strip().splitlines()[-1]
+        self.state["here"] = True  # so its comments are not taken for another machine's
+        return int(url.rsplit("-", 1)[1])
+
+    def progress(self, text):
+        """One comment that is kept up to date. Not worth stopping for if it fails."""
+        body = f"{MARK}\n**Factory:** {text}"
+        if self.state.get("said") == body:
+            return
+        try:
+            if self.state.get("comment"):
+                self.gh("api", "-X", "PATCH", f"repos/{self.tracker.repo}/issues/comments/{self.state['comment']}", "-F", "body=@-", text=body)
+            else:
+                self.state["comment"] = self.comment(body.removeprefix(f"{MARK}\n"))
+            self.state["said"] = body
+        except TrackerError as error:
+            say(f"  The progress comment could not be written: {error}")
+        self.save()
+
+    def hand_over(self, text, *remove):
+        """Kept until GitHub has it, so a failure is repeated on the next pass."""
+        self.state["handover"] = {"text": text, "remove": list(remove)}
+        self.save()
+        self.deliver()
+
+    def deliver(self):
+        if waiting := self.state.get("handover"):
+            if not waiting.get("told"):
+                waiting["told"] = self.comment(waiting["text"])
+                self.save()
+            self.label(HUMAN, *waiting["remove"])
+            say(f"  Needs you: {waiting['text'].splitlines()[0]}")
+            self.state["handover"] = None
+            self.save()
+
+    # --- deciding ----------------------------------------------------------------------
+
+    def next_step(self):
+        """Return (what to do, why). Reads only."""
+        labels, draft = self.issue["labels"], self.state.get("draft")
+        if self.issue["state"] != "OPEN":
+            return "wait", "it is closed"
+        if self.state.get("handover"):
+            return "deliver", "GitHub was not told yet that it stopped"
+        if HUMAN in labels:
+            return "wait", f"it needs you; remove `{self.name(HUMAN)}` when you have answered"
+        if not {AGENT, SPEC} & set(labels) and not (draft and APPROVAL in labels):
+            return "wait", "it has no label that asks for work"
+        if not self.state.get("here") and not self.args.take_over and any(
+                MARK in c["body"] and self.tracker.can_write(login(c["author"])) for c in self.issue["comments"]["nodes"]):
+            return "wait", "a factory on another machine has worked on it; use --take-over if that one has stopped"
+        if draft and not draft.get("published"):
+            if draft.get("unlabelled"):
+                return "relabel", "GitHub did not take the labels for the draft"
+            if AGENT in labels:
+                since = self.approved(AGENT)
+                if since <= draft["posted"]:
+                    return "wait", f"`{self.name(AGENT)}` is older than the draft; remove it and add it again to approve"
+                self.untouched(draft)
+                if reason := self.held_back():
+                    return "wait", reason
+                return "publish", "the draft is approved"
+            if self.tracker.said(self.issue, draft["heard"]) or self.reworded(draft):
+                return "draft", "there are comments on the draft, or you changed the description"
+            return "wait", "the draft waits for your approval"
+        if SPEC in labels and not draft:
+            self.approved(SPEC)
+            return "draft", "a spec is asked for"
+        if AGENT not in labels:
+            return "wait", f"its spec is published; `{self.name(AGENT)}` builds it"
+        since = self.approved(AGENT)
+        if self.state.get("done") == since:
+            return "wait", f"it is built: {self.state['url']}"
+        if reason := self.held_back():
+            return "wait", reason
+        return "build", "it is approved"
+
+    def held_back(self):
+        """Why an approved issue is not built now, or None."""
+        parent = self.issue["parent"]
+        if parent and AGENT in self.tracker.fetch(parent["number"])["labels"]:
+            return f"it is a ticket of #{parent['number']}, which is built as a whole"
+        blockers = [b["id"] for b in self.tracker.plain_issue(self.issue)["blockers"] if not b["closed"]]
+        return "it is blocked by " + ", ".join(open_ref(b) for b in blockers) if blockers else None
+
+    def reworded(self, draft):
+        """Whether the approver changed the request since the draft. Changes by others are left out."""
+        if self.issue["body"].replace("\r\n", "\n").strip() == draft.get("wrote"):  # it was stopped just after replacing it
+            draft["described"] = True
+        edits = self.issue["userContentEdits"]["nodes"]
+        return bool(edits) and not draft.get("described") and login(edits[0]["editor"]) == self.tracker.approver \
+            and self.issue["body"] != draft["request"]["body"]
+
+    def untouched(self, draft):
+        """What gets built is what the factory wrote, so an edited draft would not be what was approved."""
+        comment = next((c for c in self.issue["comments"]["nodes"] if c["databaseId"] == draft["comment"]), None)
+        if not comment or comment["lastEditedAt"]:
+            raise Untrusted("the comment with the draft was edited or removed after it was posted, so it is unclear what was approved. "
+                            f"Remove `{self.name(AGENT)}` and say in a new comment what should change")
+
+    # --- a pass --------------------------------------------------------------------------
+
+    def candidates(self):
+        if self.args.issues:
+            return [n.lstrip("#") for n in self.args.issues]
+        found = set()
+        for label in (SPEC, AGENT, APPROVAL):
+            tracker = Approved(self.root, "1")
+            rows = json.loads(tracker.gh("issue", "list", "--state", "open", "--label", self.name(label), "--limit", "500", "--json", "number"))
+            found |= {row["number"] for row in rows}
+        return [str(n) for n in sorted(found)]
+
+    def show(self):
+        numbers = self.candidates()
+        for number in numbers:
+            try:
+                self.look(number)
+            except Missing as error:
+                print(f"#{number}: skipped ({error})")
+                continue
+            try:
+                step, why = self.next_step()
+            except (Untrusted, Withdrawn) as error:
+                step, why = "wait", str(error)
+            print(f"#{number} {self.issue['title']}: {step} ({why})")
+            if (self.state.get("paused") or {}).get("reason"):
+                print(f"   Last stopped by: {self.state['paused']['reason']}")
+            private = Path.home() / ".local/state/dev-factory"
+            if found := list(private.glob(f"{self.root.name}-*/{number}/scenarios.json")):
+                print(f"   Acceptance scenarios: {found[0]}")
+        if not numbers:
+            print("No open issue has a label that asks for work")
+
+    def run(self):
+        with open(self.folder / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another factory is working in this repo")
+            if git("remote", "get-url", "origin", cwd=self.root, check=False) is None:
+                raise Stop("there is no GitHub repository to work from")
+            git("fetch", "--quiet", "origin", cwd=self.root)
+            git("worktree", "prune", cwd=self.root)
+            sandbox_check.check = functools.lru_cache(sandbox_check.check)  # once per pass is enough
+            worst = 0
+            numbers = self.candidates()
+            if not numbers:
+                say("No open issue has a label that asks for work")
+            for number in numbers:
+                code = self.work_on(number)
+                worst = max(worst, code)
+                if code == 1:  # the cause is likely to stop the next one too
+                    return 1
+            return worst
+
+    def work_on(self, number):
+        """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
+        try:
+            try:
+                self.look(number)
+            except Missing as error:
+                say(f"#{number}: skipped, because {error}")
+                return 2
+            say(f"#{number} {plain(self.issue['title'])}")
+            step, why = self.next_step()
+            say(f"  {step.capitalize()}: {why}")
+            code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
+                    "build": self.build}[step]()
+        except Withdrawn as error:
+            say(f"  Not worked on: {error}")
+            if self.state.get("comment"):
+                self.progress(f"stopped, because {plain(str(error))}. The work so far is kept.")
+            return 0
+        except (Untrusted, HandOver) as error:
+            self.hand_over(f"The factory stopped on this issue.\n\n{plain(public(str(error)))}\n\nWhen that is settled, remove "
+                           f"`{self.name(HUMAN)}`.")
+            return 2
+        except TROUBLE as error:
+            return self.pause(str(error) or type(error).__name__)
+        if code != 1 and self.state.get("paused"):
+            self.state["paused"] = None
+            self.save()
+        return code
+
+    def pause(self, reason):
+        """Something outside the issue. It is tried again on the next pass, and handed over if that ends the same way."""
+        say(f"  Stopped: {reason}")
+        reason = public(reason)
+        first = reason.splitlines()[0]
+        if self.issue and (self.state.get("paused") or {}).get("reason") == first:
+            self.state["paused"] = None
+            try:
+                self.hand_over(f"The factory stopped twice on this issue for the same reason.\n\n{plain(reason)}\n\nThe work so far is kept. "
+                               f"When that is settled, remove `{self.name(HUMAN)}`.")
+            except TrackerError as error:
+                say(f"  GitHub could not be told: {error}")
+            return 1
+        self.state["paused"] = {"reason": first}
+        self.save()
+        if self.state.get("comment"):
+            self.progress(f"paused. {plain(first)} The next pass continues.")
+        return 1
+
+    # --- drafting ---------------------------------------------------------------------------
+
+    def ralph(self):
+        """Ralph for this issue, with the base branch, its config and a builder settled."""
+        options = {**vars(self.args), "spec": self.number, "ticket": None}
+        self.builder = Build(argparse.Namespace(**options))
+        self.builder.configure()
+        return self.builder
+
+    def ask(self, prompt, schema, folder, good=lambda answer: True):
+        return ask(self.builder.builder, self.args.model, prompt, schema, folder, good)
+
+    def draft(self, why=""):
+        """Write a spec and tickets, have them cross-reviewed, and post them for approval."""
+        if self.issue["subIssues"]["nodes"]:
+            raise HandOver(f"It already has tickets, so there is no spec to draft. Label it `{self.name(AGENT)}` to build them.")
+        old = self.state.get("draft")
+        comments = self.tracker.said(self.issue, old["heard"] if old else ())
+        # Not the time the draft is posted: someone may comment while it is being written.
+        heard = self.tracker.heard(self.issue)
+        # After the first draft the request is taken from here, so that later edits by others change nothing.
+        request = old["request"] if old and not self.reworded(old) else {"title": self.issue["title"], "body": self.issue["body"]}
+        self.ralph()
+        self.progress("drafting a spec and tickets." if not old else "revising the draft.")
+        rules = {name: (SKILLS / f"{name}/SKILL.md").read_text() for name in ("spec", "tickets")}
+        prompt = (PROMPTS / "draft.md").read_text()
+        prompt += "\n\n## The spec's form\n" + rules["spec"].split("## Template", 1)[1]
+        prompt += "\n\n## How to cut tickets\n" + rules["tickets"].split("## 1. Draft", 1)[1].split("## 2.", 1)[0]
+        prompt += "\n\n## A ticket's body\n\n```markdown\n" + rules["tickets"].split("```markdown\n", 1)[1].split("```", 1)[0] + "```"
+        prompt += cross_review.fenced("The request", f"# {visible(request['title'])}\n\n{visible(request['body'])}")
+        if comments:
+            prompt += cross_review.fenced("What the maintainers say about it", "\n\n---\n\n".join(visible(c["body"]) for c in comments))
+        now = {k: old[k] for k in ("spec", "tickets", "questions")} if old else None
+        with checkout(self.root, self.builder.base) as copy:
+            changes = f"\n\n{(PROMPTS / 'revise.md').read_text()}" + cross_review.fenced("The current draft", json.dumps(now, indent=2)) if now else ""
+            answer, model = self.ask(prompt + changes, DRAFT, copy, lambda d: in_order(d) and (d["change_needed"] or now))
+            if not answer["change_needed"]:
+                old.update(request=request, heard=heard)
+                self.save()
+                say("  The comments ask for no change")
+                return 0
+            answer, review = self.review_draft(prompt, answer, model, copy)
+        number = (old or {}).get("number", 0) + 1
+        text = self.draft_text(number, answer, review, model, why)
+        if len(text) > MAX_COMMENT:
+            raise HandOver("The draft is too long for one GitHub comment, which suggests this is more than one piece of work. "
+                           "Split the request into several issues.")
+        comment = self.comment(text)
+        posted = next(c["createdAt"] for c in self.tracker.fetch(self.number)["comments"]["nodes"] if c["databaseId"] == comment)
+        self.state["draft"] = {**{k: answer[k] for k in ("spec", "tickets", "questions")}, "number": number, "request": request,
+                               "comment": comment, "posted": posted, "heard": heard, "unlabelled": True}
+        self.save()
+        self.relabel()
+        say(f"  Draft {number} is posted, with {len(answer['tickets'])} ticket(s), {len(answer['questions'])} open question(s) and {size(answer)} words")
+        return 2
+
+    def relabel(self):
+        """Its own step, so that it is made up for if GitHub fails between the comment and the labels."""
+        draft = self.state["draft"]
+        try:
+            newer = self.approved(AGENT) > draft["posted"]
+        except (Untrusted, Withdrawn):
+            newer = False
+        self.label(APPROVAL, SPEC, *([] if newer else [AGENT]))
+        draft["unlabelled"] = False
+        self.save()
+        self.progress(f"draft {draft['number']} waits for your approval.")
+        return 2
+
+    def review_draft(self, prompt, draft, model, copy):
+        """Cross-review it, let the drafter answer, and return the draft with what is left open."""
+        subject = f"factory-spec-{self.number}"
+
+        def call(*args):
+            result = subprocess.run([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject", subject],
+                                    cwd=copy, capture_output=True, text=True)
+            try:
+                return json.loads(result.stdout)
+            except ValueError:
+                return {"error": cross_review.last_line(result.stderr)}
+
+        who = None
+        for number in range(1, cross_review.MAX_ROUNDS + 1):
+            say(f"  Cross-review of the draft, round {number}")
+            with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
+                file.write(draft_body(draft))
+                file.flush()
+                report = call("spec", "--spec", file.name, "--author", self.builder.builder, "--author-model", model,
+                              *(["--restart"] if number == 1 else []))
+            results = report.get("results", [{"status": "not run", "reason": report.get("error")}])
+            missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
+            if missing:
+                say(f"  Not run, or in part: {missing[0]}")
+            found = [f for r in results for f in r.get("findings", [])]
+            serious = [f for f in found if f["severity"] != "minor"]
+            for finding in found:
+                if finding["severity"] == "minor":
+                    call("settle", finding["id"], "escalated", "--note", "minor; left for the user")
+            who = next((r["model"] for r in results if r["status"] == "reviewed"), who)
+            if not serious or number == cross_review.MAX_ROUNDS:
+                break
+            say(f"  Settling {len(serious)} finding(s)")
+            answer, _ = self.ask(prompt + "\n\n" + (PROMPTS / "settle.md").read_text() +
+                                 f"\nThe draft is {size(draft)} words long now.\n" + cross_review.fenced(
+                "The current draft", json.dumps({k: draft[k] for k in ("spec", "tickets", "questions")}, indent=2)) + cross_review.fenced(
+                "The findings", build.ralph.describe(serious)), DRAFT, copy, lambda d: in_order(d) and d["change_needed"])
+            draft, disputes = answer, {d["id"].strip(): d["evidence"].strip() for d in answer["disputes"] if d["evidence"].strip()}
+            for finding in serious:
+                evidence = disputes.get(finding["id"])
+                state = "fixed" if not evidence else "escalated" if finding["severity"] == "blocker" else "rejected"
+                call("settle", finding["id"], state, "--note", evidence or "changed in the draft")
+        waiting = [f for f in call("status").get("waiting", []) if f["severity"] != "minor"] if who else []
+        return draft, {"model": who, "missing": missing, "open": waiting}
+
+    def draft_text(self, number, draft, review, model, why):
+        agent, human = f"`{self.name(AGENT)}`", self.tracker.approver
+        lines = [f"# Draft {number}" + (", which replaces the earlier one" if number > 1 else ""), ""]
+        lines += [why, ""] if why else []
+        if review["missing"]:
+            lines += ["**Not fully reviewed.** The last review of this draft did not run, or only in part. The reason is under \"Review\" at the end.", ""]
+        lines += [f"**To approve**, {human} adds the {agent} label. This text then becomes the issue's description, with the original kept "
+                  "below it, each ticket becomes a sub-issue, and the build starts on the next pass.", "",
+                  "**To change something**, say so in a comment. The next pass revises the draft.", ""]
+        if draft["questions"]:
+            lines += ["## Open decisions", "", "Approving without an answer accepts the recommendation.", ""]
+            for n, q in enumerate(draft["questions"], 1):
+                lines += [f"{n}. {plain(q['question'])}", f"   Recommended: {plain(q['recommendation'])}"]
+            lines.append("")
+        body = plain(draft_body({**draft, "questions": []}))
+        lines += [body, "", "## Review", "", f"Drafted by {model}. " + (f"Reviewed by {review['model']}" + (", but not in full." if review["missing"] else ".") if review["model"] else "")]
+        lines += [f"- {plain(draft['notes'])}"] if draft["notes"].strip() else []
+        lines += [f"- Part of the review was not run: {plain(m)}" for m in review["missing"]]
+        lines += [f"- Still open, {f['severity']}: {plain(f['problem'])}" + (f" The drafter's answer: {plain(f['note'])}" if f["note"] else "")
+                  for f in review["open"]]
+        return "\n".join(lines)
+
+    # --- after approval -------------------------------------------------------------------------
+
+    def publish(self):
+        """Turn the approved draft into the issue's text and its tickets, then build it."""
+        draft = self.state["draft"]
+        if self.tracker.said(self.issue, draft["heard"]) or self.reworded(draft):
+            say("  Reading what was said after the draft")
+            if code := self.draft("There were comments on the draft you approved, and they ask for a change, so please look once more."):
+                return code
+        made = draft.setdefault("made", {})
+        ours = {(plain(t["title"].strip()), plain(t["body"])) for t in draft["tickets"]}
+        there = {}
+        for node in self.issue["subIssues"]["nodes"]:
+            child = self.tracker.fetch(node["number"])
+            # One of these can be the factory's own, if it was stopped between making it and noting that down.
+            if str(node["number"]) not in made.values() and (child["title"], child["body"].replace("\r\n", "\n").strip()) not in ours:
+                raise HandOver(f"#{node['number']} became a ticket of this issue, but it is not in the draft that was approved. Detach it, or "
+                               "say in a comment that it should be part of the draft.")
+            there[child["title"]] = str(node["number"])
+        if not draft.get("described"):  # from the state, because anyone could have put the marker in the issue
+            settled = "".join(f"\n- {plain(q['question'])} {plain(q['recommendation'])}" for q in draft["questions"])
+            body = plain(draft["spec"]) + (f"\n\n## Accepted recommendations\n{settled}" if settled else "")
+            original = self.issue["body"].replace(ORIGINAL, "")
+            text = f"{body}\n\n{ORIGINAL}\n<details><summary>The original request</summary>\n\n{original}\n\n</details>"
+            draft["wrote"] = text.replace("\r\n", "\n").strip()  # to recognize it, if this is stopped right after the edit
+            self.save()
+            self.gh("issue", "edit", self.number, "--body-file", "-", text=text)
+            draft["described"] = True
+            self.save()
+        for number, ticket in enumerate(draft["tickets"], 1):
+            title = plain(ticket["title"].strip())
+            if str(number) not in made:
+                blockers = [made[str(b)] for b in ticket["blocked_by"]]
+                made[str(number)] = there.get(title) or self.gh(
+                    "issue", "create", "--title", title, "--body-file", "-", "--parent", self.number,
+                    *(["--blocked-by", ",".join(blockers)] if blockers else []), text=plain(ticket["body"])).strip().rsplit("/", 1)[1]
+                self.save()
+        self.label(None, APPROVAL, SPEC)
+        draft["published"] = True  # last, so that everything before it is made up for if GitHub fails
+        self.save()
+        say(f"  Published the spec and {len(made)} ticket(s)")
+        self.issue = self.tracker.fetch(self.number)
+        return self.build()
+
+    def preflight(self, since):
+        """For an issue without tickets: can it be built as it is? Asked once per approval."""
+        known, issue = self.state.get("preflight"), self.tracker.plain_issue(self.issue)
+        seen = hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
+        if known and known["for"] == seen:
+            return known
+        say("  Pre-flight")
+        text = f"# {issue['title']}\n\n{issue['body']}" + "".join(f"\n\n---\n\nComment:\n{c}" for c in issue["comments"])
+        with checkout(self.root, self.builder.base) as copy:
+            answer, _ = self.ask((PROMPTS / "preflight.md").read_text() + cross_review.fenced("The issue", text), PREFLIGHT, copy)
+        if "bug" in issue["labels"]:
+            answer["kind"] = "bug"
+        self.state["preflight"] = {**answer, "for": seen}
+        self.save()
+        say(f"  {answer['kind'].capitalize()}, {answer['route'].replace('_', ' ')}: {answer['reason'].splitlines()[0] if answer['reason'] else ''}")
+        return self.state["preflight"]
+
+    def build(self):
+        since = self.approved(AGENT)
+        ralph = self.ralph()
+        single = not self.issue["subIssues"]["nodes"]
+        if single:
+            self.progress("reading the issue.")
+            found = self.preflight(since)
+            if found["route"] == "send_back":
+                raise HandOver(f"It cannot be built yet: {found['reason']}\n\nAnswer in a comment, or change the description.")
+            if found["route"] == "split" and found["kind"] != "bug":
+                return self.draft(f"You asked for this to be built, but it is more than one piece of work: {plain(found['reason'])} "
+                                  "So here are a spec and tickets for you to approve first.")
+            ralph.bug = found["kind"] == "bug"
+        elif "bug" in self.issue["labels"] and not any(
+                "bug" in self.tracker.fetch(n["number"])["labels"] for n in self.issue["subIssues"]["nodes"]):
+            raise HandOver("It is labelled `bug` and has tickets, but none of them is labelled `bug`, so it is unclear which one needs a test that "
+                           "reproduces it. Add `bug` to those that fix something.")
+        self.progress("building.")
+        self.watch_tickets(ralph)
+        code = ralph.run_alone()
+        self.tracker.label = AGENT
+        self.issue = self.tracker.fetch(self.number)
+        url = ralph.state["finish"].get("url") if ralph.done() else None
+        needs = ralph.needs_you(ralph.sort_out(ralph.tracker.tickets())[1])
+        if url:
+            self.state["url"] = url
+            self.progress(("finished." if code == 0 else "stopped, with something for you.") + f" Draft pull request: {url}" + (
+                f"\n\n{ralph.tally()}." if (ralph.state["finish"].get("acceptance") or {}).get("results") else ""))
+        else:
+            self.progress("stopped before there was anything to open a pull request for.")
+        if code == 0:
+            self.state["done"] = since
+            self.save()
+            return 0
+        if HUMAN in self.issue["labels"]:  # ralph has said so already, since this issue is its own ticket
+            return 2
+        where = f"The draft pull request is {url}. " if url else ""
+        self.hand_over(f"{where}This needs you:\n\n" + "\n".join(f"- {n}".replace("\n", "\n  ") for n in needs[:30]) +
+                       f"\n\nTo have the factory go on with what is left, settle these, remove `{self.name(HUMAN)}` from the tickets that "
+                       "have it, and then from this issue. If nothing is left to build, merge the pull request instead.")
+        return 2
+
+    def watch_tickets(self, ralph):
+        """Keep the progress comment up to date as tickets are finished."""
+        build_ticket = ralph.do_ticket
+
+        def do_ticket(ticket, limit):
+            self.progress(f"building {open_ref(ticket['id'])}.{done()}")
+            build_ticket(ticket, limit)
+            self.progress(f"building.{done()}")
+
+        def done():
+            rows = [f"- {open_ref(i)} {plain(t['title'])}: {'built' if t['outcome'] == 'done' else 'needs you'}"
+                    for i, t in ralph.state["tickets"].items()]
+            return "\n\n" + "\n".join(rows) if rows else ""
+        ralph.do_ticket = do_ticket
+
+
+def open_ref(number):
+    return f"#{number}" if str(number).isdigit() else str(number)
+
+
+def draft_body(draft):
+    """The draft as text, for the cross-review and for the comment."""
+    lines = [draft["spec"].strip(), "", "# Tickets"]
+    for number, ticket in enumerate(draft["tickets"], 1):
+        after = f"\n\nBlocked by: ticket {', '.join(map(str, ticket['blocked_by']))}" if ticket["blocked_by"] else ""
+        lines += ["", f"## {number}. {ticket['title'].strip()}{after}", "", re.sub(r"^#", "##", ticket["body"].strip(), flags=re.M)]
+    if draft["questions"]:
+        lines += ["", "# Open decisions, which the user is asked about", ""]
+        lines += [f"- {q['question']} Recommended: {q['recommendation']}" for q in draft["questions"]]
+    return "\n".join(lines)
+
+
+def size(draft):
+    return len(draft_body(draft).split())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "status"):
+        p = commands.add_parser(name)
+        p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
+        p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
+        if name == "run":
+            p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
+            p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
+            p.add_argument("--base", help="the branch to build on (default: the default branch)")
+            p.add_argument("--dangerously-skip-sandbox", action="store_true",
+                           help="for disposable machines only: agents can reach everything you can")
+    args = parser.parse_args()
+    if bad := [n for n in args.issues if not re.fullmatch(r"#?\d+", n)]:
+        parser.error(f"not an issue number: {bad[0]}")
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        factory = Factory(args)
+        code = factory.show() if args.command == "status" else factory.run()
+    except TROUBLE as error:
+        sys.exit(f"factory: {error}")
+    except KeyboardInterrupt:
+        print("factory: interrupted. Run the same command to continue", file=sys.stderr)
+        cross_review.stop_all()
+        os._exit(130)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

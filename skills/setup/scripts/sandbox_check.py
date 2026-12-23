@@ -58,6 +58,19 @@ def check(cli):
         missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
         if missing:
             return False, f"needs {' and '.join(missing)}"
+    for _attempt in range(3):
+        good, why = probe(cli)
+        if good is not None:
+            return good, why
+    return False, why
+
+
+def probe(cli):
+    """Return (contained, explanation), with None for contained if the sandbox did not start.
+
+    That happens to a working one when something in the home folder is deleted just as it starts, by another
+    run's probe for example, so it is worth another try.
+    """
     cache = Path.home() / ".cache"
     cache.mkdir(exist_ok=True)
     escaped = Path.home() / f".dev-sandbox-probe-{uuid.uuid4().hex}"
@@ -76,9 +89,10 @@ def check(cli):
                                  stdin=subprocess.DEVNULL)
             # Claude Code reports the command's error in its answer; stderr holds only notices.
             said_first, said_second = (run.stdout, run.stderr) if cli == "claude" else (run.stderr, run.stdout)
+            finished = True
             output = [line for line in (said_first.strip() or said_second.strip()).splitlines() if line.strip()]
         except subprocess.TimeoutExpired:
-            output = ["no answer after 90 seconds"]
+            finished, output = False, ["no answer after 90 seconds"]
         finally:
             readable.unlink()
         try:
@@ -96,7 +110,7 @@ def check(cli):
             open_to = " and ".join(["the home folder"] * wrote_home + ["the network"] * connected)
             return False, f"NOT CONTAINED: a sandboxed command reached {open_to}"
         if not said:
-            return False, output[-1] if output else "the probe did not run"
+            return None if finished else False, output[-1] if output else "the probe did not run"
         if said[3:] == ["allowed"]:
             return False, "NOT CONTAINED: a sandboxed command could read the home folder"
         # A write may seem to work inside, into an empty stand-in for the home folder. Whether it got out was checked above.

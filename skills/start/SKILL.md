@@ -26,6 +26,7 @@ Take the first row that fits.
 | No `docs/agents/`, and the work involves tickets | `setup` (user starts it) |
 | An issue labelled `ready-for-agent`, or a clear ticket with no open blockers | `implement` |
 | A spec with several clear tickets, and the user wants them built unattended | `ralph` (user starts it) |
+| Labelled GitHub issues that the user wants handled unattended | `factory` (user starts it) |
 | A ticket whose blockers are open | `implement` on the blocker |
 | A finished, reviewed branch about to become a PR | `cross-review` |
 | An agreed spec without tickets | `cross-review` on the spec, then `tickets` |
@@ -44,7 +45,7 @@ Answer in this form, then stop:
 
 Write the command as this CLI needs it: `/dev:ideate` in Claude Code, `$dev:ideate` in Codex.
 
-`setup`, `ideate` and `ralph` can only be started by the user, so give them the command to type. For the others, offer to run it.
+`setup`, `ideate`, `ralph` and `factory` can only be started by the user, so give them the command to type. For the others, offer to run it.
 
 ## When to use a fresh session
 

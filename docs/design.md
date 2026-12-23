@@ -102,7 +102,9 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 ## factory
 
-`factory run` makes one pass; `factory watch` keeps polling. Runs on your machine, one issue at a time by default, two at most.
+`factory run` makes one pass over the labelled issues, one at a time, on your machine. `factory watch`, which keeps polling, is not built yet: first a real ticket goes through `factory run` with someone watching.
+
+It is a dispatcher. It runs `ralph` in its own process, with a few parts replaced: where tickets are read from, what happens before a bug is fixed, and what is tried at the end.
 
 | Label | Meaning | Applied by |
 |---|---|---|
@@ -112,9 +114,14 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 | `ready-for-human` | Stopped; a comment says what was tried | Factory |
 
 - **Gates:** you approve the spec together with its ticket breakdown, and you merge the PR.
-- **Bugs** skip the spec but need a failing test that reproduces them: reproduce, diagnose, confirm it is a bug, test, fix.
-- **Holdout scenarios** are written by a goldfish after approval and stored outside the worktree. A different goldfish runs them at the end. The builder is told which behaviour failed, not the scenario. This discourages gaming but is not airtight on one machine.
-- **Trust:** acts only on issues you labelled, ignores comments from people without write access, and stops if the issue was edited by someone else after you labelled it.
+- **An approved issue without tickets** gets a pre-flight by a fresh agent: build it as one ticket, draft a spec because it is too big, or send it back with a question.
+- **Drafts** are posted as one comment, with the open decisions and a recommendation for each. Approving accepts the recommendations. The spec then replaces the issue's text, with the original below it. What is built is what the factory wrote, so an edited draft is not built; a comment gets a revised one.
+- **Bugs** skip the spec but need a failing test that reproduces them: reproduce, confirm it is a bug, find the cause, fix. The script runs the test itself, twice, before a fix is started, and puts it back as it was confirmed before it checks the fix. If the fix touches tests, fixtures or test configuration, the script also takes the fix out again and checks that the test still fails.
+- **Holdout scenarios** are written by a goldfish after approval, from the approved text and the base branch, and stored in `~/.local/state/dev-factory/`. A different goldfish runs them at the end in a throwaway copy, and once more if the cross-review changed something. The builder is told which behaviour failed, not the scenario, and gets 2 rounds to correct it. Bugs have none: their reproducing test does that job.
+- **How well they are hidden.** The home folder is closed to the builder and to the checks, and the factory refuses to start if `sandbox.readable` opens that folder. But everything runs as one user on one machine: a hole in the sandbox, or `--dangerously-skip-sandbox`, would show them, and while they are tried the copy is in the temporary folder. The behaviour's name is also a hint. They discourage building for the test; they do not prove that it did not happen.
+- **Trust:** acts only on issues you labelled, ignores comments from people without write access, and stops if the issue or one of its tickets was edited by someone else after you labelled it. "You" is the owner of the repo, who is also the only one who can run the factory there, or in an organization's repo whoever runs it. The text and its history are read in one request, each time they are used and again before anything is pushed. Text that GitHub does not show, such as an HTML comment, is removed before an agent reads it. Removing `ready-for-agent` stops the work.
+- **Trouble outside the issue**, such as a usage limit, pauses it. The next pass continues, and hands it over if it ends the same way.
+- **One machine.** A lock keeps two factories in one repo apart. An issue that a factory on another machine has commented on is left alone unless you say `--take-over`.
 - **The factory never applies `ready-for-spec`, or `ready-for-agent` to a parent issue.** It shares your GitHub login, so its labels would look like your approval.
 
 ## Implementation choices

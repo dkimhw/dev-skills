@@ -90,7 +90,7 @@ class Skills(unittest.TestCase):
                 self.assertIn(f"| `{d.name}` |", credits)
 
     def test_no_leftover_upstream_names(self):
-        old = r"setup-matt-pocock-skills|codebase-design|to-spec|to-tickets|diagnosing-bugs|grill-with-docs|domain-modeling|/triage\b|/wayfinder"
+        old = r"setup-matt-pocock-skills|codebase-design|to-spec|to-tickets|diagnosing-bugs|grill-with-docs|domain-modeling|(?<!agents)/triage\b|/wayfinder"
         for doc in SKILLS.rglob("*.md"):
             with self.subTest(str(doc.relative_to(ROOT))):
                 self.assertIsNone(re.search(old, doc.read_text()))

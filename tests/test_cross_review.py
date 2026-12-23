@@ -37,6 +37,9 @@ if answer == "hang":
 if answer == "fail":
     print("login expired", file=sys.stderr)
     sys.exit(1)
+if answer == "out of usage":
+    print(json.dumps({"type": "result", "is_error": True, "result": "Usage limit reached", "modelUsage": {}, "session_id": "s-1"}))
+    sys.exit(1)
 if cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
@@ -267,6 +270,11 @@ class Running(CrossReview):
         self.assertNotIn("findings", result)
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(json.loads(self.script("status").stdout)["round"], 0)
+
+    def test_the_reason_claude_gives_is_reported(self):
+        self.answers("out of usage")
+        reason = self.diff(code=3, author="codex", model="gpt-x")["results"][0]["reason"]
+        self.assertEqual(reason, "claude failed: Usage limit reached (tried twice)")
 
     def test_timeout_is_not_run(self):
         self.answers("hang")
