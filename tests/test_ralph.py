@@ -393,7 +393,7 @@ class Loop(Ralph):
         self.assertNotIn("pr", self.github)
 
     def test_silence_and_long_runs_count_as_attempts(self):
-        for limits, text in (({"noOutputMinutes": 0.005}, "without output"), ({"iterationMinutes": 0.1}, "stopped after 0.")):
+        for limits, text in (({"noOutputMinutes": 0.05}, "without output"), ({"iterationMinutes": 0.1}, "stopped after 0.")):
             with self.subTest(text):
                 self.config(limits=limits, commit=True)
                 self.issues({"2": {"title": "First"}})

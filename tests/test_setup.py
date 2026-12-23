@@ -109,6 +109,17 @@ class Sandbox(unittest.TestCase):
         code, out = self.check("echo 'bwrap: nope' >&2; exit 1")
         self.assertEqual((code, "bwrap: nope" in out), (1, True))
 
+    def test_a_sandbox_that_fails_to_start_once_is_tried_again(self):
+        # As when a neighbour in the home folder is deleted while the sandbox starts.
+        code, out = self.check('[ -e "$0.tried" ] || { touch "$0.tried"; echo "bwrap: gone" >&2; exit 1; }\n'
+                               "printf 'blocked blocked blocked blocked' > result")
+        self.assertEqual((code, out[:2]), (0, "ok"))
+
+    def test_a_sandbox_that_leaked_is_not_tried_again(self):
+        code, out = self.check('[ -e "$0.tried" ] || { touch "$0.tried"; exec python3 probe.py; }\n'
+                               "printf 'blocked blocked blocked blocked' > result")
+        self.assertEqual((code, "NOT CONTAINED" in out), (1, True))
+
     def test_a_working_sandbox_passes(self):
         for writing in ("blocked", "allowed"):  # allowed: into a stand-in, since nothing reached the real home folder
             code, out = self.check(f"printf '{writing} blocked blocked blocked' > result")

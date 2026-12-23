@@ -206,6 +206,10 @@ def valid(answer):
 
 
 def codex_can_read():
+    return any(codex_reads() for _attempt in range(2))  # see sandbox_check.probe for why once is not enough
+
+
+def codex_reads():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "file").touch()
