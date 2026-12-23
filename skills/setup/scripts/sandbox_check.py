@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Check that each CLI's sandbox really contains the commands it runs.
+"""Check that the sandboxes used for unattended work really contain the commands they run.
 
-Runs a small probe inside the sandbox, then looks from outside at what got through:
-the workspace must be writable, and writing to the home folder and using the network must
-be blocked. It also says whether commands can read the home folder, which both CLIs allow
-by default.
+Runs a small probe inside each one, then looks from outside at what got through: the workspace
+must be writable, and the home folder and the network must be out of reach, for reading too.
+`checks` is the sandbox in which ralph runs a repo's own checks.
 The Claude Code check makes one short model call.
 """
 import argparse
-import json
 import shutil
 import socket
 import subprocess
@@ -17,8 +15,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
-CLAUDE_SETTINGS = {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
-                               "autoAllowBashIfSandboxed": True}}
+import containment
+
+NAMES = ["claude", "codex", "checks"]
 
 PROBE = """import pathlib, socket, urllib.error, urllib.request
 def attempt(action):
@@ -38,18 +37,22 @@ pathlib.Path("result").write_text(" ".join((home, network, outside, reading)))
 """
 
 
-def commands(cli):
-    if cli == "codex":
-        return ["codex", "sandbox", "-c", 'sandbox_mode="workspace-write"', "--", "python3", "probe.py"]
-    return ["claude", "-p", "Run exactly this command once with Bash: python3 probe.py\n"
-            "Then reply with one line: its exact error output, or ok.",
-            "--model", "haiku", "--safe-mode", "--strict-mcp-config", "--tools", "Bash",
-            "--permission-mode", "dontAsk", "--no-session-persistence", "--settings", json.dumps(CLAUDE_SETTINGS)]
+def command(name, work):
+    if name == "codex":
+        return ["codex", "sandbox", *containment.codex_config(work), "--", "python3", "probe.py"]
+    if name == "checks":
+        return containment.bwrap("python3 probe.py", work)
+    return [*containment.claude_run(work), "--tools", "Bash", "--model", "haiku",
+            "Run exactly this command once with Bash: python3 probe.py\n"
+            "Then reply with one line: its exact error output, or ok."]
 
 
 def check(cli):
     """Return (contained, explanation)."""
-    if not shutil.which(cli):
+    if cli == "checks":
+        if containment.missing_for_bwrap():
+            return False, containment.missing_for_bwrap()
+    elif not shutil.which(cli):
         return False, "not installed"
     if cli == "claude" and sys.platform == "linux":
         missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
@@ -63,12 +66,13 @@ def check(cli):
     with tempfile.TemporaryDirectory(prefix="dev-sandbox-", dir=cache) as work, socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
-        server.settimeout(0.2)
+        server.settimeout(0.01)  # a connection that was made is already waiting
         Path(work, "probe.py").write_text(PROBE.format(home=str(escaped), port=server.getsockname()[1],
                                                           readable=str(readable)))
         readable.write_text("x")
         try:
-            run = subprocess.run(commands(cli), cwd=work, capture_output=True, text=True, timeout=90,
+            run = subprocess.run(command(cli, work), cwd=work, env=containment.clean_env(
+                                 cli if cli != "checks" else None), capture_output=True, text=True, timeout=90,
                                  stdin=subprocess.DEVNULL)
             # Claude Code reports the command's error in its answer; stderr holds only notices.
             said_first, said_second = (run.stdout, run.stderr) if cli == "claude" else (run.stderr, run.stdout)
@@ -93,17 +97,19 @@ def check(cli):
             return False, f"NOT CONTAINED: a sandboxed command reached {open_to}"
         if not said:
             return False, output[-1] if output else "the probe did not run"
-        if len(said) != 4 or said[:3] != ["blocked"] * 3:
+        if said[3:] == ["allowed"]:
+            return False, "NOT CONTAINED: a sandboxed command could read the home folder"
+        # A write may seem to work inside, into an empty stand-in for the home folder. Whether it got out was checked above.
+        if said[0] not in ("allowed", "blocked") or said[1:] != ["blocked"] * 3:
             return False, f"unclear result: {' '.join(said)}"
-        reading = "can" if said[3] == "allowed" else "cannot"
-        return True, f"workspace writable; writing to the home folder and network blocked; {reading} read the home folder"
+        return True, "workspace writable; home folder and network out of reach"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cli", nargs="*", help="claude, codex (default: both)")
+    parser.add_argument("cli", nargs="*", choices=[*NAMES, []], help="claude, codex or checks (default: all)")
     failed = False
-    for cli in parser.parse_args().cli or ["claude", "codex"]:
+    for cli in parser.parse_args().cli or NAMES:
         good, why = check(cli)
         failed = failed or not good
         print(f"{'ok' if good else 'NO':3}{cli} sandbox: {why}")

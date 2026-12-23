@@ -1,0 +1,5 @@
+{
+  "checks": ["npm test"],
+  "worktree": {"setup": "cp \"$DEV_MAIN_WORKTREE/.env\" .env"},
+  "dependencies": {"install": "npm install --ignore-scripts --no-audit --no-fund {packages}"}
+}

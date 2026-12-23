@@ -116,7 +116,7 @@ def add(name, base, cwd):
     return str(path), main
 
 
-def create(issue, slug, base, cwd):
+def create(issue, slug, base, cwd, setup=True):
     if not NAME.fullmatch(issue):
         raise Failure(f"'{issue}' is not usable as an issue id")
     rows = worktrees(cwd)
@@ -134,7 +134,8 @@ def create(issue, slug, base, cwd):
         if not slug:
             raise Failure(f"no worktree for {issue} yet; give a slug to create one")
         path, main = add(f"{issue}-{slug}", base, cwd)
-    run_setup(path, main)
+    if setup:
+        run_setup(path, main)
     return path
 
 
@@ -261,6 +262,7 @@ def main():
     p.add_argument("issue")
     p.add_argument("slug", nargs="?", help="short name; needed only when creating")
     p.add_argument("--base", help="start point (default: the remote's default branch)")
+    p.add_argument("--no-setup", action="store_true", help="skip worktree.setup; ralph runs it itself, contained")
     p = commands.add_parser("list", help="show every worktree of this repo")
     p.add_argument("--json", action="store_true")
     p = commands.add_parser("clean", help="show worktrees that are safe to remove")
@@ -271,7 +273,7 @@ def main():
     cwd = os.getcwd()
     try:
         if args.command == "create":
-            print(create(args.issue, args.slug, args.base, cwd))
+            print(create(args.issue, args.slug, args.base, cwd, not args.no_setup))
         elif args.command == "list":
             rows = inspect(cwd)
             print(json.dumps(rows, indent=2)) if args.json else show_list(rows)

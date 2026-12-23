@@ -57,6 +57,7 @@ def check():
         "codex": lambda: login("codex", "login", "status"),
         "claude sandbox": lambda: sandbox_check.check("claude"),
         "codex sandbox": lambda: sandbox_check.check("codex"),
+        "checks sandbox": lambda: sandbox_check.check("checks"),
     }
     with ThreadPoolExecutor() as pool:
         results = dict(zip(probes, pool.map(lambda probe: probe(), probes.values())))
@@ -80,7 +81,8 @@ def write(args):
     else:
         sys.exit("setup: this repo has neither AGENTS.md nor CLAUDE.md. Pass --guide with the one to create.")
 
-    config = {"checks": args.check or [], "worktree": {"setup": args.worktree_setup}, "limits": LIMITS}
+    config = {"checks": args.check or [], "worktree": {"setup": args.worktree_setup},
+              "dependencies": {"install": args.install}, "sandbox": {"readable": args.readable or []}, "limits": LIMITS}
     template = lambda name: (TEMPLATES / name).read_text()
     files = {
         "issue-tracker.md": template(f"issue-tracker-{args.tracker}.md"),
@@ -121,6 +123,10 @@ def main():
                    help="has the user agreed to send code to a second provider?")
     p.add_argument("--check", action="append", metavar="COMMAND", help="a check command; repeat in the order to run them")
     p.add_argument("--worktree-setup", metavar="COMMAND", help="runs in each new worktree")
+    p.add_argument("--install", metavar="COMMAND", help="adds packages during ralph, with {packages} where the names go, "
+                   "such as 'npm install --ignore-scripts {packages}'")
+    p.add_argument("--readable", action="append", metavar="PATH",
+                   help="a folder in the home folder that the checks need to read, such as ~/.nvm; repeatable")
     p.add_argument("--guide", choices=["AGENTS.md", "CLAUDE.md"], help="which to create if neither exists")
     args = parser.parse_args()
     check() if args.command == "check" else write(args)

@@ -1,0 +1,1 @@
+Findings from review, which you have to settle one by one. Check each against the code. If it is right, fix it. If you can show it is wrong, leave the code as it is and add it to `disputes` with its id and the evidence: a line, a test, or the spec. "Unlikely" and "out of scope" are not evidence. Whatever you do not dispute counts as fixed, and a new reviewer will check that.

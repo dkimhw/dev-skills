@@ -61,4 +61,4 @@ Afterwards, read the tickets back from the tracker and confirm that the parents 
 
 ## 4. Next
 
-Name the tickets that can start now. Suggest building each with `dev:implement` in a fresh session: the tickets carry what is needed.
+Name the tickets that can start now. Suggest building each with `dev:implement` in a fresh session: the tickets carry what is needed. If there are several, mention that the user can start `ralph` to build them all unattended.

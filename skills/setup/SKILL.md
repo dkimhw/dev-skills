@@ -23,10 +23,11 @@ Show the user, in one message, the tool report and your proposed answers. Ask on
 1. **Tracker**: GitHub Issues or local files.
 2. **Checks**: the exact commands, in order.
 3. **Worktree setup**: the command that prepares a new worktree.
-4. **Second provider**: only if both `claude` and `codex` are logged in. Ask whether this repo's code and specs may be sent to the other provider for review. Without a clear yes, the answer is no.
-5. **Which file to create**, `AGENTS.md` or `CLAUDE.md`, only if neither exists.
+4. **Unattended building**, for `ralph`: the command that adds a package, such as `npm install --ignore-scripts {packages}`, and which folders inside the home folder the checks need to read, such as `~/.nvm`. Agents and checks cannot see the rest of the home folder. Either may be left out.
+5. **Second provider**: only if both `claude` and `codex` are logged in. Ask whether this repo's code and specs may be sent to the other provider for review. Without a clear yes, the answer is no.
+6. **Which file to create**, `AGENTS.md` or `CLAUDE.md`, only if neither exists.
 
-6. **Worktree access**: in Claude Code, offer to add `../<repo>-worktrees` to `permissions.additionalDirectories` in `.claude/settings.local.json`, so that sessions can work there without asking each time. This widens what sessions may edit, so do it only on a clear yes.
+7. **Worktree access**: in Claude Code, offer to add `../<repo>-worktrees` to `permissions.additionalDirectories` in `.claude/settings.local.json`, so that sessions can work there without asking each time. This widens what sessions may edit, so do it only on a clear yes.
 
 Wait for the answers.
 
@@ -34,7 +35,8 @@ Wait for the answers.
 
 ```sh
 python3 <this skill's folder>/scripts/setup_repo.py write --tracker github --second-provider no \
-  --check "pnpm lint" --check "pnpm test" --worktree-setup "pnpm install --frozen-lockfile"
+  --check "pnpm lint" --check "pnpm test" --worktree-setup "pnpm install --frozen-lockfile" \
+  --install "pnpm add --ignore-scripts {packages}"
 ```
 
 It creates what is missing and keeps everything else, so running it again changes nothing. To change an existing setting, edit the file in `docs/agents/`.
@@ -49,8 +51,9 @@ Say what was created and what was kept. For each tool that does not work, say wh
 |---|---|
 | `gh` | GitHub Issues cannot be read or written |
 | The other provider's CLI | Reviews use another model from the same provider |
-| A sandbox | That CLI cannot run unattended. In Codex, non-interactive runs cannot run any command, so a Codex reviewer sees only the diff |
+| The checks sandbox | `ralph` cannot run. It needs Linux and `bwrap` |
+| A CLI's sandbox | That CLI cannot run unattended. In Codex, non-interactive runs cannot run any command, so a Codex reviewer sees only the diff |
 
-If a sandbox fails with `RTM_NEWADDR` or needs `bwrap`, and `sysctl -n kernel.apparmor_restrict_unprivileged_userns` prints `1`, the cause is Ubuntu's limit on user namespaces. `scripts/ubuntu_sandbox.sh` in this skill's folder fixes it for Codex; its header explains why Claude Code needs a looser profile, which is the user's decision. It needs `sudo` and changes the system, so give the user the full command to run themselves, and tell them it can be undone with `undo`. Afterwards, run `sandbox_check.py` to confirm.
+If a sandbox fails with `RTM_NEWADDR` or needs `bwrap`, and `sysctl -n kernel.apparmor_restrict_unprivileged_userns` prints `1`, the cause is Ubuntu's limit on user namespaces. `scripts/ubuntu_sandbox.sh` in this skill's folder fixes it for Codex, and `ubuntu_sandbox.sh claude` for both CLIs with a looser profile. The script's header says what the looser one gives up; which to use is the user's decision. It needs `sudo` and changes the system, so give the user the full command to run themselves, and tell them it can be undone with `undo`. Afterwards, run `sandbox_check.py` to confirm.
 
 Leave the new files uncommitted for the user to read.
