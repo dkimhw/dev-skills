@@ -518,6 +518,7 @@ class Drafts(Factory):
         self.factory(code=2)
         self.assertEqual(len(self.calls("draft")), 2)
         self.assertIn("GAP IN IT", self.calls("draft")[1]["prompt"])
+        self.assertRegex(self.calls("draft")[1]["prompt"], r"The draft is \d+ words long now")
         self.assertIn("BETTER", self.said())
 
     def test_comments_by_maintainers_get_a_new_draft(self):

@@ -364,7 +364,7 @@ class Factory:
                                "comment": comment, "posted": posted, "heard": heard, "unlabelled": True}
         self.save()
         self.relabel()
-        say(f"  Draft {number} is posted, with {len(answer['tickets'])} ticket(s) and {len(answer['questions'])} open question(s)")
+        say(f"  Draft {number} is posted, with {len(answer['tickets'])} ticket(s), {len(answer['questions'])} open question(s) and {size(answer)} words")
         return 2
 
     def relabel(self):
@@ -412,7 +412,8 @@ class Factory:
             if not serious or number == cross_review.MAX_ROUNDS:
                 break
             say(f"  Settling {len(serious)} finding(s)")
-            answer, _ = self.ask(prompt + "\n\n" + (PROMPTS / "settle.md").read_text() + cross_review.fenced(
+            answer, _ = self.ask(prompt + "\n\n" + (PROMPTS / "settle.md").read_text() +
+                                 f"\nThe draft is {size(draft)} words long now.\n" + cross_review.fenced(
                 "The current draft", json.dumps({k: draft[k] for k in ("spec", "tickets", "questions")}, indent=2)) + cross_review.fenced(
                 "The findings", build.ralph.describe(serious)), DRAFT, copy, lambda d: in_order(d) and d["change_needed"])
             draft, disputes = answer, {d["id"].strip(): d["evidence"].strip() for d in answer["disputes"] if d["evidence"].strip()}
@@ -576,6 +577,10 @@ def draft_body(draft):
         lines += ["", "# Open decisions, which the user is asked about", ""]
         lines += [f"- {q['question']} Recommended: {q['recommendation']}" for q in draft["questions"]]
     return "\n".join(lines)
+
+
+def size(draft):
+    return len(draft_body(draft).split())
 
 
 def main():
