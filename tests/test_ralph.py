@@ -28,13 +28,13 @@ if args[0] == "sandbox" or "Run exactly this command" in args[-1]:
     sys.exit(0)
 prompt = sys.stdin.read()
 schema = args[args.index("--json-schema") + 1] if cli == "claude" else Path(args[args.index("--output-schema") + 1]).read_text()
-role = "build" if "needs_dependency" in schema else "cross" if "Review this code change before" in prompt else "review"
+role = "notes" if '"outdated"' in schema else "build" if "needs_dependency" in schema else "cross" if "Review this code change before" in prompt else "review"
 with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = sum(json.loads(line)["role"] == role for line in log)
     log.write(json.dumps({"role": role, "cli": cli, "args": args, "prompt": prompt, "env": dict(os.environ), "cwd": os.getcwd()}) + "\n")
-plan = json.loads((fake / "plan.json").read_text())[role]
+plan = json.loads((fake / "plan.json").read_text()).get(role, [])
 step = plan[min(count, len(plan) - 1)] if plan else {}
 if role == "build":
     for name, text in step.get("write", {f"file{time.time_ns()}.py": "x"}).items():
@@ -43,6 +43,8 @@ if role == "build":
     for name, target in step.get("link", {}).items():
         Path(name).symlink_to(target)
     answer = {"status": "done", "summary": f"Built {count}.", "question": "", "dependencies": [], "disputes": [], "notes": "", **step.get("outcome", {})}
+elif role == "notes":
+    answer = {"notes": step.get("notes", []), "outdated": step.get("outdated", [])}
 else:
     answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
 if step.get("do") == "hang":
@@ -170,8 +172,8 @@ class Ralph(unittest.TestCase):
         spec = {"title": "The Spec", "body": "SPEC TEXT", "tickets": [int(n) for n in tickets]}
         (self.fake / "github.json").write_text(json.dumps({"issues": {"1": spec, **tickets}, **more}))
 
-    def plan(self, build=(), review=(), cross=()):
-        (self.fake / "plan.json").write_text(json.dumps({"build": build, "review": review, "cross": cross}))
+    def plan(self, build=(), review=(), cross=(), notes=()):
+        (self.fake / "plan.json").write_text(json.dumps({"build": build, "review": review, "cross": cross, "notes": notes}))
         (self.fake / "log").unlink(missing_ok=True)
 
     def ralph(self, *args, code=0):
@@ -564,6 +566,46 @@ class Finishing(Ralph):
         self.assertIn("The builder rejected: three Evidence: tested", body)
         self.assertIn("tiny", body)
         self.assertIn("2 round(s)", body)
+
+    def test_later_tickets_are_known_to_the_builder_and_the_reviewers(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "SECOND", "blockers": [2]}, "4": {"title": "STUCK", "labels": ["ready-for-human"]},
+                     "5": {"title": "BEHIND IT", "blockers": [4]}})
+        self.ralph(code=2)
+        builds = [c["prompt"] for c in self.calls("build")]
+        for prompt in (builds[0], self.calls("review")[0]["prompt"]):
+            self.assertIn("built next", prompt)
+            self.assertIn("- SECOND", prompt)
+            self.assertNotIn("STUCK", prompt)
+            self.assertNotIn("BEHIND IT", prompt)
+        self.assertNotIn("built next", builds[1])
+
+    def test_notes_and_minor_findings_are_checked_at_the_end(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}})
+        steps = {"build": [{"outcome": {"notes": "- NOT THERE YET\n- KEEP ME"}}], "review": [{"findings": [finding("OLD", "minor"), finding("STILL", "minor")]}, {}]}
+        self.plan(**steps, notes=[{"notes": ["KEPT"], "outdated": ["M1", "M9"]}])
+        self.ralph()
+        body = self.github["pr"]["body"]
+        self.assertIn("NOT THERE YET", self.calls("notes")[0]["prompt"])
+        self.assertIn("- KEPT", body)
+        self.assertIn("STILL", body)
+        for text in ("NOT THERE YET", "OLD"):
+            self.assertNotIn(text, body)
+
+    def test_all_notes_stay_if_they_cannot_be_checked(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}})
+        self.plan([{"outcome": {"notes": "- NOT THERE YET\n- KEEP ME"}}, {}], notes=[{"do": "crash"}])
+        self.ralph()
+        body = self.github["pr"]["body"]
+        self.assertIn("### First\n\n- NOT THERE YET\n- KEEP ME", body)
+        self.assertIn("later parts may have changed it", body)
+
+    def test_migrations_and_screens_are_for_a_person_to_check(self):
+        self.plan([{"write": {"db/migrations/1_add.sql": "x", "db/migrations/meta/1.json": "{}", "app/page.tsx": "x", "app/page.test.tsx": "x"}}])
+        self.assertIn("Before merging: This changes the database", self.ralph())
+        needs = self.github["pr"]["body"].split("## Needs you")[1].split("\n## ")[0]
+        self.assertIn("merging: `db/migrations/1_add.sql`\n", needs)
+        self.assertIn("merging: `app/page.tsx`\n", needs)
+        self.assertNotIn("Nothing.", needs)
 
     def test_cross_review_that_is_not_run_is_said_so(self):
         self.plan(cross=[{"do": "crash"}])

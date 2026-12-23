@@ -11,11 +11,10 @@ from tests.test_ralph import finding
 SCRIPT = test_ralph.ROOT / "skills/factory/scripts/factory.py"
 
 # Each agent is told apart by the answer it is asked for.
-AGENT = test_ralph.AGENT.replace(
-    '''role = "build" if''',
-    '''roles = {"send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
+AGENT = test_ralph.AGENT.replace("with open(fake / \"log\"", '''roles = {"send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
 asked = next((r for mark, r in roles.items() if f'"{mark}"' in schema), "confirm" if "supposed to reproduce" in prompt else None)
-role = asked or "build" if asked or''')
+role = asked or role
+with open(fake / "log"''', 1)
 AGENT = AGENT.replace('''if role == "build":''', '''DEFAULTS = {
     "preflight": {"kind": "feature", "route": "build", "reason": "small"},
     "draft": {"change_needed": True, "spec": "## Problem\\n\\nTHE SPEC", "questions": [], "notes": "", "disputes": [], "tickets": [
