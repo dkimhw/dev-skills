@@ -392,6 +392,7 @@ class Factory:
             except ValueError:
                 return {"error": cross_review.last_line(result.stderr)}
 
+        who = None
         for number in range(1, cross_review.MAX_ROUNDS + 1):
             say(f"  Cross-review of the draft, round {number}")
             with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
@@ -400,7 +401,7 @@ class Factory:
                 report = call("spec", "--spec", file.name, "--author", self.builder.builder, "--author-model", model,
                               *(["--restart"] if number == 1 else []))
             results = report.get("results", [{"status": "not run", "reason": report.get("error")}])
-            missing = [r["reason"] for r in results if r["status"] != "reviewed"]
+            missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
                 say(f"  Not run, or in part: {missing[0]}")
             found = [f for r in results for f in r.get("findings", [])]
@@ -408,7 +409,7 @@ class Factory:
             for finding in found:
                 if finding["severity"] == "minor":
                     call("settle", finding["id"], "escalated", "--note", "minor; left for the user")
-            who = next((r["model"] for r in results if r["status"] == "reviewed"), None)
+            who = next((r["model"] for r in results if r["status"] == "reviewed"), who)
             if not serious or number == cross_review.MAX_ROUNDS:
                 break
             say(f"  Settling {len(serious)} finding(s)")
@@ -428,6 +429,8 @@ class Factory:
         agent, human = f"`{self.name(AGENT)}`", self.tracker.approver
         lines = [f"# Draft {number}" + (", which replaces the earlier one" if number > 1 else ""), ""]
         lines += [why, ""] if why else []
+        if review["missing"]:
+            lines += ["**Not fully reviewed.** The last review of this draft did not run, or only in part. The reason is under \"Review\" at the end.", ""]
         lines += [f"**To approve**, {human} adds the {agent} label. This text then becomes the issue's description, with the original kept "
                   "below it, each ticket becomes a sub-issue, and the build starts on the next pass.", "",
                   "**To change something**, say so in a comment. The next pass revises the draft.", ""]
@@ -437,7 +440,7 @@ class Factory:
                 lines += [f"{n}. {plain(q['question'])}", f"   Recommended: {plain(q['recommendation'])}"]
             lines.append("")
         body = plain(draft_body({**draft, "questions": []}))
-        lines += [body, "", "## Review", "", f"Drafted by {model}. " + (f"Reviewed by {review['model']}." if review["model"] else "")]
+        lines += [body, "", "## Review", "", f"Drafted by {model}. " + (f"Reviewed by {review['model']}" + (", but not in full." if review["missing"] else ".") if review["model"] else "")]
         lines += [f"- {plain(draft['notes'])}"] if draft["notes"].strip() else []
         lines += [f"- Part of the review was not run: {plain(m)}" for m in review["missing"]]
         lines += [f"- Still open, {f['severity']}: {plain(f['problem'])}" + (f" The drafter's answer: {plain(f['note'])}" if f["note"] else "")

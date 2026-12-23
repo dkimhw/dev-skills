@@ -521,6 +521,17 @@ class Drafts(Factory):
         self.assertRegex(self.calls("draft")[1]["prompt"], r"The draft is \d+ words long now")
         self.assertIn("BETTER", self.said())
 
+    def test_a_draft_whose_last_review_failed_says_so_before_the_approval(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.plan(review=[{"findings": [finding("BIG GAP", "blocker")]}, {}, {}, {"do": "crash"}],
+                  draft=[{}, {"answer": {"disputes": [{"id": "F1", "evidence": "NOT SO"}]}}])
+        self.factory(code=2)
+        said = self.said()
+        self.assertIn("Not fully reviewed", said)
+        self.assertLess(said.index("Not fully reviewed"), said.index("**To approve**"))
+        self.assertIn("Still open, blocker: BIG GAP", said)
+        self.assertEqual(said.count("Part of the review was not run"), 1)
+
     def test_comments_by_maintainers_get_a_new_draft(self):
         self.issues({"1": self.labelled(SPEC)})
         self.factory(code=2)

@@ -159,7 +159,14 @@ def run(command, prompt, cwd):
 
 
 def last_line(*texts):
+    """Why a CLI failed: its last line, or the message in it if that line is one of Claude's JSON results."""
     lines = [line for text in texts for line in text.strip().splitlines()]
+    try:
+        said = json.loads(lines[-1])
+        if said["is_error"] and str(said["result"]).strip():
+            return last_line(str(said["result"]))
+    except (IndexError, ValueError, KeyError, TypeError):
+        pass
     return lines[-1][:300] if lines else "no output"
 
 
