@@ -19,10 +19,11 @@ Start with `setup` once per repo. After that, `start` suggests what to use.
 | `implement` | Check a ticket, then build, review and commit it | You or the agent |
 | `tdd` | Build test-first | You or the agent |
 | `code-review` | Review a diff against standards and spec | You or the agent |
+| `cross-review` | Have a different model review a spec or a branch | You or the agent |
 | `diagnose` | Find the cause of a bug | You or the agent |
 | `worktree` | Create, list and clean worktrees | You or the agent |
 
-Cross-provider review, the Ralph loop and the factory are planned. See the [design](docs/design.md).
+The Ralph loop and the factory are planned. See the [design](docs/design.md).
 
 ## Install
 

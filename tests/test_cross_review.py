@@ -1,0 +1,406 @@
+"""Runs cross_review.py with fake `claude` and `codex` commands. No model is called."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "skills/cross-review/scripts/cross_review.py"
+TEMPLATE = (ROOT / "skills/setup/templates/reviewers.md").read_text()
+
+# Answers with the next entry of $FAKE/<cli>.json, and logs each call.
+FAKE = r'''#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+from pathlib import Path
+cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(os.environ["FAKE"])
+if args[:2] in (["auth", "status"], ["login", "status"]):
+    sys.exit(0 if cli in os.environ["LOGGED_IN"] else 1)
+if args[0] == "sandbox":
+    sys.exit(0 if os.environ.get("SANDBOX", "1") == "1" else 1)
+prompt = sys.stdin.read()
+with open(fake / "log", "a+") as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    log.seek(0)
+    count = len(log.readlines())
+    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
+answers = json.loads((fake / "answers.json").read_text())
+answer = answers[min(count, len(answers) - 1)]
+if answer == "hang":
+    time.sleep(60)
+if answer == "fail":
+    print("login expired", file=sys.stderr)
+    sys.exit(1)
+if cli == "claude":
+    model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
+    print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
+else:
+    print(f"--------\nmodel: {os.environ.get('CODEX_USED', 'gpt-x')}\n--------", file=sys.stderr)
+    Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
+'''
+
+
+def finding(problem="broken", severity="should-fix", reopens=""):
+    return {"severity": severity, "location": "a.py:1", "problem": problem, "consequence": "c", "evidence": "e",
+            "reopens": reopens}
+
+
+def answer(*findings):
+    return {"summary": "It does a thing.", "findings": list(findings)}
+
+
+class CrossReview(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo, self.fake, tools = self.tmp / "repo", self.tmp / "fake", self.tmp / "bin"
+        for d in (self.repo, self.fake, tools):
+            d.mkdir()
+        for cli in ("claude", "codex"):
+            (tools / cli).write_text(FAKE)
+            (tools / cli).chmod(0o755)
+        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake),
+                    "LOGGED_IN": "claude codex", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "a.py").write_text("old\n")
+        self.configure("yes")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "start")
+        self.git("checkout", "-qb", "work")
+        (self.repo / "a.py").write_text("new\n")
+        self.git("commit", "-qam", "SECRET REASONING")
+        self.answers(answer())
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
+
+    def configure(self, consent):
+        path = self.repo / "docs/agents/reviewers.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(TEMPLATE.replace("@CONSENT@", consent))
+
+    def answers(self, *values):
+        (self.fake / "answers.json").write_text(json.dumps(values))
+        (self.fake / "log").unlink(missing_ok=True)
+
+    def calls(self):
+        log = self.fake / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def script(self, *args, **env):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, env={**self.env, **env},
+                              capture_output=True, text=True)
+
+    def diff(self, *extra, code=0, author="claude", model="opus", **env):
+        result = self.script("diff", "--base", "main", "--author", author, "--author-model", model, *extra, **env)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        return json.loads(result.stdout) if result.stdout else result.stderr
+
+    def settle(self, *args, code=0):
+        result = self.script("settle", *args)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return json.loads(result.stdout) if result.stdout else result.stderr
+
+
+class Choosing(CrossReview):
+    def test_each_cli_can_ask_the_other(self):
+        report = self.diff()
+        self.assertEqual((report["kind"], report["results"][0]["provider"], report["results"][0]["model"]),
+                         ("cross-provider", "OpenAI", "gpt-x"))
+        report = self.diff("--restart", author="codex", model="gpt-x")
+        self.assertEqual((report["kind"], report["results"][0]["provider"], report["results"][0]["model"]),
+                         ("cross-provider", "Anthropic", "claude-opus-5"))
+
+    def test_without_consent_nothing_goes_to_the_other_provider(self):
+        self.configure("no")
+        report = self.diff()
+        self.assertEqual((report["kind"], report["results"][0]["model"]), ("cross-model", "claude-fable-5"))
+        self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+
+    def test_no_config_means_no_consent(self):
+        (self.repo / "docs/agents/reviewers.md").unlink()
+        report = self.diff(code=3)
+        self.assertEqual(report["results"][0]["status"], "not run")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_branch_cannot_grant_itself_permission(self):
+        self.git("checkout", "-q", "main")
+        self.configure("no")
+        self.git("commit", "-qam", "no")
+        self.git("checkout", "-qb", "sneaky")
+        self.configure("yes")
+        self.git("commit", "-qam", "yes")
+        report = self.diff()
+        self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+        self.assertIn("not on the base branch", report["why"])
+
+    def test_spec_consent_needs_a_known_default_branch(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        self.assertEqual(self.script("spec", "--spec", "x", "--base", "HEAD", "--author", "claude", "--author-model",
+                                     "opus").returncode, 2)  # no choosing where consent comes from
+        self.git("branch", "-m", "main", "develop")
+        self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        self.assertEqual({c["cli"] for c in self.calls()}, {"claude"})
+
+    def test_only_the_setting_itself_is_consent(self):
+        yes = "Send this repo's specs and code to a second provider for review: **yes**\n"
+        for text in (f"<!-- {yes} -->\n{yes.replace('yes', 'no')}", f"<!--\n{yes}-->", f"```\n{yes}```\n",
+                     f"Example: {yes}", yes + yes.replace("yes", "no")):
+            with self.subTest(text):
+                (self.repo / "docs/agents/reviewers.md").write_text(text + TEMPLATE.split("## Another model")[1])
+                self.git("commit", "-qam", "x")
+                self.git("branch", "-f", "main")
+                (self.repo / "a.py").write_text(text)
+                self.assertEqual(self.diff("--restart")["kind"], "cross-model")
+
+    def test_cli_that_cannot_start_counts_as_missing(self):
+        (self.tmp / "bin/codex").write_text("#!/no/such/interpreter\n")
+        self.assertEqual(self.diff()["kind"], "cross-model")
+
+    def test_missing_cli_is_not_run(self):
+        self.configure("no")
+        (self.tmp / "bin/claude").unlink()
+        # git and python must stay reachable, but a real claude must not be.
+        for tool in ("git", "python3"):
+            (self.tmp / "bin" / tool).symlink_to(shutil.which(tool))
+        report = self.diff(code=3, PATH=str(self.tmp / "bin"))
+        self.assertIn("could not start claude", report["results"][0]["reason"])
+
+    def test_logged_out_provider_falls_back_to_another_model(self):
+        report = self.diff(model="sonnet", LOGGED_IN="claude")
+        self.assertEqual((report["kind"], report["results"][0]["model"]), ("cross-model", "claude-opus-5"))
+        self.assertIn("codex is not installed or not logged in", report["why"])
+
+    def test_the_authors_own_model_never_counts_as_a_review(self):
+        self.configure("no")
+        report = self.diff(code=3, CLAUDE_USED="claude-opus-5")
+        self.assertIn("is the model that did the work", report["results"][0]["reason"])
+
+    def test_similar_model_names_are_different_models(self):
+        self.configure("no")
+        with open(self.repo / "docs/agents/reviewers.md", "a") as f:
+            f.write("\n| Any other Codex model | `gpt-x` |\n")
+        for author in ("gpt-x-mini", "gpt"):  # one longer than the reviewer's name, one contained in it
+            report = self.diff("--restart", author="codex", model=author)
+            self.assertEqual(report["results"][0].get("model"), "gpt-x", report)
+
+    def test_full_model_id_picks_the_same_pair(self):
+        self.configure("no")
+        for name in ("claude-opus-5-6", "opus[1m]", "Opus 5.6"):
+            with self.subTest(name):
+                self.assertEqual(self.diff("--restart", model=name)["results"][0]["model"], "claude-fable-5")
+
+    def test_no_pair_for_codex_is_not_run(self):
+        self.configure("no")
+        report = self.diff(code=3, author="codex", model="gpt-x")
+        self.assertIn("names no other codex model", report["results"][0]["reason"])
+
+
+class Running(CrossReview):
+    def test_reviewers_cannot_change_files(self):
+        self.diff()
+        self.diff("--restart", author="codex", model="gpt-x")
+        codex, claude = (c["args"] for c in self.calls())
+        self.assertEqual(codex[codex.index("--sandbox") + 1], "read-only")
+        self.assertEqual(claude[claude.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertIn("dontAsk", claude)
+
+    def test_reviewer_sees_the_diff_and_spec_but_not_the_reasoning(self):
+        (self.repo / "staged.py").write_text("brand new\n")
+        self.git("add", "staged.py")
+        (self.tmp / "spec.md").write_text("Must be new.")
+        report = self.diff("--spec", str(self.tmp / "spec.md"))
+        prompt = self.calls()[0]["prompt"]
+        for expected in ("+new", "+brand new", "Must be new."):
+            self.assertIn(expected, prompt)
+        self.assertNotIn("SECRET REASONING", prompt)
+        self.assertEqual(report["notes"], [])
+
+    def test_untracked_files_are_named_but_never_sent(self):
+        (self.repo / ".env").write_text("KEY=hunter2\n")
+        (self.repo / "sub").mkdir()
+        out = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude",
+                              "--author-model", "opus"], cwd=self.repo / "sub", env=self.env, check=True,
+                             capture_output=True, text=True).stdout
+        self.assertIn(".env", " ".join(json.loads(out)["notes"]))
+        self.assertNotIn("hunter2", self.calls()[0]["prompt"])
+        self.assertNotIn(".env", self.calls()[0]["files"])
+
+    def test_reviewer_reads_a_copy_with_uncommitted_changes(self):
+        (self.repo / "a.py").write_text("uncommitted\n")
+        self.diff()
+        call = self.calls()[0]
+        self.assertEqual(call["a"], "uncommitted\n")
+        self.assertFalse(Path(call["cwd"]).exists())  # removed afterwards
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(status.stdout, " M a.py\n")  # the user's index is untouched
+
+    def test_one_failure_is_retried(self):
+        for bad in ("fail", {"nonsense": 1}, {**answer(), "model": "forged"}):
+            with self.subTest(bad):
+                self.answers(bad, answer(finding()))
+                result = self.diff("--restart")["results"][0]
+                self.assertEqual((result["status"], len(result["findings"]), len(self.calls())), ("reviewed", 1, 2))
+
+    def test_two_failures_are_not_run_and_use_no_round(self):
+        self.answers("fail")
+        result = self.diff(code=3)["results"][0]
+        self.assertEqual(result["status"], "not run")
+        self.assertIn("login expired", result["reason"])
+        self.assertNotIn("findings", result)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(json.loads(self.script("status").stdout)["round"], 0)
+
+    def test_timeout_is_not_run(self):
+        self.answers("hang")
+        self.assertIn("no answer after 1 seconds", self.diff(code=3, DEV_REVIEW_TIMEOUT="1")["results"][0]["reason"])
+
+    def test_broken_codex_sandbox_is_reported(self):
+        report = self.diff(SANDBOX="0")
+        self.assertIn("could not read the repository", " ".join(report["notes"]))
+        self.assertIn("You cannot run commands", self.calls()[0]["prompt"])
+
+    def test_codebase_fit_is_not_run_without_the_code(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        result = self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model",
+                             "opus", SANDBOX="0")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual([r["status"] for r in json.loads(result.stdout)["results"]], ["reviewed", "not run", "reviewed"])
+
+    def test_codebase_fit_that_admits_it_was_blind_is_not_run(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        self.answers({"summary": "COULD NOT READ THE REPOSITORY.", "findings": []})
+        result = self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        self.assertEqual([r["status"] for r in json.loads(result.stdout)["results"]], ["reviewed", "not run", "reviewed"])
+
+    def test_unnamed_model_is_not_run(self):
+        self.assertIn("which model", self.diff(code=3, CODEX_USED="  ")["results"][0]["reason"])
+        report = self.diff(code=3, author="codex", model="gpt-x", CLAUDE_USED="   ")
+        self.assertIn("which model", report["results"][0]["reason"])
+
+    def test_oversized_diff_is_refused_unless_generated_files_are_left_out(self):
+        (self.repo / "big.lock").write_text("x\n" * 300_000)
+        self.git("add", "-A")
+        self.assertIn("the limit is", self.diff(code=1))
+        self.assertIn("big.lock", " ".join(self.diff("--exclude", "big.lock")["notes"]))
+        self.assertNotIn("big.lock", self.calls()[0]["prompt"])
+
+    def test_nothing_to_review_and_bad_reference_stop_early(self):
+        self.git("checkout", "-q", "main")
+        self.assertIn("nothing tracked has changed", self.diff(code=1))
+        self.git("checkout", "-q", "work")
+        self.assertEqual(self.script("diff", "--base", "nope", "--author", "claude", "--author-model", "opus").returncode, 1)
+        self.assertEqual(self.calls(), [])
+
+    def test_spec_gets_three_separate_reviews(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        self.answers(answer(finding()))
+        result = self.script("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        report = json.loads(result.stdout)
+        self.assertEqual([r["review"] for r in report["results"]], ["comprehension", "codebase-fit", "readiness"])
+        self.assertEqual([r["findings"][0]["id"] for r in report["results"]], ["F1", "F2", "F3"])
+        self.assertEqual(len({c["prompt"] for c in self.calls()}), 3)
+
+
+class Settling(CrossReview):
+    def test_open_findings_block_the_next_round(self):
+        self.answers(answer(finding()))
+        self.diff()
+        self.assertIn("settle these first: F1", self.diff(code=1))
+        self.settle("F1", "fixed", "--note", "done")
+        self.diff()
+
+    def test_only_the_user_can_reject_a_blocker(self):
+        self.answers(answer(finding(severity="blocker")))
+        self.diff()
+        self.assertIn("only the user", self.settle("F1", "rejected", "--note", "wrong", code=1))
+        self.assertEqual(len(self.settle("F1", "escalated", "--note", "disputed")["waiting"]), 1)
+        self.assertEqual(self.settle("F1", "rejected", "--note", "user agrees", "--user-decided")["waiting"], [])
+
+    def test_failed_fix_is_reopened_but_rejection_stays_closed(self):
+        self.answers(answer(finding("one"), finding("two")))
+        self.diff()
+        self.settle("F1", "fixed", "--note", "patched")
+        self.settle("F2", "rejected", "--note", "tested at b.py:4")
+        self.answers(answer(finding("still one", reopens="F1"), finding("two again", reopens="F2"), finding("three")))
+        report = self.diff()
+        self.assertIn("tested at b.py:4", self.calls()[0]["prompt"])
+        self.assertEqual([f["id"] for f in report["results"][0]["findings"]], ["F1", "F3"])
+        self.assertEqual([f["id"] for f in json.loads(self.script("status").stdout)["settled"]], ["F2"])
+
+    def test_most_serious_reopening_wins(self):
+        (self.tmp / "spec.md").write_text("Build it.")
+        spec = ("spec", "--spec", str(self.tmp / "spec.md"), "--author", "claude", "--author-model", "opus")
+        name = ("--subject", "s")
+        self.answers(answer(finding("one")), answer(), answer())
+        self.script(*spec, *name)
+        self.settle("F1", "fixed", "--note", "patched", *name)
+        self.answers(*[answer(finding("still", s, "F1")) for s in ("minor", "blocker", "minor")])
+        report = json.loads(self.script(*spec, *name).stdout)
+        self.assertEqual([(f["id"], f["severity"]) for f in report["waiting"]], [("F1", "blocker")])
+
+    def test_repeated_finding_is_recognised_without_its_id(self):
+        self.answers(answer(finding("one", "blocker"), finding("two")))
+        self.diff()
+        self.settle("F1", "escalated", "--note", "disputed")
+        self.settle("F2", "fixed", "--note", "patched")
+        report = self.diff()
+        self.assertEqual([f["id"] for f in report["results"][0]["findings"]], ["F2"])
+        self.assertEqual([f["id"] for f in report["waiting"]], ["F1", "F2"])
+
+    def test_a_note_is_required_and_the_decider_is_recorded(self):
+        self.answers(answer(finding()))
+        self.diff()
+        self.assertIn("note is empty", self.settle("F1", "rejected", "--note", " ", code=1))
+        self.assertEqual(self.settle("F1", "rejected", "--note", "x", "--user-decided")["settled"][0]["decided_by"], "user")
+
+    def test_settling_in_parallel_loses_nothing(self):
+        self.answers(answer(*[finding(str(n)) for n in range(8)]))
+        self.diff()
+        running = [subprocess.Popen([sys.executable, str(SCRIPT), "settle", f"F{n}", "fixed", "--note", "x"],
+                                    cwd=self.repo, env=self.env, stdout=subprocess.DEVNULL) for n in range(1, 9)]
+        self.assertEqual([p.wait() for p in running], [0] * 8)
+        self.assertEqual(json.loads(self.script("status").stdout)["waiting"], [])
+
+    def test_rounds_are_shared_between_worktrees(self):
+        self.diff("--subject", "spec-1")
+        self.git("worktree", "add", "-q", str(self.tmp / "other"))
+        out = subprocess.run([sys.executable, str(SCRIPT), "status", "--subject", "spec-1"], cwd=self.tmp / "other",
+                             env=self.env, capture_output=True, text=True).stdout
+        self.assertEqual(json.loads(out)["round"], 1)
+
+    def test_settling_during_a_review_is_kept(self):
+        self.answers(answer(finding(severity="blocker")))
+        self.diff()
+        self.settle("F1", "escalated", "--note", "disputed")
+        self.answers("hang", answer(finding("new")))
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude",
+                                    "--author-model", "opus"], cwd=self.repo, stdout=subprocess.DEVNULL,
+                                   env={**self.env, "DEV_REVIEW_TIMEOUT": "2"})
+        while not self.calls():
+            time.sleep(0.05)
+        self.settle("F1", "rejected", "--note", "user says no", "--user-decided")
+        self.assertIn("still running", self.diff(code=1))
+        self.assertEqual(running.wait(), 0)
+        status = json.loads(self.script("status").stdout)
+        self.assertEqual([f["id"] for f in status["settled"]], ["F1"])
+        self.assertEqual([f["id"] for f in status["waiting"]], ["F2"])
+
+    def test_stops_after_three_rounds(self):
+        self.diff()
+        self.diff()
+        self.answers(answer(finding()))
+        self.assertEqual(self.diff()["rounds_left"], 0)
+        self.assertIn("3 rounds are done. Still open: F1.", self.diff(code=1))
+        self.answers(answer())
+        self.assertEqual(self.diff("--restart")["round"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -49,6 +49,8 @@ Say what was created and what was kept. For each tool that does not work, say wh
 |---|---|
 | `gh` | GitHub Issues cannot be read or written |
 | The other provider's CLI | Reviews use another model from the same provider |
-| A sandbox | That CLI cannot run unattended |
+| A sandbox | That CLI cannot run unattended. In Codex, non-interactive runs cannot run any command, so a Codex reviewer sees only the diff |
+
+If a sandbox fails with `RTM_NEWADDR` or needs `bwrap`, and `sysctl -n kernel.apparmor_restrict_unprivileged_userns` prints `1`, the cause is Ubuntu's limit on user namespaces. `scripts/ubuntu_sandbox.sh` in this skill's folder fixes it for Codex; its header explains why Claude Code needs a looser profile, which is the user's decision. It needs `sudo` and changes the system, so give the user the full command to run themselves, and tell them it can be undone with `undo`. Afterwards, run `sandbox_check.py` to confirm.
 
 Leave the new files uncommitted for the user to read.

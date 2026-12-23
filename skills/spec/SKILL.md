@@ -25,7 +25,7 @@ Use the [template](#template) below. Then reread it as someone who never saw thi
 
 ## 4. Publish
 
-Show the user the spec, and publish it when they agree. Give them the link, and suggest `dev:tickets` next, in this same session.
+Show the user the spec, and publish it when they agree. Give them the link. Suggest `dev:cross-review` on the spec next, then `dev:tickets`, in this same session.
 
 `ready-for-agent` means a person has approved the work for building. Add it only if the user tells you to.
 

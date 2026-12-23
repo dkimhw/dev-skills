@@ -15,4 +15,4 @@ While this says `no`, reviews stay with the provider that did the work.
 | Claude `opus` | `fable` |
 | Any other Claude model | `opus` |
 
-Add a row for each Codex model you use. `codex debug models` lists them.
+For Codex, add a row such as `| Any other Codex model | <a different model, in backticks> |`. `codex debug models` lists the names.

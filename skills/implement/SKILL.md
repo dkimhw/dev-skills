@@ -64,4 +64,4 @@ If a review was not run, commit only if the user agrees, and say so in the repor
 - Anything you decided, noticed or could not do
 - The worktree path and branch, and changed lines if above 1,000
 
-Offer to push and open a draft PR. The ticket stays open until that merges.
+If this finishes the branch, suggest `dev:cross-review` before the PR. Otherwise offer to push and open a draft PR. The ticket stays open until that merges.
