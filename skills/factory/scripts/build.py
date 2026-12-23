@@ -21,6 +21,7 @@ from ralph import HandOver, Ralph, Stop, TimedOut, git, plain, say, tail  # noqa
 PROMPTS = SKILLS / "factory/prompts"
 ACCEPTANCE_ROUNDS = 2
 TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|testdata|fixtures|e2e)/|(^|/)test_[^/]*$|[._-](test|spec)s?\.[^/]+$", re.I)
+CONFIG_FILE = re.compile(r"(^|/)([^/]*\.config\.[^/]+|\.[^/]*rc(\.[^/]+)?|package\.json|pyproject\.toml|conftest\.py|[^/]*\.(ini|cfg|toml))$")
 TEXT = {"type": "string"}
 
 
@@ -104,8 +105,8 @@ class Build(Ralph):
     def configure(self):
         super().configure()
         for folder in self.readable:
-            opened = Path(folder).expanduser().resolve()
-            if opened == self.private.resolve() or opened in self.private.resolve().parents:
+            opened, private = Path(folder).expanduser().resolve(), self.private.resolve()
+            if opened.is_relative_to(private) or private.is_relative_to(opened):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
     def confirm_approval(self):
@@ -194,8 +195,11 @@ class Build(Ralph):
                 failed(f"`{command}` should fail while the bug is there, but it passed"
                        + (" once in two runs." if not all(good for good, _ in runs) else ".") + f"\n{runs[0][1]}")
                 continue
+            if stopped := [output for _, output in runs if re.fullmatch(r"it was stopped after .*", output.strip())]:
+                failed(f"`{command}` did not finish, which is not the same as failing: {stopped[0]}.")
+                continue
             say("  Confirming the bug")
-            if problems := self.doubts(item, command, runs[0][1], why):
+            if problems := self.doubts(item, command, "\n\nThe second run:\n\n".join(output for _, output in runs), why):
                 failed(f"A reviewer does not accept this as the reported bug.\n\n{problems}")
                 continue
             files = [name for _, name in changes]
@@ -264,15 +268,19 @@ class Build(Ralph):
             if not good:
                 return f"The bug is still there. `{repro['command']}` failed:\n{output}"
             repro["after"] = tail(output, 1500)
-            if any(git("rev-parse", f":{name}", cwd=self.work) != repro["blobs"][name] for name in repro["files"]) and self.toothless(repro):
+            if self.toothless(repro):
                 return (f"The test that reproduces the bug no longer catches it: with the fix taken out, `{repro['command']}` passes. Something "
-                        f"around it in {', '.join(repro['files'])} switches it off. Leave the test in force.")
+                        f"around it, in {', '.join(repro['files'])}, a shared fixture or the test configuration, switches it off. Leave the test in force.")
         return super().run_checks()
 
     def toothless(self, repro):
-        """Whether the test as it will be committed passes on the code from before the fix."""
-        changed = [n for n in git("diff", "--cached", "--name-only", "--no-renames", "-z", repro["start"], cwd=self.work).split("\0")
-                   if n and not TEST_FILE.search(n)]
+        """Whether the test as it will be committed, with its fixtures and configuration, passes on the code from before the fix."""
+        everything = [n for n in git("diff", "--cached", "--name-only", "--no-renames", "-z", repro["start"], cwd=self.work).split("\0") if n]
+        changed = [n for n in everything if not TEST_FILE.search(n) and not CONFIG_FILE.search(n)]
+        around = [n for n in everything if n not in changed and not (
+            n in repro["blobs"] and git("rev-parse", f":{n}", cwd=self.work) == repro["blobs"][n])]
+        if not changed or not around:  # the fix is in the configuration itself, or nothing around the test was touched
+            return False
         before = set(git("ls-tree", "-r", "--name-only", "-z", repro["start"], cwd=self.work).split("\0"))
         if old := [n for n in changed if n in before]:
             git("restore", f"--source={repro['start']}", "--worktree", "--", *old, cwd=self.work)

@@ -55,21 +55,30 @@ def link(n):
 def links(numbers):
     return {"totalCount": len(numbers), "nodes": [link(n) for n in numbers]}
 
+def page(comments):
+    """GitHub gives the last 100 before the cursor, which here is a position."""
+    end = next((int(a.split("=")[1]) for a in args if a.startswith("before=")), len(comments))
+    start = max(0, end - 100)
+    return {"nodes": comments[start:end], "pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)}}
+
 verb = args[:2]
+if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".join(args):
+    (fake / "fail-once").unlink()
+    sys.exit("HTTP 502")
 if verb == ["api", "graphql"]:
     n = next(a for a in args if a.startswith("number=")).split("=")[1]
     if n not in issues:
         sys.exit("Could not resolve to an Issue")
     i = issues[n]
-    kinds = {"label": "LabeledEvent", "rename": "RenamedTitleEvent", "ticket": "SubIssueAddedEvent"}
+    kinds = {"label": "LabeledEvent", "rename": "RenamedTitleEvent", "ticket": "SubIssueAddedEvent", "detached": "SubIssueRemovedEvent"}
     print(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
         "nameWithOwner": "me/r", "owner": {"__typename": db.get("owner", "User"), "login": "me"}, "issue": {
             **link(n), "title": i["title"], "body": i.get("body", "body"), "createdAt": i.get("created", "2025"), "author": who(i.get("author", "me")),
             "parent": {"number": i["parent"]} if i.get("parent") else None, "labels": {"nodes": [{"name": l} for l in i.get("labels", [])]},
             "subIssues": links([k for k, v in issues.items() if v.get("parent") == int(n)]), "blockedBy": links(i.get("blockers", [])),
             "userContentEdits": {"nodes": [{"editedAt": at, "editor": who(by)} for at, by in i.get("edits", [])]},
-            "comments": {"nodes": i.get("comments", [])},
-            "timelineItems": {"nodes": [{"__typename": kinds[k], "createdAt": at, "actor": who(by), **({"label": {"name": l}} if l else {})}
+            "comments": page(i.get("comments", [])),
+            "timelineItems": {"nodes": [{"__typename": kinds[k], "createdAt": at, "actor": who(by), **({"label": {"name": l}} if k == "label" else {"subIssue": {"number": l}} if k == "ticket" else {})}
                                         for k, at, by, l in i.get("events", [])]}}}}}))
 elif args[0] == "api" and "/permission" in args[1]:
     name = args[1].split("/")[-2]
@@ -85,7 +94,7 @@ elif verb == ["issue", "create"]:
     n = str(max(map(int, issues)) + 1)
     issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "parent": int(option("--parent")), "created": now(),
                  "blockers": [int(b) for b in option("--blocked-by").split(",")] if "--blocked-by" in args else []}
-    issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", None])
+    issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
     print(link(n)["url"])
 elif verb == ["issue", "edit"]:
     i = issues[args[2]]
@@ -225,6 +234,10 @@ class Approved(Factory):
                  "a deleted account edited": {"1": self.labelled(edits=[[late, None]])},
                  "edited #2": {"1": self.labelled(), "2": {**ticket, "edits": [[late, "stranger"]]}},
                  "opened #2": {"1": self.labelled(), "2": {**ticket, "created": late, "author": "stranger"}}}
+        cases["removed a ticket from"] = {"1": self.labelled(), "2": ticket}
+        cases["removed a ticket from"]["1"]["events"].append(["detached", late, "stranger", None])
+        cases["became a ticket after the approval"] = {"1": self.labelled(), "2": ticket}
+        cases["became a ticket after the approval"]["1"]["events"].append(["ticket", late, "me", 2])
         cases["renamed"]["1"]["events"].append(["rename", late, "stranger", None])
         for text, issues in cases.items():
             with self.subTest(text):
@@ -287,6 +300,28 @@ class Approved(Factory):
         self.issues({"1": self.labelled(body="ABOVE\n<!-- dev:factory:original -->\nBELOW")})
         self.factory()
         self.assertIn("BELOW", self.calls("build")[0]["prompt"])
+
+    def test_old_comments_count_too(self):
+        many = [{"databaseId": 900 + n, "body": f"WORDS {n}.", "createdAt": "2026", "lastEditedAt": None, "author": {"login": "me"}} for n in range(250)]
+        self.issues({"1": self.labelled(comments=many)})
+        self.factory()
+        for n in (0, 99, 149, 150, 249):
+            self.assertEqual(self.calls("build")[0]["prompt"].count(f"WORDS {n}."), 1)
+
+    def test_not_knowing_who_can_write_is_not_a_no(self):
+        self.issues({"1": self.labelled()})
+        self.say("1", "IN EUROS", by="helper")
+        (self.fake / "fail-once").write_text("/permission")
+        self.factory(code=1)
+        self.factory()
+        self.assertIn("IN EUROS", self.calls("build")[0]["prompt"])
+
+    def test_a_comment_that_failed_claims_nothing(self):
+        self.issues({"1": self.labelled()})
+        self.plan(preflight=[{"do": "crash"}])
+        (self.fake / "fail-once").write_text("issue comment")
+        self.factory(code=1)
+        self.assertNotIn('"here"', (self.repo / ".git/dev-factory/1.json").read_text().split('"handover"')[0] if not self.said() else "")
 
     def test_a_first_try_without_github_does_not_claim_the_issue(self):
         self.issues({"1": self.labelled()})
@@ -484,6 +519,38 @@ class Drafts(Factory):
         self.assertIn("NOW ALSO THIS", self.calls("draft")[1]["prompt"])
         self.assertIn("waits for your approval", self.factory())
 
+    def test_a_comment_made_while_the_draft_is_written_is_heard(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang"}, {}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while not self.calls("draft") and time.monotonic() < end:
+            time.sleep(0.05)
+        self.say("1", "ALSO THIS")
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")], check=True)
+        self.assertEqual(running.wait(60), 2)
+        self.assertNotIn("ALSO THIS", self.calls("draft")[-1]["prompt"])
+        self.factory(code=2)
+        self.assertIn("ALSO THIS", self.calls("draft")[-1]["prompt"])
+
+    def test_github_failing_at_each_step_is_made_up_for(self):
+        self.issues({"1": self.labelled(SPEC)})
+        (self.fake / "fail-once").write_text("--add-label needs-approval")
+        self.factory(code=1)
+        self.factory(code=2)
+        self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.add_label("1", AGENT_LABEL)
+        for step in ("issue edit 1 --body-file", "issue create --title Two", "--remove-label"):
+            (self.fake / "fail-once").write_text(step)
+            self.factory(code=1)
+        self.factory()
+        self.assertEqual([i["title"] for i in self.github["issues"].values()], ["Add sums", "One", "Two"])
+        self.assertEqual(self.github["issues"]["1"]["body"].count("The original request"), 1)
+        self.assertIn("PLEASE ADD", self.github["issues"]["1"]["body"])
+        self.assertEqual(len(self.calls("draft")), 1)
+
     def test_a_ticket_that_is_not_in_the_draft_is_not_built(self):
         self.issues({"1": self.labelled(SPEC)})
         self.factory(code=2)
@@ -610,9 +677,15 @@ class Scenarios(Factory):
         self.assertIn("IN EUROS", self.calls("scenarios")[0]["prompt"])
 
     def test_a_folder_that_would_show_them_is_refused(self):
-        self.config(sandbox={"readable": ["~/.local"]}, commit=True)
         self.issues({"1": self.labelled()})
-        self.assertIn("Name smaller folders", self.factory(code=1))
+        self.factory()
+        kept = next((self.tmp / "home/.local/state").rglob("scenarios.json"))
+        for path in ("~/.local", str(kept)):
+            self.config(sandbox={"readable": [path]}, commit=True)
+            self.change("1", lambda issue, _: issue["events"].append(["label", "2026-01-01T00:59:00Z", "me", AGENT_LABEL]))
+            self.assertIn("Name smaller folders", self.factory(code=1))
+            (self.repo / ".git/dev-factory/1.json").unlink()
+            self.change("1", lambda issue, _: issue.update(comments=[]))
 
 
 class Bugs(Factory):
@@ -659,6 +732,26 @@ class Bugs(Factory):
         self.assertIn("no longer catches it", self.calls("build")[1]["prompt"])
         for name, text in (("tests/test_bug.py", "fails\nmore"), ("app.py", "fixed"), ("new.py", "x")):
             self.assertEqual(self.git("show", f"HEAD:{name}", cwd=self.folder()), text)
+
+    def test_a_fixture_or_configuration_that_switches_it_off_goes_back(self):
+        for name in ("tests/conftest.py", "pytest.ini"):
+            with self.subTest(name):
+                self.issues({"1": self.labelled()})
+                self.plan(reproduce=[{"answer": {"command": f"grep -qs SKIP {name} || ! grep -q BUG app.py"}}],
+                          build=[{"write": {"app.py": "fixed", name: "SKIP"}}, {"write": {name: "fine"}}])
+                self.factory()
+                self.assertIn("no longer catches it", self.calls("build")[1]["prompt"])
+                self.git("worktree", "remove", "--force", str(self.folder()))
+                self.git("branch", "-D", "1-add-sums")
+                self.git("push", "-q", "origin", "--delete", "1-add-sums")
+                subprocess.run(["rm", "-r", str(self.repo / ".git/dev-factory"), str(self.repo / ".git/dev-ralph")], check=True)
+
+    def test_a_test_that_never_ends_is_not_a_reproduction(self):
+        self.config(limits={"iterationMinutes": 0.03}, commit=True)
+        self.plan(reproduce=[{"answer": {"command": "sleep 30"}}])
+        self.factory(code=2)
+        self.assertIn("did not finish", self.said())
+        self.assertEqual(self.calls("build"), [])
 
     def test_a_ticket_labelled_bug_needs_a_reproduction_too(self):
         tickets = {"2": {"title": "Repair", "parent": 1, "labels": ["bug"]}, "3": {"title": "Extend", "parent": 1}}

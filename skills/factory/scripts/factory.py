@@ -108,8 +108,8 @@ class Factory:
 
     def comment(self, text):
         """Returns the new comment's id."""
-        self.state["here"] = True  # so its comments are not taken for another machine's
         url = self.gh("issue", "comment", self.number, "--body-file", "-", text=f"{MARK}\n{text}").strip().splitlines()[-1]
+        self.state["here"] = True  # so its comments are not taken for another machine's
         return int(url.rsplit("-", 1)[1])
 
     def progress(self, text):
@@ -160,13 +160,15 @@ class Factory:
                 MARK in c["body"] and self.tracker.can_write(login(c["author"])) for c in self.issue["comments"]["nodes"]):
             return "wait", "a factory on another machine has worked on it; use --take-over if that one has stopped"
         if draft and not draft.get("published"):
+            if draft.get("unlabelled"):
+                return "relabel", "GitHub did not take the labels for the draft"
             if AGENT in labels:
                 since = self.approved(AGENT)
                 if since <= draft["posted"]:
                     return "wait", f"`{self.name(AGENT)}` is older than the draft; remove it and add it again to approve"
                 self.untouched(draft)
                 return "publish", "the draft is approved"
-            if self.tracker.said(self.issue, draft["posted"]) or self.reworded(draft):
+            if self.tracker.said(self.issue, draft["heard"]) or self.reworded(draft):
                 return "draft", "there are comments on the draft, or you changed the description"
             return "wait", "the draft waits for your approval"
         if SPEC in labels and not draft:
@@ -187,6 +189,8 @@ class Factory:
 
     def reworded(self, draft):
         """Whether the approver changed the request since the draft. Changes by others are left out."""
+        if self.issue["body"].replace("\r\n", "\n").strip() == draft.get("wrote"):  # it was stopped just after replacing it
+            draft["described"] = True
         edits = self.issue["userContentEdits"]["nodes"]
         return bool(edits) and not draft.get("described") and login(edits[0]["editor"]) == self.tracker.approver \
             and self.issue["body"] != draft["request"]["body"]
@@ -256,7 +260,7 @@ class Factory:
             say(f"#{number} {plain(self.issue['title'])}")
             step, why = self.next_step()
             say(f"  {step.capitalize()}: {why}")
-            code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "publish": self.publish,
+            code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
                     "build": self.build}[step]()
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
@@ -269,7 +273,7 @@ class Factory:
             return 2
         except TROUBLE as error:
             return self.pause(str(error) or type(error).__name__)
-        if code == 0 and self.state.get("paused"):
+        if code != 1 and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code
@@ -310,7 +314,9 @@ class Factory:
         if self.issue["subIssues"]["nodes"]:
             raise HandOver(f"It already has tickets, so there is no spec to draft. Label it `{self.name(AGENT)}` to build them.")
         old = self.state.get("draft")
-        comments = self.tracker.said(self.issue, old["posted"] if old else "")
+        comments = self.tracker.said(self.issue, old["heard"] if old else "")
+        # Not the time the draft is posted: someone may comment while it is being written.
+        heard = max([c["createdAt"] for c in self.issue["comments"]["nodes"]], default="")
         # After the first draft the request is taken from here, so that later edits by others change nothing.
         request = old["request"] if old and not self.reworded(old) else {"title": self.issue["title"], "body": self.issue["body"]}
         self.ralph()
@@ -328,7 +334,7 @@ class Factory:
             changes = f"\n\n{(PROMPTS / 'revise.md').read_text()}" + cross_review.fenced("The current draft", json.dumps(now, indent=2)) if now else ""
             answer, model = self.ask(prompt + changes, DRAFT, copy, lambda d: in_order(d) and (d["change_needed"] or now))
             if not answer["change_needed"]:
-                old.update(request=request, posted=max([old["posted"], *(c["createdAt"] for c in comments)]))
+                old.update(request=request, heard=max(old["heard"], heard))
                 self.save()
                 say("  The comments ask for no change")
                 return 0
@@ -341,11 +347,23 @@ class Factory:
         comment = self.comment(text)
         posted = next(c["createdAt"] for c in self.tracker.fetch(self.number)["comments"]["nodes"] if c["databaseId"] == comment)
         self.state["draft"] = {**{k: answer[k] for k in ("spec", "tickets", "questions")}, "number": number, "request": request,
-                               "comment": comment, "posted": posted}
+                               "comment": comment, "posted": posted, "heard": heard, "unlabelled": True}
         self.save()
-        self.label(APPROVAL, SPEC, AGENT)
-        self.progress(f"draft {number} waits for your approval.")
+        self.relabel()
         say(f"  Draft {number} is posted, with {len(answer['tickets'])} ticket(s) and {len(answer['questions'])} open question(s)")
+        return 2
+
+    def relabel(self):
+        """Its own step, so that it is made up for if GitHub fails between the comment and the labels."""
+        draft = self.state["draft"]
+        try:
+            newer = self.approved(AGENT) > draft["posted"]
+        except (Untrusted, Withdrawn):
+            newer = False
+        self.label(APPROVAL, SPEC, *([] if newer else [AGENT]))
+        draft["unlabelled"] = False
+        self.save()
+        self.progress(f"draft {draft['number']} waits for your approval.")
         return 2
 
     def review_draft(self, prompt, draft, model, copy):
@@ -416,7 +434,7 @@ class Factory:
     def publish(self):
         """Turn the approved draft into the issue's text and its tickets, then build it."""
         draft = self.state["draft"]
-        if self.tracker.said(self.issue, draft["posted"]) or self.reworded(draft):
+        if self.tracker.said(self.issue, draft["heard"]) or self.reworded(draft):
             say("  Reading what was said after the draft")
             if code := self.draft("There were comments on the draft you approved, and they ask for a change, so please look once more."):
                 return code
@@ -433,10 +451,11 @@ class Factory:
         if not draft.get("described"):  # from the state, because anyone could have put the marker in the issue
             settled = "".join(f"\n- {plain(q['question'])} {plain(q['recommendation'])}" for q in draft["questions"])
             body = plain(draft["spec"]) + (f"\n\n## Accepted recommendations\n{settled}" if settled else "")
-            original = draft.setdefault("original", self.issue["body"]).replace(ORIGINAL, "")
-            self.save()  # before the edit, or a second try would take the spec for the original
-            self.gh("issue", "edit", self.number, "--body-file", "-",
-                    text=f"{body}\n\n{ORIGINAL}\n<details><summary>The original request</summary>\n\n{original}\n\n</details>")
+            original = self.issue["body"].replace(ORIGINAL, "")
+            text = f"{body}\n\n{ORIGINAL}\n<details><summary>The original request</summary>\n\n{original}\n\n</details>"
+            draft["wrote"] = text.replace("\r\n", "\n").strip()  # to recognize it, if this is stopped right after the edit
+            self.save()
+            self.gh("issue", "edit", self.number, "--body-file", "-", text=text)
             draft["described"] = True
             self.save()
         for number, ticket in enumerate(draft["tickets"], 1):
