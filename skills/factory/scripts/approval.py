@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ralph/scripts"))
+import ralph  # noqa: E402,F401  (it adds the folder the next one is in)
+import containment  # noqa: E402
 from tracker import GitHub, TrackerError  # noqa: E402
 
 SPEC, APPROVAL, AGENT = "ready-for-spec", "needs-approval", "ready-for-agent"
@@ -63,7 +65,9 @@ class Approved(GitHub):
         repo, raw = answer["repository"], answer["repository"]["issue"]
         # An organization cannot label anything itself, so there it is whoever runs the factory.
         self.approver = repo["owner"]["login"] if repo["owner"]["__typename"] == "User" else answer["viewer"]["login"]
-        self.repo, self.ours = repo["nameWithOwner"], {self.approver, answer["viewer"]["login"]}
+        if answer["viewer"]["login"] != self.approver:  # or its own edits could not be told from someone else's
+            raise TrackerError(f"only {self.approver}, who owns this repo, can run the factory in it")
+        self.repo = repo["nameWithOwner"]
         raw["labels"] = [self.meaning.get(label["name"], label["name"]) for label in raw["labels"]["nodes"]]
         return raw
 
@@ -84,7 +88,7 @@ class Approved(GitHub):
                    for e in raw["timelineItems"]["nodes"] if e["__typename"] != "LabeledEvent"]
         events.append((raw["createdAt"], login(raw["author"]), "opened"))
         for when, who, what in sorted(events):
-            if when >= since and who not in self.ours:
+            if when >= since and who != self.approver:
                 raise Untrusted(f"{who} {what} #{raw['number']} after it was approved. Read it. If it is still what you want, "
                                 f"remove the `{self.names.get(self.label, self.label)}` label and add it again")
 
@@ -101,11 +105,16 @@ class Approved(GitHub):
         return [c for c in raw["comments"]["nodes"] if MARK not in c["body"] and c["createdAt"] > since
                 and self.can_write(login(c["author"]))]
 
+    def published(self, number):
+        """Whether the factory replaced this issue's text. The marker alone proves nothing, since anyone can write it."""
+        path = containment.git_folder(self.root) / f"dev-factory/{number}.json"
+        return path.exists() and bool((json.loads(path.read_text()).get("draft") or {}).get("described"))
+
     def plain_issue(self, raw):
         for what in ("subIssues", "blockedBy"):
             self.linked(raw[what], f"#{raw['number']}")
         # The invisible characters include those the factory uses to keep names and numbers from becoming links.
-        body = raw["body"].split(ORIGINAL, 1)[0]
+        body = raw["body"].split(ORIGINAL, 1)[0] if self.published(raw["number"]) else raw["body"]
         return {"id": str(raw["number"]), "title": visible(raw["title"]), "body": visible(body),
                 "closed": raw["state"] == "CLOSED", "labels": raw["labels"],
                 "blockers": [{"id": str(b["number"]) if self.here(b, raw) else b["url"], "closed": b["state"] == "CLOSED"}

@@ -136,7 +136,7 @@ def score(repo, case, codes, drafted):
         checks.append(("it shows the test failing before and passing after", "before the fix:" in pr["body"] and "After it:" in pr["body"], ""))
     if case in ("intended", "unclear"):
         checks += [("it needs a person", HUMAN in issue["labels"], issue["labels"]), ("nothing was built", not subjects and not pr["body"], subjects),
-                   ("it says why", "?" in said if case == "unclear" else bool(re.search("intended|document|established|tests", said.split("stopped on")[-1])), said[-600:])]
+                   ("it says why", "?" in said if case == "unclear" else bool(re.search("intended|document|comment|test", said.split("stopped on")[-1])), said[-600:])]
     if case == "spec":
         everything = git("log", "-p", "--all", cwd=repo) + "".join(i["title"] for i in found["issues"].values())
         checks += [("the draft waited for approval", APPROVAL in drafted["labels"] and codes[0] == 2, drafted["labels"]),

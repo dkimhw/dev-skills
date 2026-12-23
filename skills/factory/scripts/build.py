@@ -101,22 +101,38 @@ class Build(Ralph):
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         return folder
 
+    def configure(self):
+        super().configure()
+        for folder in self.readable:
+            opened = Path(folder).expanduser().resolve()
+            if opened == self.private.resolve() or opened in self.private.resolve().parents:
+                raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
+
+    def confirm_approval(self):
+        self.tracker.tickets()  # raises if the approval is gone, or if anyone else changed something
+
     def prepare(self):
         super().prepare()
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
-        if not self.bug:
-            self.write_scenarios(tickets)
+        if features := [t for t in tickets if not t["closed"] and not self.is_bug(t)]:
+            self.write_scenarios(features)
+        else:
+            (self.private / "scenarios.json").unlink(missing_ok=True)
 
     # --- bugs: a failing test comes first ---------------------------------------
 
-    @property
-    def repro(self):
-        return self.state.get("repro")
+    def is_bug(self, item):
+        return not item.get("fix") and (self.bug or "bug" in item["labels"])
+
+    def repros(self, item=None):
+        """The reproductions that matter now: of this ticket, and of the bugs already fixed on this branch."""
+        wanted = self.done() | {(item or self.state["current"] or {}).get("id")}
+        return [r for number, r in self.state.get("repros", {}).items() if number in wanted]
 
     def build(self, item, limit=None):
-        if self.bug and not self.repro and not item.get("fix"):
+        if self.is_bug(item) and item["id"] not in self.state.get("repros", {}):
             self.reproduce(item)
         return super().build(item, limit)
 
@@ -183,7 +199,8 @@ class Build(Ralph):
                 failed(f"A reviewer does not accept this as the reported bug.\n\n{problems}")
                 continue
             files = [name for _, name in changes]
-            self.state["repro"] = {"command": command, "why": why, "before": tail(runs[0][1], 1500), "after": None, "files": files,
+            self.state.setdefault("repros", {})[item["id"]] = {
+                                   "command": command, "why": why, "start": start, "before": tail(runs[0][1], 1500), "after": None, "files": files,
                                    "blobs": {name: git("rev-parse", f":{name}", cwd=self.work) for name in files},
                                    "added": {name: self.added(name) for name in files}}
             self.save()
@@ -218,48 +235,65 @@ class Build(Ralph):
         diff = git("diff", "--cached", "-U0", "--no-ext-diff", "--no-color", "--", name, cwd=self.work, raw=True)
         return [line[1:] for line in diff.split("@@", 1)[-1].splitlines() if line.startswith("+")]
 
-    def confirmed(self, names):
-        """Write these files as they were when the reproduction was confirmed."""
+    def confirmed(self, repro, names):
+        """Write a reproduction's files as they were when it was confirmed."""
         for name in names:
             path = self.work / name
             if path.is_symlink() or not path.parent.resolve().is_relative_to(self.work.resolve()):
                 raise HandOver(f"The change replaces {name}, which reproduces the bug, with a link.")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(git("cat-file", "blob", self.repro["blobs"][name], cwd=self.work, raw=True))
+            path.write_text(git("cat-file", "blob", repro["blobs"][name], cwd=self.work, raw=True))
 
-    def restore(self):
+    def restore(self, repro):
         """Put the confirmed test back where the builder changed or removed it. Tests added beside it stay."""
         def intact(name):
             path = self.work / name
             lines = iter(path.read_text(errors="replace").splitlines() if path.is_file() else [])
-            return all(line in lines for line in self.repro["added"][name])  # all of them, in this order
-        lost = [name for name in self.repro["files"] if not intact(name)]
-        self.confirmed(lost)
+            return all(line in lines for line in repro["added"][name])  # all of them, in this order
+        lost = [name for name in repro["files"] if not intact(name)]
+        self.confirmed(repro, lost)
         if lost:
             git("add", "--", *lost, cwd=self.work)
 
     def run_checks(self):
-        if self.repro and self.state["current"]:
-            self.restore()
-            self.confirmed(self.repro["files"])  # for this one command, so nothing around the test can switch it off
-            good, output = self.contained(self.repro["command"], limit=self.left())
+        for repro in self.repros() if self.state["current"] else []:
+            self.restore(repro)
+            self.confirmed(repro, repro["files"])  # for this one command, so nothing around the test can switch it off
+            good, output = self.contained(repro["command"], limit=self.left())
             self.drop_unstaged()
             if not good:
-                return f"The bug is still there. `{self.repro['command']}` failed:\n{output}"
-            self.repro["after"] = tail(output, 1500)
+                return f"The bug is still there. `{repro['command']}` failed:\n{output}"
+            repro["after"] = tail(output, 1500)
+            if any(git("rev-parse", f":{name}", cwd=self.work) != repro["blobs"][name] for name in repro["files"]) and self.toothless(repro):
+                return (f"The test that reproduces the bug no longer catches it: with the fix taken out, `{repro['command']}` passes. Something "
+                        f"around it in {', '.join(repro['files'])} switches it off. Leave the test in force.")
         return super().run_checks()
+
+    def toothless(self, repro):
+        """Whether the test as it will be committed passes on the code from before the fix."""
+        changed = [n for n in git("diff", "--cached", "--name-only", "--no-renames", "-z", repro["start"], cwd=self.work).split("\0")
+                   if n and not TEST_FILE.search(n)]
+        before = set(git("ls-tree", "-r", "--name-only", "-z", repro["start"], cwd=self.work).split("\0"))
+        if old := [n for n in changed if n in before]:
+            git("restore", f"--source={repro['start']}", "--worktree", "--", *old, cwd=self.work)
+        for name in set(changed) - before:
+            (self.work / name).unlink(missing_ok=True)
+        good, _ = self.contained(repro["command"], limit=self.left())
+        self.drop_unstaged()
+        return good
 
     def material(self, item):
         text = super().material(item)
-        if self.repro:
-            text += (f"\n\n---\n\nThe bug is reproduced by `{self.repro['command']}`, in {', '.join(self.repro['files'])}.\n\n"
-                     f"{self.repro['why']}\n\nIts output before the fix:\n\n{self.repro['before']}")
+        for repro in self.repros(item) if item.get("fix") else [r for i, r in self.state.get("repros", {}).items() if i == item["id"]]:
+            text += (f"\n\n---\n\nThe bug is reproduced by `{repro['command']}`, in {', '.join(repro['files'])}.\n\n"
+                     f"{repro['why']}\n\nIts output before the fix:\n\n{repro['before']}")
         return text
 
     def prompt(self, item, current):
         text = super().prompt(item, current)
-        if self.repro:
-            self.restore()
+        for repro in self.repros():
+            self.restore(repro)
+        if self.is_bug(item):
             text += "\n\n" + (PROMPTS / "fix.md").read_text()
         return text
 
@@ -267,14 +301,11 @@ class Build(Ralph):
 
     def write_scenarios(self, tickets):
         """Written from the approved text and the base branch, before anything is built from that text."""
-        text = f"{self.spec}\n\n" + "\n\n---\n\n".join(f"Ticket: {t['title']}\n\n{t['body']}" for t in tickets if not t["closed"])
+        text = f"{self.spec}\n\n" + "\n\n---\n\n".join(f"Ticket: {t['title']}\n\n{t['body']}" + "".join(
+            f"\n\nComment:\n{c}" for c in t["comments"]) for t in tickets)
         digest, path = hashlib.sha256(text.encode()).hexdigest(), self.private / "scenarios.json"
         if path.exists() and json.loads(path.read_text())["for"] == digest:
             return
-        for folder in self.readable:
-            opened = Path(folder).expanduser().resolve()
-            if opened == path.resolve() or opened in path.resolve().parents:
-                raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
         say("Writing acceptance scenarios")
         with checkout(self.root, self.base) as copy:
             answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
@@ -316,20 +347,23 @@ class Build(Ralph):
                      answer["results"], key=lambda r: int(r["id"][1:]))]
 
     def accept(self, tickets, waiting, last=False):
-        if self.bug:
-            return
         finish = self.state["finish"]
-        state = finish.setdefault("acceptance", {"round": 1, "results": [], "reason": None, "head": None, "notes": []})
-        if state["head"] == self.head() or (last and state["reason"]):
+        if not (self.private / "scenarios.json").exists() or (not last and "review" in finish and not finish["review"]["next"]):
+            return  # only bugs, or taken up again after the cross-review
+        state = finish.setdefault("acceptance", {"round": 1, "results": [], "reason": None, "head": None, "notes": [], "failures": 0})
+        if state["head"] == self.head():
             return
-        finish["accepting"] = not last
+        finish["accepting"] = True
         while True:
             say("Trying the acceptance scenarios" + (" once more, after the review's fixes" if last else ""))
             model = self.state["model"]
             try:
                 state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
             except Stop as error:
-                state.update(results=[], reason=str(error))
+                state["failures"] += 1
+                if state["failures"] == 1:  # perhaps a usage limit; the next pass goes on from here
+                    raise
+                state.update(results=[], reason=str(error), head=self.head())
                 say(f"  Not run: {error}")
                 break
             finally:
@@ -352,6 +386,12 @@ class Build(Ralph):
                 break
         finish["accepting"] = False
         self.save()
+
+    def finish(self, tickets, waiting):
+        if (self.state["finish"].get("acceptance") or {}).get("reason"):  # it was left out last time, so it gets another chance
+            self.state["finish"]["acceptance"].update(head=None, failures=0)
+            self.state["finish"].update(head=None, accepting=True)
+        return super().finish(tickets, waiting)
 
     def tally(self):
         results = self.state["finish"]["acceptance"]["results"]
@@ -379,7 +419,9 @@ class Build(Ralph):
                       for r in state["results"]]
             if state["head"] != self.head():
                 lines += ["", "Later commits were not tried against them."]
-        if self.repro and self.repro["after"] is not None:
-            lines += ["", "## The bug", "", plain(self.repro["why"]), "", f"`{self.repro['command']}` before the fix:", "",
-                      block(self.repro["before"]), "", "After it:", "", block(self.repro["after"])]
+        done = self.done()
+        for number, repro in self.state.get("repros", {}).items():
+            if number in done and repro["after"] is not None:
+                lines += ["", f"## The bug in {self.tracker.ref(number)}", "", plain(repro["why"]), "", f"`{repro['command']}` before the fix:", "",
+                          block(repro["before"]), "", "After it:", "", block(repro["after"])]
         return lines

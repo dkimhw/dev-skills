@@ -186,10 +186,13 @@ class Ralph:
         self.iterations, self.handed = 0, set()
         self.deadline = float("inf")
 
-    # The factory changes these four. See skills/factory/scripts/build.py.
+    # The factory changes these five. See skills/factory/scripts/build.py.
 
     def open_tracker(self):
         return open_tracker(self.root, self.args.spec)
+
+    def confirm_approval(self):
+        """Raise if this may no longer be published."""
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
@@ -803,7 +806,7 @@ class Ralph:
         with tempfile.NamedTemporaryFile("w", suffix=".md") as spec:
             spec.write(text)
             spec.flush()
-            while (number := review["next"]) <= cross_review.MAX_ROUNDS:
+            while (number := review["next"]) and number <= cross_review.MAX_ROUNDS:
                 say(f"Cross-review, round {number}")
                 command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
                            self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
@@ -874,6 +877,7 @@ class Ralph:
 
     def publish(self, tickets, waiting):
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
+        self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
@@ -943,6 +947,7 @@ class Ralph:
             if reason or self.head() == before:
                 self.state["finish"]["ci"] += f"; not fixed: {reason or 'the agent changed nothing'}"
                 return
+            self.confirm_approval()
             self.open_pull_request()  # someone may have taken it over since
             git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
 

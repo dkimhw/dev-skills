@@ -255,6 +255,47 @@ class Approved(Factory):
         self.assertEqual(self.calls("build"), [])
         self.assertNotIn("pr", self.github)
 
+    def change_during_the_last_checks(self, change):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[{"do": "hang"}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while not self.calls("accept") and time.monotonic() < end:
+            time.sleep(0.05)
+        self.change("1", change)
+        (self.fake / "plan.json").write_text((self.fake / "plan.json").read_text().replace("hang", "go on"))
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")], check=True)  # the first try; the second one is answered
+        running.wait(60)
+        self.assertEqual(len(self.calls("accept")), 2)
+        self.assertNotIn("pr", self.github)
+        self.assertEqual(self.git("branch", "--list", "1-*", cwd=self.tmp / "origin"), "")
+
+    def test_taking_the_label_away_during_the_last_checks_keeps_it_from_being_pushed(self):
+        self.change_during_the_last_checks(lambda issue, _: issue.update(labels=[]))
+        self.assertIn("stopped, because", self.said())
+
+    def test_an_edit_during_the_last_checks_keeps_it_from_being_pushed(self):
+        self.change_during_the_last_checks(lambda issue, _: issue.update(edits=[["2026-01-01T00:50:00Z", "stranger"]]))
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_only_the_owner_can_run_it_in_a_personal_repo(self):
+        self.issues({"1": self.labelled()}, viewer="helper")
+        self.assertIn("only me, who owns this repo", self.factory(code=1))
+
+    def test_a_marker_in_the_text_hides_nothing(self):
+        self.issues({"1": self.labelled(body="ABOVE\n<!-- dev:factory:original -->\nBELOW")})
+        self.factory()
+        self.assertIn("BELOW", self.calls("build")[0]["prompt"])
+
+    def test_a_first_try_without_github_does_not_claim_the_issue(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "github-down").touch()
+        self.factory("1", code=1)
+        (self.fake / "github-down").unlink()
+        self.say("1", "<!-- dev:factory -->\n**Factory:** building.")
+        self.assertIn("another machine", self.factory())
+
     def test_removing_the_label_stops_it_without_blame(self):
         self.issues({"1": self.labelled()})
         self.plan(build=[{"do": "crash"}])
@@ -299,9 +340,14 @@ class Approved(Factory):
         self.assertIn("it needs you", self.factory())
         self.say("1", "EUROS")
         self.drop_label("1", HUMAN)
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "Which rate?"}}])
+        self.factory(code=2)
+        self.assertIn("EUROS", self.calls("preflight")[0]["prompt"])
+        self.change("1", lambda issue, _: issue.update(body="AT 21%"))
+        self.drop_label("1", HUMAN)
         self.plan()
         self.factory()
-        self.assertIn("EUROS", self.calls("preflight")[0]["prompt"])
+        self.assertIn("AT 21%", self.calls("preflight")[0]["prompt"])
         self.assertIn("EUROS", self.calls("build")[0]["prompt"])
 
     def test_a_handed_over_ticket_and_going_on_afterwards(self):
@@ -430,6 +476,23 @@ class Drafts(Factory):
         self.factory()
         self.assertEqual(len(self.calls("draft")), 2)
 
+    def test_the_owners_changes_to_the_request_get_a_new_draft(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.factory(code=2)
+        self.change("1", lambda issue, _: issue.update(body="NOW ALSO THIS", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.factory(code=2)
+        self.assertIn("NOW ALSO THIS", self.calls("draft")[1]["prompt"])
+        self.assertIn("waits for your approval", self.factory())
+
+    def test_a_ticket_that_is_not_in_the_draft_is_not_built(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.factory(code=2)
+        self.change("1", lambda _, github: github["issues"].update({"2": {"title": "One", "body": "SOMETHING ELSE", "parent": 1}}))
+        self.add_label("1", AGENT_LABEL)
+        self.factory(code=2)
+        self.assertIn("not in the draft", self.said())
+        self.assertEqual(self.calls("build"), [])
+
     def test_approval_with_a_comment(self):
         self.issues({"1": self.labelled(SPEC)})
         self.factory(code=2)
@@ -527,6 +590,25 @@ class Scenarios(Factory):
         self.assertEqual(len(self.calls("accept")), 2)
         self.assertNotIn("Later commits", self.github["pr"]["body"])
 
+    def test_an_agent_that_cannot_try_them_is_given_another_pass(self):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[{"do": "crash"}])
+        self.factory(code=1)
+        self.assertNotIn("pr", self.github)
+        self.factory(code=2)
+        self.assertIn("The acceptance scenarios were not run", self.github["pr"]["body"])
+        self.drop_label("1", HUMAN)
+        self.plan()
+        self.factory()
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
+
+    def test_answers_in_comments_count(self):
+        self.issues({"1": self.labelled()})
+        self.say("1", "IN EUROS")
+        self.factory()
+        self.assertIn("IN EUROS", self.calls("scenarios")[0]["prompt"])
+
     def test_a_folder_that_would_show_them_is_refused(self):
         self.config(sandbox={"readable": ["~/.local"]}, commit=True)
         self.issues({"1": self.labelled()})
@@ -568,6 +650,32 @@ class Bugs(Factory):
                   build=[{"write": {"tests/test_bug.py": "SKIP\nfails"}}, {"write": {"app.py": "fixed", "tests/test_bug.py": "SKIP\nfails"}}])
         self.factory()
         self.assertIn("The bug is still there", self.calls("build")[1]["prompt"])
+
+    def test_a_fix_that_switches_the_committed_test_off_goes_back(self):
+        # Passes if the bug is gone, and also if the file says SKIP.
+        self.plan(reproduce=[{"answer": {"command": "grep -q SKIP tests/test_bug.py || ! grep -q BUG app.py"}}],
+                  build=[{"write": {"app.py": "fixed", "new.py": "x", "tests/test_bug.py": "SKIP\nfails"}}, {"write": {"tests/test_bug.py": "fails\nmore"}}])
+        self.factory()
+        self.assertIn("no longer catches it", self.calls("build")[1]["prompt"])
+        for name, text in (("tests/test_bug.py", "fails\nmore"), ("app.py", "fixed"), ("new.py", "x")):
+            self.assertEqual(self.git("show", f"HEAD:{name}", cwd=self.folder()), text)
+
+    def test_a_ticket_labelled_bug_needs_a_reproduction_too(self):
+        tickets = {"2": {"title": "Repair", "parent": 1, "labels": ["bug"]}, "3": {"title": "Extend", "parent": 1}}
+        self.issues({"1": self.labelled(), **tickets})
+        self.plan(build=[{"write": {"app.py": "fixed"}}, {}])
+        self.factory()
+        roles = [c["role"] for c in self.lines("log")]
+        self.assertEqual([r for r in roles if r in ("scenarios", "reproduce", "build")], ["scenarios", "reproduce", "build", "build"])
+        self.assertNotIn("Repair", self.calls("scenarios")[0]["prompt"].split("approved spec and tickets")[-1])
+        self.assertIn("The bug in #2", self.github["pr"]["body"])
+
+    def test_a_bug_whose_tickets_do_not_say_which_fixes_it(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Repair", "parent": 1}})
+        self.change("1", lambda issue, _: issue["labels"].append("bug"))
+        self.factory(code=2)
+        self.assertIn("unclear which one", self.said())
+        self.assertEqual(self.calls("build"), [])
 
     def test_a_fix_that_does_not_fix_it_goes_back(self):
         self.plan(build=[{"write": {"app.py": "still BUG"}}, {"write": {"app.py": "fixed"}}])

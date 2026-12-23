@@ -11,6 +11,7 @@ built. Only a person adds those two labels. Exit codes: 0 nothing needs a person
 import argparse
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import re
@@ -107,6 +108,7 @@ class Factory:
 
     def comment(self, text):
         """Returns the new comment's id."""
+        self.state["here"] = True  # so its comments are not taken for another machine's
         url = self.gh("issue", "comment", self.number, "--body-file", "-", text=f"{MARK}\n{text}").strip().splitlines()[-1]
         return int(url.rsplit("-", 1)[1])
 
@@ -154,7 +156,7 @@ class Factory:
             return "wait", f"it needs you; remove `{self.name(HUMAN)}` when you have answered"
         if not {AGENT, SPEC} & set(labels) and not (draft and APPROVAL in labels):
             return "wait", "it has no label that asks for work"
-        if not self.state and not self.args.take_over and any(
+        if not self.state.get("here") and not self.args.take_over and any(
                 MARK in c["body"] and self.tracker.can_write(login(c["author"])) for c in self.issue["comments"]["nodes"]):
             return "wait", "a factory on another machine has worked on it; use --take-over if that one has stopped"
         if draft and not draft.get("published"):
@@ -164,8 +166,8 @@ class Factory:
                     return "wait", f"`{self.name(AGENT)}` is older than the draft; remove it and add it again to approve"
                 self.untouched(draft)
                 return "publish", "the draft is approved"
-            if self.tracker.said(self.issue, draft["posted"]):
-                return "draft", "there are comments on the draft"
+            if self.tracker.said(self.issue, draft["posted"]) or self.reworded(draft):
+                return "draft", "there are comments on the draft, or you changed the description"
             return "wait", "the draft waits for your approval"
         if SPEC in labels and not draft:
             self.approved(SPEC)
@@ -182,6 +184,12 @@ class Factory:
         if blockers := [b["id"] for b in issue["blockers"] if not b["closed"]]:
             return "wait", "it is blocked by " + ", ".join(open_ref(b) for b in blockers)
         return "build", "it is approved"
+
+    def reworded(self, draft):
+        """Whether the approver changed the request since the draft. Changes by others are left out."""
+        edits = self.issue["userContentEdits"]["nodes"]
+        return bool(edits) and not draft.get("described") and login(edits[0]["editor"]) == self.tracker.approver \
+            and self.issue["body"] != draft["request"]["body"]
 
     def untouched(self, draft):
         """What gets built is what the factory wrote, so an edited draft would not be what was approved."""
@@ -304,7 +312,7 @@ class Factory:
         old = self.state.get("draft")
         comments = self.tracker.said(self.issue, old["posted"] if old else "")
         # After the first draft the request is taken from here, so that later edits by others change nothing.
-        request = old["request"] if old else {"title": self.issue["title"], "body": self.issue["body"]}
+        request = old["request"] if old and not self.reworded(old) else {"title": self.issue["title"], "body": self.issue["body"]}
         self.ralph()
         self.progress("drafting a spec and tickets." if not old else "revising the draft.")
         rules = {name: (SKILLS / f"{name}/SKILL.md").read_text() for name in ("spec", "tickets")}
@@ -320,7 +328,7 @@ class Factory:
             changes = f"\n\n{(PROMPTS / 'revise.md').read_text()}" + cross_review.fenced("The current draft", json.dumps(now, indent=2)) if now else ""
             answer, model = self.ask(prompt + changes, DRAFT, copy, lambda d: in_order(d) and (d["change_needed"] or now))
             if not answer["change_needed"]:
-                old["posted"] = max(c["createdAt"] for c in comments)
+                old.update(request=request, posted=max([old["posted"], *(c["createdAt"] for c in comments)]))
                 self.save()
                 say("  The comments ask for no change")
                 return 0
@@ -408,20 +416,29 @@ class Factory:
     def publish(self):
         """Turn the approved draft into the issue's text and its tickets, then build it."""
         draft = self.state["draft"]
-        if self.tracker.said(self.issue, draft["posted"]):
-            say("  Reading the comments that came after the draft")
+        if self.tracker.said(self.issue, draft["posted"]) or self.reworded(draft):
+            say("  Reading what was said after the draft")
             if code := self.draft("There were comments on the draft you approved, and they ask for a change, so please look once more."):
                 return code
+        made = draft.setdefault("made", {})
+        ours = {(plain(t["title"].strip()), plain(t["body"])) for t in draft["tickets"]}
+        there = {}
+        for node in self.issue["subIssues"]["nodes"]:
+            child = self.tracker.fetch(node["number"])
+            # One of these can be the factory's own, if it was stopped between making it and noting that down.
+            if str(node["number"]) not in made.values() and (child["title"], child["body"].replace("\r\n", "\n").strip()) not in ours:
+                raise HandOver(f"#{node['number']} became a ticket of this issue, but it is not in the draft that was approved. Detach it, or "
+                               "say in a comment that it should be part of the draft.")
+            there[child["title"]] = str(node["number"])
         if not draft.get("described"):  # from the state, because anyone could have put the marker in the issue
             settled = "".join(f"\n- {plain(q['question'])} {plain(q['recommendation'])}" for q in draft["questions"])
             body = plain(draft["spec"]) + (f"\n\n## Accepted recommendations\n{settled}" if settled else "")
-            original = draft["request"]["body"].replace(ORIGINAL, "")
+            original = draft.setdefault("original", self.issue["body"]).replace(ORIGINAL, "")
+            self.save()  # before the edit, or a second try would take the spec for the original
             self.gh("issue", "edit", self.number, "--body-file", "-",
                     text=f"{body}\n\n{ORIGINAL}\n<details><summary>The original request</summary>\n\n{original}\n\n</details>")
             draft["described"] = True
             self.save()
-        made = draft.setdefault("made", {})
-        there = {self.tracker.fetch(n["number"])["title"]: str(n["number"]) for n in self.issue["subIssues"]["nodes"]}
         for number, ticket in enumerate(draft["tickets"], 1):
             title = plain(ticket["title"].strip())
             if str(number) not in made:
@@ -439,17 +456,17 @@ class Factory:
 
     def preflight(self, since):
         """For an issue without tickets: can it be built as it is? Asked once per approval."""
-        known = self.state.get("preflight")
-        if known and known["for"] == [since, len(self.tracker.said(self.issue))]:
+        known, issue = self.state.get("preflight"), self.tracker.plain_issue(self.issue)
+        seen = hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
+        if known and known["for"] == seen:
             return known
         say("  Pre-flight")
-        issue = self.tracker.plain_issue(self.issue)
         text = f"# {issue['title']}\n\n{issue['body']}" + "".join(f"\n\n---\n\nComment:\n{c}" for c in issue["comments"])
         with checkout(self.root, self.builder.base) as copy:
             answer, _ = self.ask((PROMPTS / "preflight.md").read_text() + cross_review.fenced("The issue", text), PREFLIGHT, copy)
         if "bug" in issue["labels"]:
             answer["kind"] = "bug"
-        self.state["preflight"] = {**answer, "for": [since, len(issue["comments"])]}
+        self.state["preflight"] = {**answer, "for": seen}
         self.save()
         say(f"  {answer['kind'].capitalize()}, {answer['route'].replace('_', ' ')}: {answer['reason'].splitlines()[0] if answer['reason'] else ''}")
         return self.state["preflight"]
@@ -467,6 +484,10 @@ class Factory:
                 return self.draft(f"You asked for this to be built, but it is more than one piece of work: {plain(found['reason'])} "
                                   "So here are a spec and tickets for you to approve first.")
             ralph.bug = found["kind"] == "bug"
+        elif "bug" in self.issue["labels"] and not any(
+                "bug" in self.tracker.fetch(n["number"])["labels"] for n in self.issue["subIssues"]["nodes"]):
+            raise HandOver("It is labelled `bug` and has tickets, but none of them is labelled `bug`, so it is unclear which one needs a test that "
+                           "reproduces it. Add `bug` to those that fix something.")
         self.progress("building.")
         self.watch_tickets(ralph)
         code = ralph.run_alone()

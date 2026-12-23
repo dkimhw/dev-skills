@@ -45,7 +45,7 @@ To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next r
 
 - **With tickets**: all of them are built, into one pull request.
 - **Without tickets**, a fresh agent first decides: build it as one ticket, draft a spec because it is too big, or send it back with a question.
-- **A bug** needs a test that fails because of it, confirmed by another fresh agent, before anything is fixed. If that cannot be made, or the behaviour is intended, it goes back to the user.
+- **A bug**, or a ticket labelled `bug`, needs a test that fails because of it, confirmed by another fresh agent, before anything is fixed. If that cannot be made, or the behaviour is intended, it goes back to the user.
 - **Anything else** is tried at the end against acceptance scenarios, written before the build and kept from the builder. The builder hears only which behaviour failed.
 
 It works only from text the user approved. If someone else edits the issue or one of its tickets after `ready-for-agent` was added, it stops. It ignores comments from people without write access.
