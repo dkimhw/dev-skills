@@ -37,6 +37,10 @@ class Untrusted(TrackerError):
     """Someone other than the approver had a hand in it. A person has to look."""
 
 
+class Missing(TrackerError):
+    """There is no issue with this number."""
+
+
 class Withdrawn(TrackerError):
     """The approval is gone, or never was the approver's."""
 
@@ -65,7 +69,12 @@ class Approved(GitHub):
                                   *(["-f", f"before={before}"] if before else []), "-f", f"query={QUERY}"))["data"]
 
     def fetch(self, number):
-        answer = self.query(number)
+        try:
+            answer = self.query(number)
+        except TrackerError as error:
+            if "Could not resolve to an Issue" in str(error):
+                raise Missing(f"there is no issue #{number} here; it may be a pull request")
+            raise
         repo, raw = answer["repository"], answer["repository"]["issue"]
         # An organization cannot label anything itself, so there it is whoever runs the factory.
         self.approver = repo["owner"]["login"] if repo["owner"]["__typename"] == "User" else answer["viewer"]["login"]

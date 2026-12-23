@@ -68,7 +68,7 @@ if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".joi
 if verb == ["api", "graphql"]:
     n = next(a for a in args if a.startswith("number=")).split("=")[1]
     if n not in issues:
-        sys.exit("Could not resolve to an Issue")
+        sys.exit(f"gh: Could not resolve to an Issue with the number of {n}.")
     i = issues[n]
     kinds = {"label": "LabeledEvent", "rename": "RenamedTitleEvent", "ticket": "SubIssueAddedEvent", "detached": "SubIssueRemovedEvent"}
     print(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
@@ -458,6 +458,16 @@ class Approved(Factory):
         self.assertIn("#2 Add sums: wait", text)
         self.assertEqual(self.lines("log"), [])
         self.assertEqual({tuple(c[:2]) for c in self.lines("gh-log")}, {("api", "graphql"), ("issue", "list")})
+
+    def test_a_number_that_is_no_issue_does_not_stop_the_others(self):
+        self.issues({"1": self.labelled()})
+        text = self.factory("190", "1", command="status")
+        self.assertIn("#190: skipped", text)
+        self.assertIn("#1 Add sums: build", text)
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "Which?"}}])
+        text = self.factory("190", "1", code=2)
+        self.assertIn("#190: skipped", text)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
 
     def test_the_repos_own_label_names(self):
         (self.repo / "docs/agents/triage-labels.md").write_text("| `ready-for-agent` | `go` |\n| `ready-for-human` | `help` |\n")

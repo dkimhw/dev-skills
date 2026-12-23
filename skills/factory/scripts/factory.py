@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
-from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Untrusted, Withdrawn, login, visible  # noqa: E402
+from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, ask, checkout, choice, many, shape  # noqa: E402
 from ralph import HandOver, Stop, containment, cross_review, git, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
@@ -225,6 +225,10 @@ class Factory:
         for number in numbers:
             try:
                 self.look(number)
+            except Missing as error:
+                print(f"#{number}: skipped ({error})")
+                continue
+            try:
                 step, why = self.next_step()
             except (Untrusted, Withdrawn) as error:
                 step, why = "wait", str(error)
@@ -262,7 +266,11 @@ class Factory:
     def work_on(self, number):
         """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
         try:
-            self.look(number)
+            try:
+                self.look(number)
+            except Missing as error:
+                say(f"#{number}: skipped, because {error}")
+                return 2
             say(f"#{number} {plain(self.issue['title'])}")
             step, why = self.next_step()
             say(f"  {step.capitalize()}: {why}")
