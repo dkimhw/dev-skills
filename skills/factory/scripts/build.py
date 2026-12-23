@@ -116,19 +116,23 @@ class Build(Ralph):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
     def confirm_approval(self):
-        self.tracker.tickets()  # raises if the approval is gone, or if anyone else changed something
+        # Reading them raises if the approval is gone, or if anyone else changed something.
+        self.as_built(self.tracker.tickets())
 
-    def prepare(self):
-        super().prepare()
-        tickets = self.tracker.tickets()
-        if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
-            self.spec = self.tracker.around()
+    def as_built(self, tickets):
         for ticket in tickets:
             built = self.state.get("texts", {}).get(ticket["id"])
             if ticket["id"] in self.done() and built and built != digest(ticket):
                 raise HandOver(f"{self.tracker.ref(ticket['id'])} was changed after it was built, and what is built is not built again. Put the change "
                                "in a new ticket or issue. Or, to start over, close the pull request, and delete the branch "
                                f"`{self.branch}` and its worktree.")
+
+    def prepare(self):
+        super().prepare()
+        tickets = self.tracker.tickets()
+        if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
+            self.spec = self.tracker.around()
+        self.as_built(tickets)
         if features := [t for t in tickets if not t["closed"] and not self.is_bug(t)]:
             self.write_scenarios(features)
         else:
@@ -436,6 +440,8 @@ class Build(Ralph):
         return json.loads(path.read_text())["for"] if path.exists() else None
 
     def finish(self, tickets, waiting):
+        if self.scenarios_for() is None:  # what they were for is no longer part of this
+            self.state["finish"].pop("acceptance", None)
         state = self.state["finish"].get("acceptance")
         if state and (state["reason"] or state.get("for") != self.scenarios_for()):  # left out last time, or written anew since
             self.state["finish"]["acceptance"].update(head=None, failures=0)

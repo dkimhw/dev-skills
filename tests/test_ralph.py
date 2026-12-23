@@ -599,6 +599,15 @@ class Finishing(Ralph):
         self.assertIn("### First\n\n- NOT THERE YET\n- KEEP ME", body)
         self.assertIn("later parts may have changed it", body)
 
+    def test_notes_checked_before_a_ci_fix_do_not_hide_what_it_added(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}}, ci=["fail", "pass"])
+        self.plan([{"outcome": {"notes": "EARLY"}}, {}, {"outcome": {"notes": "FROM THE CI FIX"}}],
+                  notes=[{"notes": ["CHECKED"]}, {"do": "crash"}])
+        self.ralph()
+        body = self.github["pr"]["body"]
+        self.assertIn("FROM THE CI FIX", body)
+        self.assertIn("EARLY", body)
+
     def test_migrations_and_screens_are_for_a_person_to_check(self):
         self.plan([{"write": {"db/migrations/1_add.sql": "x", "db/migrations/meta/1.json": "{}", "app/page.tsx": "x", "app/page.test.tsx": "x"}}])
         self.assertIn("Before merging: This changes the database", self.ralph())

@@ -291,6 +291,10 @@ class Approved(Factory):
         self.change_during_the_last_checks(lambda issue, _: issue.update(edits=[["2026-01-01T00:50:00Z", "stranger"]]))
         self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
 
+    def test_the_owner_changing_built_text_during_the_last_checks_keeps_it_from_being_pushed(self):
+        self.change_during_the_last_checks(lambda issue, _: issue.update(body="SOMETHING ELSE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.assertIn("changed after it was built", self.said())
+
     def test_only_the_owner_can_run_it_in_a_personal_repo(self):
         self.issues({"1": self.labelled()}, viewer="helper")
         self.assertIn("only me, who owns this repo", self.factory(code=1))
@@ -729,6 +733,19 @@ class Scenarios(Factory):
         self.assertEqual(self.calls("build"), [])
         self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
 
+    def test_a_ticket_built_later_from_new_text_is_cross_reviewed_too(self):
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}, "3": {"title": "Two", "parent": 1}})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "Which?"}}, {}], accept=[self.results("passed", "passed")])
+        self.factory(code=2)
+        self.assertEqual(len(self.calls("cross")), 1)
+        self.change("2", lambda issue, _: issue.update(body="THE BLUE ONE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        for number in "12":
+            self.drop_label(number, HUMAN)
+        self.plan()
+        self.factory()
+        self.assertEqual(self.commits(), ["Two (#3)", "One (#2)"])
+        self.assertEqual(len(self.calls("cross")), 1)
+
     def test_answers_in_comments_count(self):
         self.issues({"1": self.labelled()})
         self.say("1", "IN EUROS")
@@ -770,6 +787,17 @@ class Bugs(Factory):
         body = self.github["pr"]["body"]
         for text in ("## The bug", "WHY IT BREAKS", "before the fix", "After it"):
             self.assertIn(text, body)
+
+    def test_scenarios_of_a_feature_that_was_dropped_do_not_count(self):
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}, "3": {"title": "Two", "parent": 1, "labels": ["bug"]}})
+        self.plan(preflight=[{}], build=[{}, {"write": {"app.py": "fixed"}}],
+                  accept=[{"answer": {"results": [{"id": f"S{n}", "result": "not_run", "evidence": "e"} for n in (1, 2)]}}])
+        self.factory(code=2)
+        self.assertIn("Not tried in acceptance", self.github["pr"]["body"])
+        self.change("2", lambda issue, _: issue.update(state="CLOSED"))
+        self.drop_label("1", HUMAN)
+        self.factory()
+        self.assertNotIn("Not tried in acceptance", self.github["pr"]["body"])
 
     def test_tests_added_beside_the_reproduction_stay(self):
         both = "fails\nanother test"

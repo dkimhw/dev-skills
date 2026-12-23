@@ -852,7 +852,7 @@ class Ralph:
                     break
                 review["fixing"] = [f["id"] for f in serious]
                 self.settle_round(*self.fix(f"Address cross-review findings, round {number}", findings=serious))
-        review["next"] = None
+        review.update(next=None, head=self.head())
         ledger = call("status")
         review["findings"] = ledger.get("settled", []) + ledger.get("waiting", [])
         self.save()
@@ -866,6 +866,7 @@ class Ralph:
         finish, works = self.state["finish"], self.works()
         if len(works) < 2 or finish.get("tidied", {}).get("head") == self.head():
             return  # nothing came after a single piece of work
+        finish.pop("tidied", None)  # that was about earlier code
         minor = [f for w in works for f in w["findings"] if f["state"] == "noted"]
         notes = [n for w in works for n in w["notes"]]
         if not minor and not notes:
@@ -903,7 +904,9 @@ class Ralph:
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
-            if not finish.get("review", {}).get("next") and not finish.get("accepting"):  # otherwise it goes on where it was
+            review = finish.get("review", {})
+            unseen = not review.get("next") and review.get("head") not in (None, self.head())
+            if unseen or not review.get("next") and not finish.get("accepting"):  # otherwise it goes on where it was
                 finish = self.state["finish"] = {}
             self.accept(tickets, waiting)
             self.cross_review(tickets, waiting)
