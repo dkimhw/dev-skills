@@ -138,6 +138,10 @@ class Build(Ralph):
         else:
             (self.private / "scenarios.json").unlink(missing_ok=True)
 
+    def sort_out(self, tickets):
+        self.as_built(tickets)  # they are read again after each one that is built
+        return super().sort_out(tickets)
+
     # --- bugs: a failing test comes first ---------------------------------------
 
     def is_bug(self, item):
@@ -149,14 +153,14 @@ class Build(Ralph):
         return [r for number, r in self.state.get("repros", {}).items() if number in wanted]
 
     def build(self, item, limit=None):
-        if self.is_bug(item):
-            known = self.state.get("repros", {}).get(item["id"])
-            if known and known["for"] != digest(item, comments=True):  # the report says something else now
-                self.set_aside(item["id"])
-                del self.state["repros"][item["id"]]
-                known = None
-            if not known:
-                self.reproduce(item)
+        known = self.state.get("repros", {}).get(item["id"])
+        if known and (not self.is_bug(item) or known["for"] != digest(item, comments=True)):  # it says something else now
+            self.set_aside(item["id"])
+            del self.state["repros"][item["id"]]
+            self.close_current()
+            known = None
+        if self.is_bug(item) and not known:
+            self.reproduce(item)
         return super().build(item, limit)
 
     def commit(self, subject, current, trailers=()):
@@ -440,12 +444,15 @@ class Build(Ralph):
         return json.loads(path.read_text())["for"] if path.exists() else None
 
     def finish(self, tickets, waiting):
-        if self.scenarios_for() is None:  # what they were for is no longer part of this
-            self.state["finish"].pop("acceptance", None)
-        state = self.state["finish"].get("acceptance")
-        if state and (state["reason"] or state.get("for") != self.scenarios_for()):  # left out last time, or written anew since
-            self.state["finish"]["acceptance"].update(head=None, failures=0)
-            self.state["finish"].update(head=None, accepting=True)
+        finish, wanted = self.state["finish"], self.scenarios_for()
+        if wanted is None:  # what they were for is no longer part of this
+            finish.pop("acceptance", None)
+        state = finish.get("acceptance")
+        if state and (state["reason"] or state.get("for") != wanted):  # left out last time, or written anew since
+            state.update(head=None, failures=0)
+            finish.update(head=None, accepting=True)
+        elif wanted and not state and finish.get("head"):  # it was finished before there were any
+            finish.update(head=None, accepting=True)
         return super().finish(tickets, waiting)
 
     def tally(self):

@@ -295,6 +295,20 @@ class Approved(Factory):
         self.change_during_the_last_checks(lambda issue, _: issue.update(body="SOMETHING ELSE", edits=[["2026-01-01T00:50:00Z", "me"]]))
         self.assertIn("changed after it was built", self.said())
 
+    def test_a_built_ticket_changed_during_the_next_one_stops_it_there(self):
+        self.issues({"1": self.labelled(), **{n: {"title": f"T{n}", "parent": 1} for n in "234"}})
+        self.plan(build=[{}, {"do": "hang"}, {}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while len(self.calls("build")) < 2 and time.monotonic() < end:
+            time.sleep(0.05)
+        self.change("2", lambda issue, _: issue.update(body="NEW", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")], check=True)
+        self.assertEqual(running.wait(60), 2)
+        self.assertEqual(self.commits(), ["T2 (#2)", "T3 (#3)"])
+        self.assertEqual(self.calls("cross"), [])
+
     def test_only_the_owner_can_run_it_in_a_personal_repo(self):
         self.issues({"1": self.labelled()}, viewer="helper")
         self.assertIn("only me, who owns this repo", self.factory(code=1))
@@ -855,6 +869,37 @@ class Bugs(Factory):
         self.plan()
         self.factory()
         self.assertIn("ANOTHER SYMPTOM", self.calls("reproduce")[0]["prompt"])
+
+    def interrupted_after_the_reproduction(self, change):
+        self.config(limits={"attemptsPerTicket": 1}, commit=True)
+        self.plan(build=[{"do": "crash"}])
+        self.factory(code=1)
+        self.assertEqual(len(self.calls("reproduce")), 1)
+        self.change("1", change)
+
+    def test_a_report_changed_after_an_interruption_starts_afresh(self):
+        self.interrupted_after_the_reproduction(lambda issue, _: issue.update(body="ANOTHER SYMPTOM", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.plan()
+        self.factory()
+        self.assertIn("ANOTHER SYMPTOM", self.calls("reproduce")[0]["prompt"])
+
+    def test_a_bug_that_turns_out_to_be_a_feature_loses_its_reproduction(self):
+        self.interrupted_after_the_reproduction(lambda issue, _: issue.update(body="A WISH", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.plan(preflight=[{}], build=[{"write": {"new.py": "x"}}])
+        self.factory()
+        self.assertEqual(self.commits(), ["Add sums (#1)"])
+        self.assertNotIn("The bug in", self.github["pr"]["body"])
+
+    def test_scenarios_written_after_everything_was_built_are_tried(self):
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1, "labels": ["bug"]}})
+        self.factory()
+        self.assertEqual(self.calls("accept"), [])
+        self.change("2", lambda issue, _: issue.update(labels=[]))
+        self.drop_label("1", AGENT_LABEL)
+        self.add_label("1", AGENT_LABEL)
+        self.plan()
+        self.factory()
+        self.assertEqual(len(self.calls("accept")), 1)
 
     def test_a_test_that_never_ends_is_not_a_reproduction(self):
         self.config(limits={"iterationMinutes": 0.03}, commit=True)
