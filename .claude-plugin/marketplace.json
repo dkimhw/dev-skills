@@ -1,0 +1,13 @@
+{
+  "name": "dev-skills",
+  "owner": { "name": "David Kim" },
+  "description": "Software engineering skills for Claude Code and Codex.",
+  "plugins": [
+    {
+      "name": "dev",
+      "source": "./",
+      "description": "Take work from idea to reviewed code.",
+      "category": "engineering"
+    }
+  ]
+}

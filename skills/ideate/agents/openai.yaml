@@ -1,0 +1,5 @@
+interface:
+  display_name: "Ideate"
+  short_description: "Settle an idea by interview"
+policy:
+  allow_implicit_invocation: false
