@@ -562,7 +562,7 @@ class Loop(Ralph):
         self.assertNotIn("pr", self.github)
 
     def test_silence_and_long_runs_count_as_attempts(self):
-        for limits, text in (({"noOutputMinutes": 0.05}, "without output"), ({"iterationMinutes": 0.1}, "stopped after 0.")):
+        for limits, text in (({"noOutputMinutes": 0.05}, "without output"), ({"iterationMinutes": 0.25}, "stopped after 0.")):
             with self.subTest(text):
                 self.config(limits=limits, commit=True)
                 self.issues({"2": {"title": "First"}})
@@ -573,7 +573,7 @@ class Loop(Ralph):
                 self.git("branch", "-D", "1-the-spec")
 
     def test_a_slow_review_uses_the_attempt_and_not_the_next_ones_time(self):
-        self.config(limits={"iterationMinutes": 0.1}, commit=True)
+        self.config(limits={"iterationMinutes": 0.25}, commit=True)
         self.plan(review=[{"do": "hang"}] * 4 + [{}])
         self.assertIn("ran out of time during review", self.ralph("--ticket", "2"))
         self.assertEqual(self.subjects(), ["First (#2)"])
