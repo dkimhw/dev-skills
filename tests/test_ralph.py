@@ -47,6 +47,8 @@ elif role == "notes":
     answer = {"notes": step.get("notes", []), "outdated": step.get("outdated", [])}
 else:
     answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
+if step.get("say"):
+    print(step["say"], flush=True)
 if step.get("do") == "hang":
     time.sleep(60)
 if step.get("do") == "crash":
@@ -292,24 +294,43 @@ class OneTicket(Ralph):
         self.assertIn("WRITER LEFT", self.status())
         self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
 
-    def test_a_note_left_when_ralph_was_killed_on_the_last_attempt(self):
+    def killed_after_the_note(self):
         self.config(limits={"attemptsPerTicket": 1}, commit=True)
         self.plan([{"write": {"a.py": "x", ".ralph-progress.md": "WRITER LEFT"}, "do": "hang"}])
         running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--ticket", "2", "--builder", "codex"], cwd=self.repo,
                                    env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while not (self.work / ".ralph-progress.md").exists():
+        for _ in range(600):
+            if (self.work / ".ralph-progress.md").exists():
+                break
             time.sleep(0.05)
         running.kill()
         running.wait()
+        self.assertTrue((self.work / ".ralph-progress.md").exists())
+
+    def test_a_note_left_when_ralph_was_killed_on_the_last_attempt(self):
+        self.killed_after_the_note()
         self.ralph("--ticket", "2", code=2)
         self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
         self.assertIn("WRITER LEFT", self.status())
+
+    def test_a_note_left_on_a_ticket_that_is_no_longer_ready(self):
+        self.killed_after_the_note()
+        self.issues({"2": {"title": "First", "labels": ["ready-for-human"]}, "3": {"title": "Second"}})
+        self.plan()
+        self.ralph("--ticket", "3")
+        self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+
+    def test_an_ignored_file_of_that_name_is_kept_too(self):
+        self.config(worktree={"setup": "echo theirs > .ralph-progress.md"}, commit=True)
+        (self.repo / ".git/info/exclude").write_text(".ralph-progress.md\n")
+        self.assertIn("did not make", self.ralph("--ticket", "2", code=1))
+        self.assertEqual((self.work / ".ralph-progress.md").read_text(), "theirs\n")
 
     def test_a_repo_with_a_file_of_that_name_keeps_it(self):
         (self.repo / ".ralph-progress.md").write_text("theirs")
         self.git("add", "-A")
         self.config(commit=True)
-        self.assertIn("of its own", self.ralph("--ticket", "2", code=1))
+        self.assertIn("did not make", self.ralph("--ticket", "2", code=1))
         self.assertEqual(self.lines("log"), [])
         self.assertEqual((self.work / ".ralph-progress.md").read_text(), "theirs")
 
@@ -324,7 +345,8 @@ class OneTicket(Ralph):
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work), "a.py")
 
     def test_status_shows_how_much_each_run_used(self):
-        self.plan([{"write": {"a.py": "x\ny\n", "uv.lock": "1\n" * 50}, "context": [5000, 189000, 40000]}, {}])
+        fixture = json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 777}}})
+        self.plan([{"write": {"a.py": "x\ny\n", "uv.lock": "1\n" * 50}, "context": [5000, 189000, 40000]}, {"say": fixture}])
         self.ralph("--ticket", "2", "--builder", "claude")
         self.ralph("--ticket", "3")
         shown = self.status()

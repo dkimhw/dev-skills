@@ -285,8 +285,6 @@ class Ralph:
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
-        if git("ls-files", "--", PROGRESS, cwd=self.work):
-            raise Stop(f"this repo has a {PROGRESS} of its own, a name ralph uses for its builders' notes. Rename it")
         ours, foreign = self.commits()
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
@@ -294,6 +292,9 @@ class Ralph:
         self.guard()
         self.set_up()
         current = self.state["current"]
+        # Without unfinished work there is no note of ours, so whatever is there, ignored files included, is theirs.
+        if git("ls-files", "--", PROGRESS, cwd=self.work) or (not current and os.path.lexists(self.work / PROGRESS)):
+            raise Stop(f"{self.work} has a {PROGRESS} that ralph did not make. Ralph uses that name for its builders' notes, so rename yours")
         if self.dirty() and not current:
             raise Stop(f"{self.work} has changes that ralph did not make. Commit or remove them")
         if not current and not self.done():
@@ -406,6 +407,7 @@ class Ralph:
 
     def set_aside(self, name):
         """Move unfinished work to a branch of its own, and return the branch."""
+        self.take_progress(self.state["current"] or {})
         self.guard()
         git("add", "-A", cwd=self.work)
         branch = None
@@ -716,7 +718,7 @@ class Ralph:
 
     def record_run(self, current, log, began):
         """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
-        context, window = context_use(log)
+        context, window = context_use(log) if self.builder == "claude" else (None, None)
         run = {"minutes": round((time.monotonic() - began) / 60), "context": context, "window": window, "lines": self.changed_lines()}
         current.setdefault("runs", []).append(run)
         self.save()
