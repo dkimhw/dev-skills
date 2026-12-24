@@ -263,6 +263,9 @@ class Ralph:
             self.fetch(self.base)
             if git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
                 self.base = f"origin/{self.base}"
+            elif git("remote", "get-url", "origin", cwd=self.root, check=False) and git(
+                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root, check=False) != "":
+                raise Stop(f"origin could not be asked about {self.base}, so it is unknown whether the local branch is up to date")
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
         if re.search(r"://[^/\s@]*:[^/\s@]+@|authorization:", settings, re.I):
@@ -274,10 +277,10 @@ class Ralph:
         """Whether it worked. The ref is named in full, because a clone of a single branch does not keep the others up to date."""
         return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}", cwd=self.root, check=False) is not None
 
-    def read_config(self):
+    def read_config(self, at=None):
         # From the base, because the branch being built must not change its own checks or limits.
         try:
-            config = json.loads(git("show", f"{self.base}:{CONFIG}", cwd=self.root, check=False) or "")
+            config = json.loads(git("show", f"{at or self.base}:{CONFIG}", cwd=self.root, check=False) or "")
             self.checks = config["checks"]
             self.limits = {**LIMITS, **config.get("limits", {})}
             self.setup = (config.get("worktree") or {}).get("setup")
@@ -525,6 +528,11 @@ class Ralph:
     def code_review(self, item, ledger):
         """Two fresh, read-only reviewers. Returns their results, or stops the run if either gave nothing."""
         diff = git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", cwd=self.work, raw=True)
+        if not diff and (merge := item.get("merge")):
+            diff = "The builder kept everything as git merged it. Judge whether that is right."
+            if merge["conflicts"]:
+                diff += " What it means for the files with conflicts, compared to this branch before the merge:\n\n" + git(
+                    "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", merge["before"], "--", *merge["conflicts"], cwd=self.work, raw=True)
         if len(diff) > cross_review.MAX_DIFF:
             raise HandOver(f"The change is {len(diff):,} characters long, which is too big to review. Split the ticket.")
         intro, standards, spec = review_prompts()
@@ -714,13 +722,15 @@ class Ralph:
                 failed("The agent said it was done, but changed nothing.")
                 continue
             say("  Running the checks")
-            failure = self.left_markers(item) or self.install_for(item) or self.run_checks()
+            failure = self.left_markers(item)
+            # Installing has the network and can read the main checkout, so what a builder wrote is reviewed before that.
+            install_first = not failure and self.to_install(item) is not None
+            if not install_first:
+                failure = failure or self.run_checks()
             self.drop_unstaged()
             if failure:
                 failed("The checks failed.", failure)
                 continue
-            if not changed:
-                return True  # there is nothing to review
             say("  Reviewing")
             try:
                 results = self.code_review(item, ledger)
@@ -745,6 +755,13 @@ class Ralph:
                     continue
                 for finding in left:
                     finding.update(state="unresolved", note=f"still open after {allowed} attempts")
+            if install_first:
+                say("  Installing, and running the checks")
+                failure = self.install_for(item) or self.run_checks()
+                self.drop_unstaged()
+                if failure:
+                    failed("The checks failed.", failure)
+                    continue
             return True
 
     def record_run(self, current, log, began):
@@ -905,7 +922,10 @@ class Ralph:
         commit = git("commit-tree", tree, "-p", merge["before"], "-p", merge["base"], "-m",
                      f"Unfinished: {item['title']}\n\nRalph-Merge: {merge['base']}\nRalph-Unfinished: yes", cwd=self.work)
         git("reset", "-q", "--hard", commit, cwd=self.work)
-        if self.dirty():  # it was clean, so git no longer ignores these, and they would be committed or removed
+
+    def check_ignored(self, merge):
+        """Before anything is committed or cleaned up: the worktree was clean, so what shows up now is what git no longer ignores."""
+        if self.dirty():
             names = git("ls-files", "--others", "--exclude-standard", "--directory", cwd=self.work).splitlines()
             git("reset", "-q", "--hard", merge["before"], cwd=self.work)
             raise HandOver(f"With the changes in `{merge['target']}`, git no longer ignores {', '.join(names[:8])}, which the worktree has. "
@@ -952,7 +972,11 @@ class Ralph:
                 if not half:
                     merge["before"] = self.head()
                     self.put_merge(item)
-                    say(f"  Conflicts in {', '.join(merge['conflicts'])}" if merge["conflicts"] else "  No conflicts")
+                if not merge.get("placed"):  # also if it was stopped just before this
+                    self.check_ignored(merge)
+                    merge["placed"] = True
+                    self.save()
+                say(f"  Conflicts in {', '.join(merge['conflicts'])}" if merge["conflicts"] else "  No conflicts")
                 if not merge.get("ready"):
                     # With conflicts in what is to be installed, that has to wait for the builder. See `build`.
                     failure = None if any(Path(n).name in MANIFESTS for n in merge["conflicts"]) else self.install_for(item)
@@ -976,8 +1000,12 @@ class Ralph:
             git("reset", "-q", "--hard", merge["before"], cwd=self.work)
             if merge.get("installed"):
                 git("clean", "-fdq", cwd=self.work)  # what the setup made, and only the merged code ignores
-                self.set_up(again=True)
-                self.drop_unstaged()
+                try:
+                    self.read_config(git("merge-base", merge["before"], merge["base"], cwd=self.work))  # what this code was built with
+                    self.set_up(again=True)
+                    self.drop_unstaged()
+                except Stop as error:
+                    reason += f"\nSetting up the worktree again for the code from before the merge failed too: {error}"
         if reason:
             say(f"  Not merged: {reason.splitlines()[0]}")
             finish["stuck"] = {"conflict": bool(merge["conflicts"]), "why": (
@@ -996,15 +1024,20 @@ class Ralph:
         self.close_current()
         return {}, reason
 
-    def install_for(self, item):
-        """Set the worktree up again if a merge changed what is installed, and it was not yet done for that. Returns what failed, or None."""
+    def to_install(self, item):
+        """The packages a merge ends up with, as git's record of their files, if the worktree was not yet set up for them. Otherwise None."""
         if not (merge := item.get("merge")) or not self.setup:
             return None
         names = git("diff", "--cached", "--name-only", "--no-renames", "-z", merge["before"], cwd=self.work).split("\0")
         wanted = [name for name in names if Path(name).name in MANIFESTS]
-        state = git("ls-files", "-s", "--", *wanted, cwd=self.work) if wanted else ""
-        if merge.get("installed", "") == state:
+        state = "\n".join([*wanted, git("ls-files", "-s", "--", *wanted, cwd=self.work)]) if wanted else ""  # a removed file is only in the first
+        return None if merge.get("installed", "") == state else state
+
+    def install_for(self, item):
+        """Set the worktree up again if needed. Returns what failed, or None."""
+        if (state := self.to_install(item)) is None:
             return None
+        merge = item["merge"]
         merge["installed"] = "unfinished"
         self.save()
         try:

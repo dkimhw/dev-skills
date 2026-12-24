@@ -33,7 +33,8 @@ with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = sum(json.loads(line)["role"] == role for line in log)
-    log.write(json.dumps({"role": role, "cli": cli, "args": args, "prompt": prompt, "env": dict(os.environ), "cwd": os.getcwd()}) + "\n")
+    log.write(json.dumps({"role": role, "cli": cli, "args": args, "prompt": prompt, "env": dict(os.environ), "cwd": os.getcwd(),
+        "diff": Path(".ralph-change.diff").read_text() if Path(".ralph-change.diff").exists() else ""}) + "\n")
 plan = json.loads((fake / "plan.json").read_text()).get(role, [])
 step = plan[min(count, len(plan) - 1)] if plan else {}
 if role == "build":
@@ -701,6 +702,9 @@ class MovingBase(Ralph):
         for text in ("CONFLICT (content): Merge conflict in shared.py", "- Other work", "SPEC TEXT", f">>>>>>> {base}"):
             self.assertIn(text, prompt)
         self.assertEqual(len(self.calls("review")), 2)
+        for review in self.calls("review"):
+            self.assertIn("+both", review["diff"])
+            self.assertNotIn("UNRELATED", review["diff"])
         self.assertEqual(self.show("shared.py"), "both")
         self.assertEqual(self.subjects()[-1], "Merge main into this branch")
         self.assertEqual(len(self.parents()), 2)
@@ -828,6 +832,7 @@ class MovingBase(Ralph):
         self.plan([{"write": {}, "outcome": {"notes": "KEPT THEIRS"}}])
         self.ralph()
         self.assertEqual((self.show("shared.py"), len(self.calls("build"))), ("theirs", 1))
+        self.assertEqual([("kept everything as git merged it" in c["diff"], "+theirs" in c["diff"]) for c in self.calls("review")], [(True, True)] * 2)
         self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])
 
     def test_the_inner_markers_count_too_but_not_what_a_side_has_itself(self):
@@ -862,6 +867,62 @@ class MovingBase(Ralph):
                 self.assertIn(why, self.github["pr"]["body"])
                 self.assertEqual((self.work / "local.json").read_text(), "MINE")
                 self.assertEqual(self.git("status", "--porcelain", cwd=self.work), "")
+
+    def test_files_that_are_no_longer_ignored_survive_a_kill_too(self):
+        (self.repo / ".gitignore").write_text("local.json\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "ignore")
+        self.git("push", "-q", "origin", "main")
+        self.built_then_moved({".gitignore": "", "shared.py": "theirs\n"}, build=[{"do": "crash"}])
+        self.ralph(code=1)
+        path = self.repo / ".git/dev-ralph/1/state.json"
+        state = json.loads(path.read_text())
+        del state["current"]["item"]["merge"]["placed"]  # as if it was killed right after putting the merge there
+        path.write_text(json.dumps(state))
+        (self.work / "local.json").write_text("MINE")
+        self.plan()
+        self.ralph(code=2)
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual((self.work / "local.json").read_text(), "MINE")
+        self.assertRegex(self.github["pr"]["body"], r"git no longer ignores .*local\.json")
+
+    def test_packages_a_builder_wrote_are_reviewed_before_they_are_installed(self):
+        self.config(worktree={"setup": "echo SETUP"}, commit=True)
+        self.built_then_moved({"package.json": '{"a": 1}\n'}, first={"package.json": '{"b": 1}\n'},
+                              build=[{"write": {"package.json": "EVIL"}}], review=[{"findings": [finding("steals", "blocker")]}])
+        before = len(self.lines("contained"))
+        self.ralph(code=2)
+        during = [c["command"] for c in self.lines("contained")[before:]]
+        self.assertEqual(len(self.calls("build")), 3)
+        self.assertEqual(during.count("echo SETUP"), 0)
+
+    def test_removed_packages_are_installed_again_too(self):
+        (self.repo / "package.json").write_text("{}")
+        self.git("add", "-A")
+        self.config(worktree={"setup": "echo SETUP"}, commit=True)
+        self.plan([{"write": {"a.py": "x"}}])
+        self.ralph("--ticket", "2")
+        self.other_work({"other.py": "x"})
+        self.git("rm", "-q", "package.json", cwd=self.tmp / "clone")
+        self.git("commit", "-qm", "Remove", cwd=self.tmp / "clone")
+        self.git("push", "-q", "origin", "HEAD:main", cwd=self.tmp / "clone")
+        self.ralph()
+        self.assertEqual([c["command"] for c in self.lines("contained")].count("echo SETUP"), 2)
+
+    def test_going_back_uses_the_old_setup_and_is_reported_even_if_that_fails(self):
+        self.config(worktree={"setup": "test ! -f fail"}, commit=True)
+        config = json.dumps({"checks": ["true"], "worktree": {"setup": "test -f new.txt"}})
+        self.built_then_moved({"docs/agents/factory.json": config, "new.txt": "x", "package.json": "{}", "shared.py": "theirs\n"},
+                              build=[{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.ralph(code=2)
+        body = self.github["pr"]["body"]
+        self.assertIn("conflicts with `main` in shared.py", body)
+        self.assertNotIn("failed too", body)
+
+    def test_an_origin_that_does_not_answer_is_not_taken_for_a_local_branch(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone"))
+        self.assertIn("could not be asked", self.ralph("--base", "main", code=1))
 
     def test_a_broken_setup_does_not_keep_an_interrupted_merge_from_going_on(self):
         self.config(worktree={"setup": "test ! -f package.json || python3 -m json.tool package.json"}, commit=True)

@@ -108,8 +108,8 @@ class Build(Ralph):
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         return folder
 
-    def read_config(self):
-        super().read_config()
+    def read_config(self, at=None):
+        super().read_config(at)
         for folder in self.readable:
             opened, private = Path(folder).expanduser().resolve(), self.private.resolve()
             if opened.is_relative_to(private) or private.is_relative_to(opened):
