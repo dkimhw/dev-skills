@@ -17,7 +17,7 @@ REVIEWERS = (ROOT / "skills/setup/templates/reviewers.md").read_text()
 
 # The fakes find their data next to themselves, because agents get a cleaned environment.
 AGENT = r'''#!/usr/bin/env python3
-import fcntl, json, os, sys, time
+import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
 if args[:2] in (["auth", "status"], ["login", "status"]):
@@ -50,6 +50,11 @@ else:
     answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
 if step.get("say"):
     print(step["say"], flush=True)
+for name in step.get("placeholders", []):  # as Claude's sandbox makes them
+    Path(name).touch(0o444)
+if step.get("leave"):  # something in a session of its own, as the CLIs start their commands
+    left = subprocess.Popen(["sleep", "60"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (fake / "pids").write_text(f"{os.getppid()} {os.getpid()} {left.pid}")
 if step.get("do") == "hang":
     time.sleep(60)
 if step.get("do") == "crash":
@@ -133,6 +138,20 @@ elif verb == ["run", "view"]:
     print("CI LOG for", args[2])
 path.write_text(json.dumps(db))
 '''
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def gone(pids, seconds=20):
+    end = time.monotonic() + seconds
+    while any(map(alive, pids)) and time.monotonic() < end:
+        time.sleep(0.02)
+    return not any(map(alive, pids))
 
 
 def finding(problem="broken", severity="should-fix", **more):
@@ -310,6 +329,62 @@ class OneTicket(Ralph):
         running.kill()
         running.wait()
         self.assertTrue((self.work / ".ralph-progress.md").exists())
+
+    def start_and_kill(self, builder, freeze=False, **step):
+        """`kill -9` on ralph while its builder works. Returns the ids of the guard, the builder and what the builder started."""
+        self.plan([{"leave": True, "do": "hang", **step}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--ticket", "2", "--builder", builder], cwd=self.repo,
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while not (self.fake / "pids").exists() or len((self.fake / "pids").read_text().split()) < 3:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.02)
+        pids = [int(p) for p in (self.fake / "pids").read_text().split()]
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in pids if alive(p)])
+        self.assertTrue(all(map(alive, pids)))
+        if freeze:
+            os.kill(pids[0], signal.SIGSTOP)
+        running.kill()
+        running.wait()
+        return pids
+
+    def test_nothing_is_left_when_ralph_is_killed(self):
+        for builder in ("claude", "codex"):
+            with self.subTest(builder):
+                (self.fake / "pids").unlink(missing_ok=True)
+                pids = self.start_and_kill(builder)
+                self.assertTrue(gone(pids))
+
+    def test_what_the_sandbox_leaves_when_killed_is_not_the_builders_work(self):
+        (self.repo / ".git/info/exclude").write_text(".idea\n")
+        left = {"write": {}, "placeholders": [".gitmodules", ".bashrc", ".idea"]}
+        for how in ("killed", "timed out"):
+            with self.subTest(how):
+                (self.fake / "pids").unlink(missing_ok=True)
+                if how == "killed":
+                    self.assertTrue(gone(self.start_and_kill("claude", **left)))
+                    self.assertTrue((self.work / ".gitmodules").exists())
+                    self.plan([{"write": {"a.py": "x", "empty.py": ""}}])
+                    self.ralph("--ticket", "2")
+                else:
+                    self.config(limits={"noOutputMinutes": 0.03}, commit=True)
+                    self.plan([{**left, "do": "hang"}, {"write": {"b.py": "x"}}])
+                    self.ralph("--ticket", "3")
+                self.assertFalse(any((self.work / name).exists() for name in left["placeholders"]))
+                self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work).splitlines(),
+                                 ["a.py", "empty.py"] if how == "killed" else ["b.py"])
+
+    def test_a_restart_waits_until_the_old_builder_is_gone(self):
+        pids = self.start_and_kill("claude", freeze=True)  # so nothing stops the builder yet
+        before = sorted(self.work.iterdir())
+        self.assertIn("has not stopped yet", self.ralph("--ticket", "2", code=1))
+        self.assertTrue(alive(pids[1]))
+        self.assertEqual((len(self.calls("build")), sorted(self.work.iterdir())), (1, before))
+        os.kill(pids[0], signal.SIGCONT)
+        self.plan()
+        self.ralph("--ticket", "2")  # without waiting here first
+        self.assertFalse(any(map(alive, pids)))
+        self.assertEqual(self.subjects(), ["First (#2)"])
 
     def test_a_note_left_when_ralph_was_killed_on_the_last_attempt(self):
         self.killed_after_the_note()

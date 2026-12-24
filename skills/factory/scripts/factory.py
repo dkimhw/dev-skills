@@ -385,8 +385,7 @@ class Factory:
         subject = f"factory-spec-{self.number}"
 
         def call(*args):
-            result = subprocess.run([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject", subject],
-                                    cwd=copy, capture_output=True, text=True)
+            result = containment.run_guarded([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject", subject], copy)
             try:
                 return json.loads(result.stdout)
             except ValueError:

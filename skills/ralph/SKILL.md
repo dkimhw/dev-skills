@@ -39,7 +39,7 @@ It prints one line per step. `ralph.py status <spec>` shows where it stands and 
 
 Each builder keeps a progress note, so that the next one can go on after an attempt that was cut off. The note is never committed or shown to reviewers. If the ticket is handed over, `status` shows it.
 
-To stop it, interrupt it; running the same command again continues without repeating finished tickets.
+To stop it, interrupt it; running the same command again continues without repeating finished tickets. However it ends, `kill -9` included, its agents and everything they started stop with it, and a new run waits until they have.
 
 | It stops or skips when | What happens |
 |---|---|

@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -131,29 +130,25 @@ def stop_all():
     global stopped
     stopped = True
     for process in list(RUNNING):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+        process.let_go()
 
 
 def run(command, prompt, cwd):
-    """Run in its own process group, so a timeout also stops anything it started, and without unrelated credentials."""
+    """Run it without unrelated credentials. A timeout, or the end of this process, also stops anything it started."""
     if stopped:
         raise NotRun("interrupted")
     try:
-        process = subprocess.Popen(command, cwd=cwd, env=containment.clean_env(command[0]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        process = containment.Guarded(command, cwd=cwd, env=containment.clean_env(command[0]), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     except OSError as error:
         raise NotRun(f"could not start {command[0]}: {error.strerror}")
     RUNNING.add(process)
     try:
         out, err = process.communicate(prompt, timeout=TIMEOUT)
-    except BaseException as error:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        if isinstance(error, subprocess.TimeoutExpired):
-            raise NotRun(f"no answer after {TIMEOUT} seconds")
-        raise
+    except subprocess.TimeoutExpired:
+        raise NotRun(f"no answer after {TIMEOUT} seconds")
     finally:
+        process.stop()
         RUNNING.discard(process)
     return process.returncode, out, err
 
