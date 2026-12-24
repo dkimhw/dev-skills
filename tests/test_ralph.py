@@ -716,7 +716,7 @@ class MovingBase(Ralph):
         self.config(["! (test -f a.py && test -f b.py && ! test -f glue.py)"], commit=True)
         self.built_then_moved({"b.py": "x"}, first={"a.py": "x"}, build=[{"write": {"glue.py": "x"}}])
         self.ralph()
-        self.assertIn("these checks fail with it", self.calls("build")[0]["prompt"])
+        self.assertIn("This fails with the merge", self.calls("build")[0]["prompt"])
         self.assertEqual((self.show("glue.py"), len(self.parents())), ("x", 2))
         self.assertIn("made the checks pass again", self.github["pr"]["body"])
 
@@ -828,6 +828,56 @@ class MovingBase(Ralph):
         self.ralph()
         self.assertEqual((self.show("shared.py"), len(self.calls("build"))), ("theirs", 1))
         self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])
+
+    def test_the_inner_markers_count_too_but_not_what_a_side_has_itself(self):
+        self.built_then_moved({"shared.py": "Title\n=======\ntheirs\n"}, build=[
+            {"write": {"shared.py": "Title\n=======\nours\n||||||| 1234567\ntheirs\n"}},
+            {"write": {"shared.py": "Title\n=======\nours\n=======\ntheirs\n"}},
+            {"write": {"shared.py": "Title\n=======\nboth\n"}}])
+        self.ralph()
+        self.assertEqual(len(self.calls("build")), 3)
+        self.assertEqual(self.show("shared.py"), "Title\n=======\nboth")
+
+    def test_conflicting_packages_are_installed_after_they_are_resolved(self):
+        self.config(["true"], worktree={"setup": "test ! -f package.json || python3 -m json.tool package.json"}, commit=True)
+        self.built_then_moved({"package.json": '{"a": 1}\n'}, first={"package.json": '{"b": 1}\n'}, build=[
+            {"write": {"package.json": '{"a": 1 "b": 1}\n'}}, {"write": {"package.json": '{"a": 1, "b": 1}\n'}}])
+        self.ralph()
+        self.assertIn("worktree.setup failed", self.calls("build")[1]["prompt"])  # the first answer was not valid
+        self.assertEqual(json.loads(self.show("package.json")), {"a": 1, "b": 1})
+
+    def test_a_commit_on_top_of_an_unfinished_merge_is_not_taken_for_a_finished_one(self):
+        self.built_then_moved({"shared.py": "theirs\n"}, build=[{"do": "crash"}])
+        self.ralph(code=1)
+        (self.work / "mine.py").write_text("x")
+        self.git("add", "-A", cwd=self.work)
+        self.git("commit", "-qm", "Mine", cwd=self.work)
+        self.assertIn("something was committed after it", self.ralph(code=1))
+        self.assertNotIn("pr", self.github)
+
+    def test_a_local_base_branch_follows_the_one_on_github(self):
+        base = self.built_then_moved({"other.py": "x"})
+        self.assertNotEqual(self.git("rev-parse", "main"), base)
+        self.ralph("--base", "main")
+        self.assertEqual(self.parents()[1], base)
+        self.assertNotIn("Not made by ralph", self.github["pr"]["body"])
+
+    def test_no_answer_about_conflicts_is_not_reported_as_no_checks(self):
+        (self.fake / "github.json").write_text(json.dumps({**self.github, "mergeable": ["UNKNOWN"]}))
+        self.ralph(code=2)
+        self.assertIn("CI unknown: there are no checks, and GitHub did not say", self.github["pr"]["body"])
+
+    def test_a_known_conflict_is_the_reason_even_if_github_does_not_say(self):
+        self.built_then_moved({"shared.py": "theirs\n"}, build=[{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        (self.fake / "github.json").write_text(json.dumps({**self.github, "mergeable": ["UNKNOWN"]}))
+        self.ralph(code=2)
+        self.assertIn("CI not run: the pull request conflicts with `main`", self.github["pr"]["body"])
+
+    def test_a_progress_note_of_their_own_in_main_is_left_alone(self):
+        self.built_then_moved({".ralph-progress.md": "theirs", "shared.py": "theirs\n"})
+        self.ralph(code=2)
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("rename it there", self.github["pr"]["body"])
 
     def test_installs_again_if_packages_changed(self):
         self.config(worktree={"setup": "echo SETUP"}, commit=True)

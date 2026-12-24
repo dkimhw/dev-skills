@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[2]
@@ -257,6 +258,9 @@ class Ralph:
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
         self.base = git("rev-parse", "--abbrev-ref", self.base, cwd=self.root) or self.base  # origin/HEAD -> origin/main
+        # The pull request goes into the branch on GitHub, and a local one of that name may be behind it.
+        if git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
+            self.base = f"origin/{self.base}"
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
         if re.search(r"://[^/\s@]*:[^/\s@]+@|authorization:", settings, re.I):
@@ -299,9 +303,11 @@ class Ralph:
         self.guard()
         self.set_up()
         current = self.state["current"]
-        if self.half_merged() and not ((current or {}).get("item") or {}).get("merge"):
-            raise Stop(f"the last commit in {self.work} is an unfinished merge, and the record of it is lost. "
-                       "Remove that commit with `git reset --hard HEAD~1` there")
+        half = self.unfinished_merges()
+        if half and (half != [self.head()] or not ((current or {}).get("item") or {}).get("merge")):
+            raise Stop(f"{self.branch} holds an unfinished merge that ralph cannot go on with, because its record is lost or something was "
+                       f"committed after it. Go back to before it, with `git reset --hard {half[-1][:9]}^` in {self.work}, and put your own "
+                       "commits back on top")
         # Without unfinished work there is no note of ours, so whatever is there, ignored files included, is theirs.
         if git("ls-files", "--", PROGRESS, cwd=self.work) or (not current and os.path.lexists(self.work / PROGRESS)):
             raise Stop(f"{self.work} has a {PROGRESS} that ralph did not make. Ralph uses that name for its builders' notes, so rename yours")
@@ -700,7 +706,7 @@ class Ralph:
                 failed("The agent said it was done, but changed nothing.")
                 continue
             say("  Running the checks")
-            failure = self.left_markers(item) or self.run_checks()
+            failure = self.left_markers(item) or self.install_for(item) or self.run_checks()
             self.drop_unstaged()
             if failure:
                 failed("The checks failed.", failure)
@@ -823,22 +829,30 @@ class Ralph:
 
     # --- keeping up with the base branch ----------------------------------------
 
-    def half_merged(self):
-        """Whether the last commit is a merge that is still being worked on. It may hold conflict markers, so it is never pushed."""
-        return bool(git("log", "-1", "--format=%(trailers:key=Ralph-Unfinished,valueonly)", cwd=self.work))
+    def unfinished_merges(self):
+        """Commits of merges that are still being worked on, newest first. They may hold conflict markers, so they are never pushed."""
+        out = git("log", "--format=%H %(trailers:key=Ralph-Unfinished,valueonly,separator=%x2C)", f"{self.base}..HEAD", cwd=self.work)
+        return [line.split()[0] for line in out.splitlines() if len(line.split()) > 1]
 
     def left_markers(self, item):
-        """Conflict markers of this merge that are still in the files, or None. They name its commits, so nothing else looks like them."""
+        """Conflict markers of this merge that are still in the files, or None."""
         if not (merge := item.get("merge")):
             return None
-        found = git("grep", "--cached", "-l", "-E", f"^(<+ {merge['before']}|>+ {merge['base']})", cwd=self.work, check=False)
-        return f"There are still conflict markers in:\n{found}" if found else None
+
+        def markers(at, name):
+            text = git("cat-file", "blob", f"{at}:{name}", cwd=self.work, check=False) or ""
+            return Counter(line.rstrip() for line in text.splitlines() if re.match(r"(<{7,}|\|{7,}|>{7,})( |$)|={7,}\s*$", line))
+        # The outer ones name the merge's commits, so nothing else looks like them, wherever they are.
+        found = set((git("grep", "--cached", "-l", "-E", f"^(<+ {merge['before']}|>+ {merge['base']})", cwd=self.work, check=False) or "").splitlines())
+        # The others can be ordinary text, such as a line under a heading, if one of the sides has them.
+        found |= {n for n in merge["conflicts"] if markers("", n) - markers(merge["before"], n) - markers(merge["base"], n)}
+        return "There are still conflict markers in:\n" + "\n".join(sorted(found)) if found else None
 
     def update(self):
         """Merge the base branch in if it has moved. Returns "merged", "current" (nothing to merge), or "stuck" (the reason is kept)."""
         target, finish = self.base.removeprefix("origin/"), self.state["finish"]
         if self.base != target and git("fetch", "--quiet", "origin", target, cwd=self.root, check=False) is None:
-            finish["stuck"] = f"`{target}` could not be fetched, so it is unknown whether this still fits it."
+            finish["stuck"] = {"conflict": False, "why": f"`{target}` could not be fetched, so it is unknown whether this still fits it."}
             say(f"  Could not fetch {target}")
             return "stuck"
         base = git("rev-parse", f"{self.base}^{{commit}}", cwd=self.work)
@@ -863,6 +877,8 @@ class Ralph:
         names, _, rest = made.stdout.partition("\0\0")
         tree, *conflicts = names.rstrip("\0").split("\0")
         merge["conflicts"] = conflicts if made.returncode else []
+        if git("ls-tree", "--name-only", tree, "--", PROGRESS, cwd=self.work):
+            raise HandOver(f"`{merge['target']}` now has a {PROGRESS}. Ralph uses that name for its builders' notes, so rename it there.")
         # After the names: groups of <number of paths>, <paths>, <kind>, <message>.
         messages = [line for part in rest.split("\0") for line in part.splitlines() if line.startswith("CONFLICT")]
         item["body"] = self.merge_text(merge, messages)
@@ -897,23 +913,26 @@ class Ralph:
         current = self.begin(item)
         self.save()
         self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
-        half = self.half_merged()
-        finished = not half and self.head() != merge["before"]  # it was stopped just after finishing it
+        half = bool(self.unfinished_merges())
+        # It may have been stopped just after finishing it.
+        finished = not half and git("merge-base", "--is-ancestor", merge["base"], "HEAD", cwd=self.work, check=False) is not None
         try:
             if not finished:
                 if not half:
+                    merge["before"] = self.head()
                     self.put_merge(item)
                     say(f"  Conflicts in {', '.join(merge['conflicts'])}" if merge["conflicts"] else "  No conflicts")
                 if not merge.get("ready"):
-                    self.set_up_for(merge)
-                    if not merge["conflicts"]:
+                    # With conflicts in what is to be installed, that has to wait for the builder. See `build`.
+                    failure = None if any(Path(n).name in MANIFESTS for n in merge["conflicts"]) else self.install_for(item)
+                    if not merge["conflicts"] and not failure:
                         say("  Running the checks")
                         failure = self.run_checks()
                         self.drop_unstaged()
-                        merge["failure"] = bool(failure)
-                        if failure:
-                            say("  The checks fail with it")
-                            item["body"] += f"\n\nThere are no conflicts, but these checks fail with it:\n\n{failure}"
+                    merge["failure"] = bool(failure)
+                    if failure:
+                        say("  It does not work as merged")
+                        item["body"] += f"\n\nThis fails with the merge:\n\n{failure}"
                     merge["ready"] = True
                     self.save()
                 if merge["conflicts"] or merge["failure"]:
@@ -921,7 +940,7 @@ class Ralph:
                 self.commit(item["title"], current, [f"Ralph-Merge: {merge['base']}"], amend=True)
         except HandOver as error:
             reason = str(error)
-            branch = self.set_aside(item["id"]) if self.half_merged() else None
+            branch = self.set_aside(item["id"]) if self.unfinished_merges() else None
             reason += f"\nThe unfinished merge is on the local branch `{branch}`." if branch else ""
             git("reset", "-q", "--hard", merge["before"], cwd=self.work)
             if merge.get("installed"):
@@ -929,8 +948,9 @@ class Ralph:
                 self.drop_unstaged()
         if reason:
             say(f"  Not merged: {reason.splitlines()[0]}")
-            finish["stuck"] = (f"This branch conflicts with `{merge['target']}` in {', '.join(merge['conflicts'])}. " if merge["conflicts"] else
-                               f"`{merge['target']}` has changed, and this branch does not work with the changes. ") + reason
+            finish["stuck"] = {"conflict": bool(merge["conflicts"]), "why": (
+                f"This branch conflicts with `{merge['target']}` in {', '.join(merge['conflicts'])}. " if merge["conflicts"] else
+                f"`{merge['target']}` has changed, and the changes could not be merged in. ") + reason}
         else:
             say("  Merged")
             finish.pop("stuck", None)
@@ -944,18 +964,24 @@ class Ralph:
         self.close_current()
         return {}, reason
 
-    def set_up_for(self, merge):
-        """Install again if the merge changed what is installed."""
-        names = git("diff", "--name-only", "-z", merge["before"], "HEAD", cwd=self.work).split("\0")
-        if self.setup and any(Path(name).name in MANIFESTS for name in names):
-            merge["installed"] = True
-            self.save()
-            try:
-                self.set_up(again=True)
-            except Stop as error:
-                raise HandOver(str(error))
-            finally:
-                self.drop_unstaged()
+    def install_for(self, item):
+        """Set the worktree up again if a merge changed what is installed, and it was not yet done for that. Returns what failed, or None."""
+        if not (merge := item.get("merge")) or not self.setup:
+            return None
+        names = git("diff", "--cached", "--name-only", "--no-renames", "-z", merge["before"], cwd=self.work).split("\0")
+        wanted = [name for name in names if Path(name).name in MANIFESTS]
+        state = git("ls-files", "-s", "--", *wanted, cwd=self.work) if wanted else ""
+        if not wanted or merge.get("installed") == state:
+            return None
+        merge["installed"] = state
+        self.save()
+        try:
+            self.set_up(again=True)
+        except Stop as error:
+            merge["installed"] = "failed"
+            return str(error)
+        finally:
+            self.drop_unstaged()
 
     # --- the loop -------------------------------------------------------------
 
@@ -1235,7 +1261,7 @@ class Ralph:
             if seen and not checks:
                 empty += 1
                 if empty > (6 if expected else 3):  # it can take a moment for them to appear
-                    return "none", []
+                    return "unclear" if answer.get("mergeable") == "UNKNOWN" else "none", []
             time.sleep(POLL)
         return "still running", []
 
@@ -1257,8 +1283,11 @@ class Ralph:
                     outdated += 1
                     time.sleep(POLL)
                     continue
+            if state in ("none", "unclear") and (finish.get("stuck") or {}).get("conflict"):
+                state = "conflict"  # GitHub did not say so, but that is why
             names = ", ".join(c["name"] for c in bad)
             self.state["finish"]["ci"] = {"passed": "passed", "none": NO_CI,
+                                          "unclear": "unknown: there are no checks, and GitHub did not say whether the pull request has conflicts",
                                           "conflict": f"not run: the pull request conflicts with `{self.base.removeprefix('origin/')}`",
                                           "unknown": "unknown: GitHub could not be asked",
                                           "still running": "still running when ralph stopped waiting"}.get(state, f"failed: {names}")
@@ -1288,7 +1317,7 @@ class Ralph:
     def needs_you(self, waiting):
         """Everything a person has to look at, one string each."""
         ref, state, finish = self.tracker.ref, self.state["tickets"], self.state["finish"]
-        found = [plain(finish["stuck"])] if finish.get("stuck") else []
+        found = [plain(finish["stuck"]["why"])] if finish.get("stuck") else []
         for ticket, why in waiting:
             reason = state.get(ticket["id"], {}).get("reason") if why == "needs a person" else None
             found.append(f"{ref(ticket['id'])} {plain(ticket['title'])}: {why}" + (f". {plain(reason)}" if reason else ""))
