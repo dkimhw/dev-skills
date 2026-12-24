@@ -721,11 +721,11 @@ class Ralph:
                     finding.update(state="open", note="")
                 failed("The agent said it was done, but changed nothing.")
                 continue
-            say("  Running the checks")
             failure = self.left_markers(item)
             # Installing has the network and can read the main checkout, so what a builder wrote is reviewed before that.
             install_first = not failure and self.to_install(item) is not None
             if not install_first:
+                say("  Running the checks")
                 failure = failure or self.run_checks()
             self.drop_unstaged()
             if failure:
@@ -951,6 +951,10 @@ class Ralph:
                      "that one side deleted, moved or cannot be shown with markers is there as git left it: decide what is right, and say what "
                      "you decided in `notes`. If both sides cannot be kept, because they want different things, that needs a person.\n\n"
                      "Git's list:\n\n" + "\n".join(f"- {m}" for m in messages or merge["conflicts"]))
+        if any(Path(name).name in MANIFESTS for name in merge["conflicts"]):
+            text += ("\n\nThere are conflicts in what gets installed. Resolve those files too, lockfiles included: this is the exception to leaving "
+                     "them alone. Packages that only the other side had are not installed yet. That happens after your change is reviewed, and then the "
+                     "checks are run. So do not ask for packages that either side already lists, and answer `done` even if checks fail for the lack of them.")
         subjects = git("log", "-30", "--no-merges", "--format=- %s", f"{before}..{base}", "--", *merge["conflicts"], cwd=self.work)
         text += f"\n\nThe commits of `{target}`" + (" that touched those files" if merge["conflicts"] else "") + f", newest first:\n\n{subjects}"
         return text + "\n\nIn review, the change is shown from the files as git merged them, so removed conflict markers are part of it."

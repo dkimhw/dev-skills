@@ -937,6 +937,7 @@ class MovingBase(Ralph):
         self.built_then_moved({"package.json": '{"a": 1}\n'}, first={"package.json": '{"b": 1}\n'}, build=[
             {"write": {"package.json": '{"a": 1 "b": 1}\n'}}, {"write": {"package.json": '{"a": 1, "b": 1}\n'}}])
         self.ralph()
+        self.assertIn("do not ask for packages that either side already lists", self.calls("build")[0]["prompt"])
         self.assertIn("worktree.setup failed", self.calls("build")[1]["prompt"])  # the first answer was not valid
         self.assertEqual(json.loads(self.show("package.json")), {"a": 1, "b": 1})
 
