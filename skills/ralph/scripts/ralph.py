@@ -196,6 +196,8 @@ def context_use(log):
 
 def size_of(run):
     """One builder run in words."""
+    if run["minutes"] is None:
+        return "cut off with ralph itself, so nothing was measured"
     context = "context unknown" if run["context"] is None else f"context {run['context']:,}" + (
         f" of {run['window']:,}" if run["window"] else "") + " tokens"
     return f"{run['minutes']} min, {context}, " + ("changed lines unknown" if run["lines"] is None else f"{run['lines']:,} changed lines so far")
@@ -395,6 +397,7 @@ class Ralph:
         if path.is_file() and not path.is_symlink():
             with open(path, errors="replace") as file:
                 current["progress"] = file.read(6000).strip() or current.get("progress", "")
+            self.save()  # before the file goes, or a kill in between would lose it
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         else:
@@ -640,6 +643,7 @@ class Ralph:
             self.iterations += 1
             self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
             current["attempts"] += 1
+            current.setdefault("runs", []).append(dict.fromkeys(("minutes", "context", "window", "lines")))  # until it ends
             self.save()
             say(f"  Attempt {current['attempts']} with {self.builder}")
             start = self.head()
@@ -657,6 +661,7 @@ class Ralph:
             except KeyboardInterrupt:
                 self.take_progress(current)
                 current["attempts"] -= 1
+                current["runs"].pop()
                 raise
             if outcome is None:  # the CLI's fault, not the ticket's
                 current["attempts"] -= 1
@@ -720,7 +725,7 @@ class Ralph:
         """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
         context, window = context_use(log) if self.builder == "claude" else (None, None)
         run = {"minutes": round((time.monotonic() - began) / 60), "context": context, "window": window, "lines": self.changed_lines()}
-        current.setdefault("runs", []).append(run)
+        current["runs"][-1] = run
         self.save()
         say(f"  {size_of(run)}")
 

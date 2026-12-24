@@ -312,6 +312,7 @@ class OneTicket(Ralph):
         self.ralph("--ticket", "2", code=2)
         self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
         self.assertIn("WRITER LEFT", self.status())
+        self.assertIn("Run 1: cut off with ralph itself", self.status())
 
     def test_a_note_left_on_a_ticket_that_is_no_longer_ready(self):
         self.killed_after_the_note()
