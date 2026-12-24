@@ -658,7 +658,7 @@ class MovingBase(Ralph):
         for name, text in files.items():
             (clone / name).parent.mkdir(parents=True, exist_ok=True)
             (clone / name).write_text(text)
-        self.git("add", "-A", cwd=clone)
+        self.git("add", "-Af", cwd=clone)
         self.git("commit", "-qm", title, cwd=clone)
         self.git("push", "-q", "origin", "HEAD:main" if push else "HEAD:refs/heads/later", cwd=clone)
         return self.git("rev-parse", "HEAD", cwd=clone)
@@ -691,6 +691,7 @@ class MovingBase(Ralph):
         body = self.github["pr"]["body"]
         self.assertIn(f"Merged in `main` at {base[:9]}: no conflicts", body)
         self.assertNotIn("Not made by ralph", body)
+        self.assertIn("Except for merges without conflicts, every commit", body)
         self.assertIn("## Needs you\n\nNothing.", body)
 
     def test_a_builder_resolves_a_conflict_and_only_that_is_reviewed(self):
@@ -838,6 +839,38 @@ class MovingBase(Ralph):
         self.assertEqual(len(self.calls("build")), 3)
         self.assertEqual(self.show("shared.py"), "Title\n=======\nboth")
 
+    def test_a_leftover_beside_a_line_that_both_sides_share(self):
+        (self.repo / "shared.py").write_text("Title\n=======\nold\n")
+        self.git("commit", "-qam", "heading")
+        self.git("push", "-q", "origin", "main")
+        self.built_then_moved({"shared.py": "Title\n=======\ntheirs\n"}, first={"shared.py": "Title\n=======\nours\n"}, build=[
+            {"write": {"shared.py": "Title\n=======\nours\n=======\ntheirs\n"}}, {"write": {"shared.py": "Title\n=======\nboth\n"}}])
+        self.ralph()
+        self.assertEqual((len(self.calls("build")), self.show("shared.py")), (2, "Title\n=======\nboth"))
+
+    def test_ignored_files_are_never_lost(self):
+        (self.repo / ".gitignore").write_text("local.json\n.env\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "ignore")
+        self.git("push", "-q", "origin", "main")
+        for files, why in (({".gitignore": ".env\n"}, "no longer ignores local.json"),
+                           ({".gitignore": "local.json\n.env\n#\n", "local.json/x": "theirs"}, "now has local.json/x"),):
+            with self.subTest(why):
+                self.built_then_moved(files) if not self.work.exists() else self.other_work(files)
+                (self.work / "local.json").write_text("MINE")
+                self.ralph(code=2)
+                self.assertIn(why, self.github["pr"]["body"])
+                self.assertEqual((self.work / "local.json").read_text(), "MINE")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.work), "")
+
+    def test_a_broken_setup_does_not_keep_an_interrupted_merge_from_going_on(self):
+        self.config(worktree={"setup": "test ! -f package.json || python3 -m json.tool package.json"}, commit=True)
+        self.built_then_moved({"package.json": "BROKEN"}, build=[{"do": "crash"}])
+        self.ralph(code=1)
+        self.plan([{"write": {"package.json": "{}"}}])
+        self.ralph()
+        self.assertEqual(self.show("package.json", self.pushed()), "{}")
+
     def test_conflicting_packages_are_installed_after_they_are_resolved(self):
         self.config(["true"], worktree={"setup": "test ! -f package.json || python3 -m json.tool package.json"}, commit=True)
         self.built_then_moved({"package.json": '{"a": 1}\n'}, first={"package.json": '{"b": 1}\n'}, build=[
@@ -858,6 +891,8 @@ class MovingBase(Ralph):
     def test_a_local_base_branch_follows_the_one_on_github(self):
         base = self.built_then_moved({"other.py": "x"})
         self.assertNotEqual(self.git("rev-parse", "main"), base)
+        self.git("config", "remote.origin.fetch", "+refs/heads/none:refs/remotes/origin/none")  # as in a clone of one branch
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.ralph("--base", "main")
         self.assertEqual(self.parents()[1], base)
         self.assertNotIn("Not made by ralph", self.github["pr"]["body"])
