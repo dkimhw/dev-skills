@@ -123,8 +123,11 @@ elif verb == ["pr", "view"]:
                    "status": "IN_PROGRESS" if now == "pending" else "COMPLETED", "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}.get(now, "")},
                   {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1", "status": "COMPLETED", "conclusion": "CANCELLED"},
                   {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"}]
+    if db.get("moves"):  # someone merges something into main meanwhile
+        subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "update-ref", "refs/heads/main", db["moves"].pop(0)], check=True)
+    states = db.get("mergeable", ["MERGEABLE"])
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    print(json.dumps({"headRefOid": head, "statusCheckRollup": checks}))
+    print(json.dumps({"headRefOid": head, "statusCheckRollup": checks, "mergeable": states.pop(0) if len(states) > 1 else states[0]}))
 elif verb == ["run", "view"]:
     print("CI LOG for", args[2])
 path.write_text(json.dumps(db))
@@ -635,6 +638,202 @@ class Dependencies(Ralph):
                 self.plan([{"outcome": {"status": "needs_dependency", "dependencies": packages}}])
                 self.ralph("--ticket", "2", code=2)
                 self.assertIn(text, self.github["issues"]["2"]["said"][0])
+
+
+class MovingBase(Ralph):
+    """Other work is merged into main while a spec is being built."""
+    def setUp(self):
+        super().setUp()
+        self.issues({"2": {"title": "First"}})
+        (self.repo / "shared.py").write_text("old\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "shared")
+        self.git("push", "-q", "origin", "main")
+
+    def other_work(self, files, push=True, title="Other work"):
+        """A commit on top of main, from another clone. Returns it."""
+        clone = self.tmp / "clone"
+        if not clone.exists():
+            self.git("clone", "-q", str(self.tmp / "origin"), str(clone))
+        for name, text in files.items():
+            (clone / name).parent.mkdir(parents=True, exist_ok=True)
+            (clone / name).write_text(text)
+        self.git("add", "-A", cwd=clone)
+        self.git("commit", "-qm", title, cwd=clone)
+        self.git("push", "-q", "origin", "HEAD:main" if push else "HEAD:refs/heads/later", cwd=clone)
+        return self.git("rev-parse", "HEAD", cwd=clone)
+
+    def built_then_moved(self, files, first=None, **later):
+        """The ticket is built and then main moves, before the rest of the run."""
+        self.plan([{"write": first or {"shared.py": "ours\n"}}])
+        self.ralph("--ticket", "2")
+        base = self.other_work(files)
+        self.plan(**later)
+        return base
+
+    def show(self, name, at="HEAD"):
+        return self.git("show", f"{at}:{name}", cwd=self.work)
+
+    def parents(self):
+        return self.git("log", "-1", "--format=%P", "HEAD", cwd=self.work).split()
+
+    def pushed(self):
+        return self.git("rev-parse", "1-the-spec", cwd=self.tmp / "origin")
+
+    def test_merges_what_fits_before_the_cross_review_without_a_builder(self):
+        base = self.built_then_moved({"other.py": "x\n"})
+        self.assertIn("No conflicts", self.ralph())
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual(self.parents()[1], base)
+        self.assertEqual((self.show("other.py"), self.show("shared.py")), ("x", "ours"))
+        self.assertNotIn("other.py", self.calls("cross")[0]["prompt"])  # it is not part of this change
+        self.assertEqual(self.pushed(), self.git("rev-parse", "HEAD", cwd=self.work))
+        body = self.github["pr"]["body"]
+        self.assertIn(f"Merged in `main` at {base[:9]}: no conflicts", body)
+        self.assertNotIn("Not made by ralph", body)
+        self.assertIn("## Needs you\n\nNothing.", body)
+
+    def test_a_builder_resolves_a_conflict_and_only_that_is_reviewed(self):
+        base = self.built_then_moved({"shared.py": "theirs\n", "other.py": "UNRELATED\n"}, build=[{"write": {"shared.py": "both\n"}}])
+        self.ralph()
+        prompt = self.calls("build")[0]["prompt"]
+        for text in ("CONFLICT (content): Merge conflict in shared.py", "- Other work", "SPEC TEXT", f">>>>>>> {base}"):
+            self.assertIn(text, prompt)
+        self.assertEqual(len(self.calls("review")), 2)
+        self.assertEqual(self.show("shared.py"), "both")
+        self.assertEqual(self.subjects()[-1], "Merge main into this branch")
+        self.assertEqual(len(self.parents()), 2)
+        self.assertNotIn("Unfinished", self.git("log", "--format=%B", "-3", cwd=self.work))
+        self.assertIn("conflicts in `shared.py` resolved by the builder", self.github["pr"]["body"])
+
+    def test_markers_that_are_left_go_back(self):
+        self.built_then_moved({"shared.py": "theirs\n"}, build=[{"write": {"new.py": "x"}}, {"write": {"shared.py": "both\n"}}])
+        self.ralph()
+        self.assertIn("still conflict markers in:\nshared.py", self.calls("build")[1]["prompt"])
+        self.assertEqual(self.show("shared.py"), "both")
+
+    def test_checks_that_fail_after_the_merge_go_to_a_builder(self):
+        self.config(["! (test -f a.py && test -f b.py && ! test -f glue.py)"], commit=True)
+        self.built_then_moved({"b.py": "x"}, first={"a.py": "x"}, build=[{"write": {"glue.py": "x"}}])
+        self.ralph()
+        self.assertIn("these checks fail with it", self.calls("build")[0]["prompt"])
+        self.assertEqual((self.show("glue.py"), len(self.parents())), ("x", 2))
+        self.assertIn("made the checks pass again", self.github["pr"]["body"])
+
+    def test_the_checks_that_come_with_the_merge_are_used(self):
+        config = json.dumps({"checks": ["echo NEW CHECK"]})
+        self.built_then_moved({"docs/agents/factory.json": config})
+        self.ralph()
+        self.assertIn("echo NEW CHECK", [c["command"] for c in self.lines("contained")])
+
+    def test_a_conflict_nobody_resolves_leaves_the_branch_as_it_was(self):
+        base = self.built_then_moved({"shared.py": "theirs\n"}, build=[{"write": {"shared.py": "half\n"}, "outcome": {
+            "status": "needs_human", "question": "Which one?"}}])
+        before = self.git("rev-parse", "HEAD", cwd=self.work)
+        github = self.github
+        (self.fake / "github.json").write_text(json.dumps({**github, "mergeable": ["CONFLICTING"]}))
+        self.ralph(code=2)
+        self.assertEqual((self.pushed(), self.git("rev-parse", "HEAD", cwd=self.work)), (before, before))
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.work), "")
+        self.assertEqual(self.git("show", "ralph-unfinished/merge-1:shared.py"), "half")
+        self.assertEqual(len(self.calls("build")), 1)  # not tried again for the same main
+        body = self.github["pr"]["body"]
+        needs = body.split("## Needs you")[1].split("\n## ")[0]
+        self.assertIn("This branch conflicts with `main` in shared.py. Which one?", needs)
+        self.assertIn("CI not run: the pull request conflicts with `main`", needs)
+        self.assertNotIn("has no checks", body)
+        self.assertNotIn(base[:9], body)
+        self.plan([{"write": {"shared.py": "both\n"}}])  # the next run tries again
+        (self.fake / "github.json").write_text(json.dumps({**self.github, "mergeable": ["MERGEABLE"]}))
+        self.ralph()
+        self.assertEqual(self.show("shared.py", self.pushed()), "both")
+        self.assertNotIn("conflicts with", self.github["pr"]["body"])
+
+    def test_a_conflict_while_waiting_for_ci(self):
+        later = self.other_work({"shared.py": "theirs\n"}, push=False)
+        self.issues({"2": {"title": "First"}}, ci=["pass"], moves=[later], mergeable=["CONFLICTING", "UNKNOWN", "MERGEABLE"])
+        self.plan([{"write": {"shared.py": "ours\n"}}, {"write": {"shared.py": "both\n"}}])
+        self.assertIn("The pull request conflicts with main", self.ralph())
+        self.assertEqual(self.show("shared.py", self.pushed()), "both")
+        self.assertEqual(len(self.calls("cross")), 1)
+        body = self.github["pr"]["body"]
+        self.assertIn("CI: passed", body)
+        self.assertIn("came after that review", body)
+
+    def test_a_main_that_keeps_moving_is_followed_a_few_times(self):
+        moves = [self.other_work({f"other{n}.py": "x"}, push=False) for n in range(5)]
+        self.issues({"2": {"title": "First"}}, moves=moves, mergeable=["CONFLICTING"])
+        self.ralph(code=2)
+        self.assertEqual(self.subjects().count("Merge main into this branch"), 3)
+        self.assertIn("CI not run: the pull request conflicts with `main`", self.github["pr"]["body"])
+
+    def test_a_late_answer_from_github_is_not_taken_for_a_conflict(self):
+        self.issues({"2": {"title": "First"}}, ci=["pass"], mergeable=["CONFLICTING", "CONFLICTING", "MERGEABLE"])
+        self.ralph()
+        self.assertEqual(self.subjects(), ["First (#2)"])
+
+    def test_conflicts_in_protected_files_need_a_person(self):
+        self.other_work({".github/workflows/ci.yml": "old\n"})
+        self.git("pull", "-q", "origin", "main")
+        self.git("worktree", "add", "-q", "-b", "1-the-spec", str(self.work), "main")
+        (self.work / ".github/workflows/ci.yml").write_text("ours\n")
+        self.git("commit", "-qam", "First\n\nRalph-Ticket: 2", cwd=self.work)
+        self.other_work({".github/workflows/ci.yml": "theirs\n"})
+        self.ralph(code=2)
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("only a person may change", self.github["pr"]["body"])
+
+    def test_an_interrupted_merge_goes_on_and_nothing_half_merged_is_pushed(self):
+        self.built_then_moved({"shared.py": "theirs\n"}, build=[{"do": "crash"}])
+        self.assertIn("codex failed twice", self.ralph(code=1))
+        self.assertIn("<<<<<<<", self.show("shared.py"))
+        self.assertNotIn("pr", self.github)
+        self.assertEqual(self.git("branch", "--list", "1-*", cwd=self.tmp / "origin"), "")
+        self.plan([{"write": {"shared.py": "both\n"}}])
+        self.ralph()
+        self.assertEqual((self.show("shared.py", self.pushed()), len(self.parents())), ("both", 2))
+        self.assertEqual(self.subjects().count("Merge main into this branch"), 1)
+
+    def test_a_half_merge_without_its_record_is_not_built_on(self):
+        self.built_then_moved({"shared.py": "theirs\n"}, build=[{"do": "crash"}])
+        self.ralph(code=1)
+        (self.repo / ".git/dev-ralph/1/state.json").unlink()
+        self.assertIn("unfinished merge", self.ralph(code=1))
+        self.assertNotIn("pr", self.github)
+
+    def test_a_merge_that_was_just_finished_is_not_repeated(self):
+        self.built_then_moved({"other.py": "x"}, cross=[{"do": "crash"}])
+        self.ralph(code=2)
+        path = self.repo / ".git/dev-ralph/1/state.json"
+        state = json.loads(path.read_text())
+        merge = state["merges"].pop()  # as if it was killed right after the commit
+        merge.pop("built")
+        state["finish"] = {"updating": True}
+        state["current"] = {"id": "merge-1", "attempts": 0, "installs": 0, "packages": [], "history": [], "notes": [], "summary": "", "feedback": "",
+                            "ledger": {"rounds": 0, "findings": []}, "item": {
+                                "id": "merge-1", "title": "Merge main into this branch", "fix": True, "findings": [], "body": "", "merge": merge}}
+        path.write_text(json.dumps(state))
+        self.plan()
+        self.ralph()
+        self.assertEqual(self.subjects().count("Merge main into this branch"), 1)
+        self.assertIn("Merged in `main`", self.github["pr"]["body"])
+
+    def test_a_deleted_file_may_stay_as_git_left_it(self):
+        self.plan([{"write": {"a.py": "x"}}])
+        self.ralph("--ticket", "2")
+        self.git("rm", "-q", "shared.py", cwd=self.work)
+        self.git("commit", "-q", "--amend", "-m", "First\n\nRalph-Ticket: 2", cwd=self.work)
+        self.other_work({"shared.py": "theirs\n"})
+        self.plan([{"write": {}, "outcome": {"notes": "KEPT THEIRS"}}])
+        self.ralph()
+        self.assertEqual((self.show("shared.py"), len(self.calls("build"))), ("theirs", 1))
+        self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])
+
+    def test_installs_again_if_packages_changed(self):
+        self.config(worktree={"setup": "echo SETUP"}, commit=True)
+        self.built_then_moved({"package.json": "{}"})
+        self.ralph()
+        self.assertEqual([c["command"] for c in self.lines("contained")].count("echo SETUP"), 2)
 
 
 class Finishing(Ralph):

@@ -13,7 +13,7 @@ The script is `scripts/ralph.py` in this skill's folder. It does the work, not y
 ## 1. Before starting
 
 - The spec is cut into tickets with blocking links (`dev:tickets`), and the user has read them. Nobody answers questions during a run, so vague tickets come back unbuilt. If the spec had no `dev:cross-review`, say so.
-- `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail. `worktree.setup` does get the network and can read the main checkout, but not the home folder.
+- `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail. `worktree.setup` does get the network and can read the main checkout, but not the home folder. It runs again when a merge of the base branch changes the packages, so it must be safe to repeat.
 - Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets (at least 3), two reviews of each, and a few more runs to fix what cross-review and CI find, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
 
 ## 2. Run
@@ -48,13 +48,14 @@ To stop it, interrupt it; running the same command again continues without repea
 | It has used twice as many builder runs as there were tickets, or 3 if that is more | The run stops. Running it again continues |
 | The CLI or a reviewer does not work | The run stops with the work kept, because the tickets are not to blame |
 | CI fails | Up to 2 rounds of fixes, then it is the user's |
+| The base branch has moved | It is merged in before the cross-review, and again if the pull request conflicts while waiting for CI. A builder resolves conflicts and checks that fail with it. If that does not work, the branch stays as it was, and the pull request says that it conflicts |
 
 The limits are in `factory.json`.
 
 ## 4. Report
 
 - The pull request's link, and which tickets are in it
-- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run, failing CI
+- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run, failing CI, a conflict with the base branch
 - For a handed-over ticket: once the user has answered on the ticket, they remove `ready-for-human` and run the command again. The same pull request is updated
 
 The tickets close when the user merges.

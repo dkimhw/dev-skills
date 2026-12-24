@@ -108,8 +108,8 @@ class Build(Ralph):
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         return folder
 
-    def configure(self):
-        super().configure()
+    def read_config(self):
+        super().read_config()
         for folder in self.readable:
             opened, private = Path(folder).expanduser().resolve(), self.private.resolve()
             if opened.is_relative_to(private) or private.is_relative_to(opened):
@@ -163,8 +163,8 @@ class Build(Ralph):
             self.reproduce(item)
         return super().build(item, limit)
 
-    def commit(self, subject, current, trailers=()):
-        super().commit(subject, current, trailers)
+    def commit(self, subject, current, trailers=(), amend=False):
+        super().commit(subject, current, trailers, amend)
         if self.building:
             self.state.setdefault("texts", {})[self.building["id"]] = digest(self.building)
 

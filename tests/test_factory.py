@@ -791,7 +791,7 @@ class Scenarios(Factory):
         self.plan()
         self.factory()
         self.assertEqual((len(self.calls("accept")), self.calls("cross")), (1, []))
-        self.assertIn("The CI fixes came after that review", self.github["pr"]["body"])
+        self.assertIn("came after that review", self.github["pr"]["body"])
 
     def test_answers_in_comments_count(self):
         self.issues({"1": self.labelled()})
