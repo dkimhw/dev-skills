@@ -80,7 +80,9 @@ Each iteration, the script:
 4. starts a fresh agent for `code-review`, and returns findings to a builder;
 5. commits and records progress.
 
-At the end it runs `cross-review`, pushes, and opens or updates the draft PR. It never merges. Tickets close when the PR merges.
+At the end it merges in the base branch if that has moved, runs `cross-review`, pushes, and opens or updates the draft PR. It never merges the PR. Tickets close when the PR merges.
+
+**When the base branch moves.** It is merged in, never rebased, so nothing is force-pushed. The merge is first committed as git makes it, conflict markers included, and a builder works from there. That way its reviewers see only the resolution, not everything that came from the base branch. The commit is then replaced by the finished merge; an unfinished one is never pushed, and is undone if nobody can resolve it. A merge without conflicts only has to pass the checks. While waiting for CI this is repeated if GitHub reports a conflict, up to 3 times per run. Such a late merge is not cross-reviewed again, and the PR says so. A PR that starts to conflict after the run has ended is not noticed until the next run.
 
 Fixes for cross-review and CI findings do not count towards the total. They have their own limits: 2 rounds each, with 3 attempts per round.
 
