@@ -306,7 +306,7 @@ class Ralph:
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
                        "published as part of this. Merge them first, or rename that branch and its worktree")
-        self.clear_placeholders(self.work)  # left behind if a run was killed
+        self.clear_placeholders()  # left behind if a run was killed
         self.guard()
         current = self.state["current"]
         merging = ((current or {}).get("item") or {}).get("merge")
@@ -478,26 +478,39 @@ class Ralph:
                 return f"`{command}` failed:\n{output}"
         return None
 
-    def clear_placeholders(self, place):
-        """While a command runs, Claude's sandbox has an empty, read-only file at each path it keeps the command from making,
-        such as `.bashrc` and `.gitmodules`. They stay behind if it is killed then, and would pass for the builder's work."""
+    def empty_files(self):
+        """The empty, read-only files in the worktree that git does not know."""
+        found = []
         for options in ([], ["--ignored", "--directory"]):
-            for name in git("ls-files", "-z", "--others", "--exclude-standard", *options, cwd=place, raw=True).split("\0"):
-                path = Path(place, name)
+            for name in git("ls-files", "-z", "--others", "--exclude-standard", *options, cwd=self.work, raw=True).split("\0"):
                 try:
-                    info = path.lstat()
+                    info = Path(self.work, name).lstat()
                 except OSError:
                     continue
-                if name and stat.S_ISREG(info.st_mode) and not info.st_size and not info.st_mode & 0o333:
-                    path.unlink()
+                if stat.S_ISREG(info.st_mode) and not info.st_size and not info.st_mode & 0o333:
+                    found.append(name)
+        return found
+
+    def clear_placeholders(self):
+        """While a command runs, Claude's sandbox has an empty, read-only file at each path it keeps the command from making,
+        such as `.bashrc` and `.gitmodules`. They stay behind if it is killed then, and would pass for the builder's work."""
+        before = self.state.get("empty_before")
+        if before is not None:  # a Claude builder has run since it was noted
+            for name in set(self.empty_files()) - set(before):
+                (self.work / name).unlink()
+            self.state["empty_before"] = None
+            self.save()
 
     def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
-        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write."""
-        place = place or self.work
+        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write, if not the worktree."""
+        if place or self.builder != "claude":
+            return self.run_builder(prompt, log, schema, valid, place or self.work, readable)
+        self.state["empty_before"] = self.empty_files()
+        self.save()
         try:
-            return self.run_builder(prompt, log, schema, valid, place, readable)
+            return self.run_builder(prompt, log, schema, valid, self.work, readable)
         finally:
-            self.clear_placeholders(place)
+            self.clear_placeholders()
 
     def run_builder(self, prompt, log, schema, valid, place, readable):
         readable = [*self.readable, *readable]

@@ -67,9 +67,10 @@ def main():
                     os.kill(process, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
+            if not LINUX:  # only what stayed in the group can be found
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                os.killpg(0, signal.SIGKILL if gone else signal.SIGTERM)  # the first includes the guard
             if gone:
-                if not LINUX:
-                    os.killpg(0, signal.SIGKILL)  # the guard included
                 select.select([], [], [], 0.02)  # the closed pipe no longer makes the loop wait
     return 1 if code is None else code if code >= 0 else 128 - code
 

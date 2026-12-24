@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills/setup/scripts"))
 import containment  # noqa: E402
@@ -81,6 +82,37 @@ class Guard(unittest.TestCase):
         os.kill(left, signal.SIGKILL)
         with containment.only_one(path) as lock:
             self.assertIsNotNone(lock)
+
+    def detached(self, lock):
+        """Something in another session that has closed the lock file, as most programs do for what they start."""
+        code = "import subprocess, time; print(subprocess.Popen(['sleep', '60'], start_new_session=True, stdout=-3).pid, flush=True); time.sleep(60)"
+        process = containment.Guarded([sys.executable, "-c", code], (lock,), cwd=self.tmp, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.stdout.close)
+        left = int(process.stdout.readline())
+        self.addCleanup(lambda: alive(left) and os.kill(left, signal.SIGKILL))
+        os.kill(process.pid, signal.SIGKILL)
+        return process, left
+
+    def test_what_closed_the_lock_file_and_lost_its_guard_still_counts(self):
+        with containment.only_one(self.tmp / "lock") as lock:
+            process, left = self.detached(lock)
+            process.wait()
+        with containment.only_one(self.tmp / "lock", seconds=0.2) as lock:
+            self.assertIsNone(lock)
+        self.assertTrue(alive(left))
+
+    def test_stop_ends_what_lost_its_guard(self):
+        with containment.only_one(self.tmp / "lock") as lock:
+            process, left = self.detached(lock)
+            process.stop()
+            self.assertFalse(alive(left))
+
+    def test_stop_signals_no_group_once_the_guard_was_waited_for(self):
+        process = self.start("exit 0")
+        process.wait()
+        with mock.patch.object(containment.os, "killpg") as killpg:
+            process.stop()
+        killpg.assert_not_called()
 
 
 if __name__ == "__main__":

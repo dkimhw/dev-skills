@@ -364,15 +364,18 @@ class OneTicket(Ralph):
                 if how == "killed":
                     self.assertTrue(gone(self.start_and_kill("claude", **left)))
                     self.assertTrue((self.work / ".gitmodules").exists())
+                    (self.work / "theirs").touch(0o444)
+                    state = self.repo / ".git/dev-ralph/1/state.json"
+                    state.write_text(json.dumps({**json.loads(state.read_text()), "empty_before": ["theirs"]}))
                     self.plan([{"write": {"a.py": "x", "empty.py": ""}}])
                     self.ralph("--ticket", "2")
                 else:
                     self.config(limits={"noOutputMinutes": 0.03}, commit=True)
                     self.plan([{**left, "do": "hang"}, {"write": {"b.py": "x"}}])
-                    self.ralph("--ticket", "3")
+                    self.ralph("--ticket", "3", "--builder", "claude")
                 self.assertFalse(any((self.work / name).exists() for name in left["placeholders"]))
                 self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work).splitlines(),
-                                 ["a.py", "empty.py"] if how == "killed" else ["b.py"])
+                                 ["a.py", "empty.py", "theirs"] if how == "killed" else ["b.py"])
 
     def test_a_restart_waits_until_the_old_builder_is_gone(self):
         pids = self.start_and_kill("claude", freeze=True)  # so nothing stops the builder yet
