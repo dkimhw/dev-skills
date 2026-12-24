@@ -84,11 +84,13 @@ def main():
         if gone or code is not None:
             for process, parent in descendants().items():
                 end(process, parent)
-            if not LINUX:  # only what stayed in the group can be found
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                os.killpg(0, signal.SIGKILL if gone else signal.SIGTERM)  # the first includes the guard
+            if gone and not LINUX:  # only what stayed in the group can be found
+                os.killpg(0, signal.SIGKILL)  # the guard included
             if gone:
                 select.select([], [], [], 0.02)  # the closed pipe no longer makes the loop wait
+    if not LINUX:  # what the command left behind is not the guard's child there
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.killpg(0, signal.SIGTERM)
     return 1 if code is None else code if code >= 0 else 128 - code
 
 

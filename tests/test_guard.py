@@ -85,6 +85,23 @@ class Guard(unittest.TestCase):
         with containment.only_one(path) as lock:
             self.assertIsNotNone(lock)
 
+    def test_without_linux_the_group_is_stopped(self):
+        code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import guard; guard.LINUX = False; sys.exit(guard.main())"
+        for script, let_go, expected in (("sleep 60 & echo $!; exit 3", False, 3), ("sleep 60 & echo $!; wait", True, -signal.SIGKILL)):
+            with self.subTest(script):
+                theirs, ours = os.pipe()
+                process = subprocess.Popen([sys.executable, "-c", code, str(Path(guard.__file__).parent), str(theirs), "", "bash", "-c", script],
+                                           pass_fds=(theirs,), start_new_session=True, stdout=subprocess.PIPE, text=True)
+                self.addCleanup(process.stdout.close)
+                os.close(theirs)
+                left = int(process.stdout.readline())
+                if let_go:
+                    os.close(ours)
+                self.assertEqual(process.wait(20), expected)
+                self.assertTrue(gone([left]))
+                if not let_go:
+                    os.close(ours)
+
     def test_an_id_that_went_to_another_process_is_not_killed(self):
         other = subprocess.Popen(["sleep", "60"])
         self.addCleanup(other.wait)

@@ -356,7 +356,8 @@ class OneTicket(Ralph):
                 self.assertTrue(gone(pids))
 
     def test_what_the_sandbox_leaves_when_killed_is_not_the_builders_work(self):
-        (self.repo / ".git/info/exclude").write_text(".idea\n")
+        (self.repo / ".git/info/exclude").write_text(".idea\ntheirs\n")
+        self.config(worktree={"setup": "touch theirs; chmod 444 theirs"}, commit=True)
         left = {"write": {}, "placeholders": [".gitmodules", ".bashrc", ".idea"]}
         for how in ("killed", "timed out"):
             with self.subTest(how):
@@ -364,9 +365,6 @@ class OneTicket(Ralph):
                 if how == "killed":
                     self.assertTrue(gone(self.start_and_kill("claude", **left)))
                     self.assertTrue((self.work / ".gitmodules").exists())
-                    (self.work / "theirs").touch(0o444)
-                    state = self.repo / ".git/dev-ralph/1/state.json"
-                    state.write_text(json.dumps({**json.loads(state.read_text()), "empty_before": ["theirs"]}))
                     self.plan([{"write": {"a.py": "x", "empty.py": ""}}])
                     self.ralph("--ticket", "2")
                 else:
@@ -374,8 +372,9 @@ class OneTicket(Ralph):
                     self.plan([{**left, "do": "hang"}, {"write": {"b.py": "x"}}])
                     self.ralph("--ticket", "3", "--builder", "claude")
                 self.assertFalse(any((self.work / name).exists() for name in left["placeholders"]))
+                self.assertTrue((self.work / "theirs").exists())  # it was there before the builder
                 self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work).splitlines(),
-                                 ["a.py", "empty.py", "theirs"] if how == "killed" else ["b.py"])
+                                 ["a.py", "empty.py"] if how == "killed" else ["b.py"])
 
     def test_a_restart_waits_until_the_old_builder_is_gone(self):
         pids = self.start_and_kill("claude", freeze=True)  # so nothing stops the builder yet
