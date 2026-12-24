@@ -4,11 +4,17 @@ Inside: the work folder is writable (unless read-only is asked for), and the sys
 data are readable. The home folder and /run, where credentials and their sockets live, are hidden, and
 there is no network.
 """
+import contextlib
+import errno
+import fcntl
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 HIDDEN = ["/run"]
@@ -23,6 +29,102 @@ def clean_env(cli=None):
     """Only what programs need to run, plus the CLI's own login: no GitHub, cloud or registry tokens."""
     wanted = KEEP | (NETWORK | LOGIN[cli] if cli else set())
     return {k: v for k, v in os.environ.items() if k in wanted or k.upper() in wanted & NETWORK or k.startswith("LC_")}
+
+
+MARK = "DEV_RUN_LOCK"
+
+
+def marked(lock):
+    """The processes that were started while holding this lock file, found by what is in their environment. This also finds
+    one that closed the file and lost its guard."""
+    entry, found = f"{MARK}={lock}".encode(), []
+    for folder in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):  # it ended, or belongs to someone else
+            if entry in (folder / "environ").read_bytes().split(b"\0"):
+                found.append(int(folder.name))
+    return found
+
+
+def end_marked(lock, seconds=10):
+    end = time.monotonic() + seconds
+    while (left := marked(lock)) and time.monotonic() < end:
+        for pid in left:
+            with contextlib.suppress(OSError):
+                process = os.pidfd_open(pid)
+                try:
+                    if pid in marked(lock):  # the id still belongs to it, and from here on cannot change hands
+                        signal.pidfd_send_signal(process, signal.SIGKILL)
+                finally:
+                    os.close(process)
+        time.sleep(0.02)
+
+
+class Guarded(subprocess.Popen):
+    """A command that is stopped with everything it started when this process ends, however it ends. Its group holds only
+    that. It ends once nothing it started is left. `hold` are open files it keeps open as well, such as a lock."""
+
+    def __init__(self, command, hold=(), **options):
+        env = dict(os.environ if options.get("env") is None else options["env"])
+        if not shutil.which(command[0], path=env.get("PATH")):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command[0])
+        self.lock = os.readlink(f"/proc/self/fd/{hold[0]}") if hold and sys.platform == "linux" else None
+        if self.lock:
+            env[MARK] = self.lock
+        theirs, ours = os.pipe()
+        self.pipe = [ours]
+        try:
+            super().__init__([sys.executable, "-I", "-S", str(Path(__file__).with_name("guard.py")), str(theirs), ",".join(map(str, hold)),
+                              *command], pass_fds=(theirs, *hold), start_new_session=True, **{**options, "env": env})
+        except BaseException:
+            self.let_go()
+            raise
+        finally:
+            os.close(theirs)
+
+    def let_go(self):
+        """Have it stopped, without waiting for that."""
+        with contextlib.suppress(IndexError):
+            os.close(self.pipe.pop())
+
+    def stop(self):
+        self.let_go()
+        try:
+            self.wait(10)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.pid, signal.SIGKILL)  # not after it was waited for, when the id may belong to something else
+            self.wait()
+        if self.returncode < 0 and self.lock:  # the guard was killed, so it stopped nothing
+            end_marked(self.lock)
+
+
+def run_guarded(command, cwd, hold=()):
+    process = Guarded(command, hold, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = process.communicate()
+    finally:
+        process.stop()
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+
+@contextlib.contextmanager
+def only_one(path, seconds=5):
+    """Take the lock in `path` and give its open file, or None if something still has it after `seconds`. Commands that
+    were given the file count as having it too, so after a `kill -9` it is free only when they are gone."""
+    file = os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        end = time.monotonic() + seconds
+        while True:
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not marked(os.path.realpath(path)):
+                    break
+            if time.monotonic() > end:
+                yield None
+                return
+            time.sleep(0.05)
+        yield file
+    finally:
+        os.close(file)
 
 
 def git_folder(root):

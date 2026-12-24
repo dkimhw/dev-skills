@@ -96,6 +96,8 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 | One iteration | 60 minutes |
 | Total iterations | 2 x tickets, and at least 3 |
 
+**Ending with ralph.** Each agent, check and review runs under `skills/setup/scripts/guard.py`, which stops it and everything it started when the program that asked for it is gone, however that ended. They also hold the run's lock, so after a `kill -9` a new run cannot start until the last of them is gone. What closed the lock file is still found, by a variable in its environment.
+
 **Containment.** Agents run in the CLI's OS sandbox with no network, no GitHub credentials and no view of the home folder. The repo's checks and package installs run agent-written or third-party code, so the script contains those too, with `bwrap`. Only installs and the worktree setup get network access. Installs cannot see `.env` files; the setup can read the main checkout, because it may have to copy them. `ralph` refuses to start if a sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
 
 **Files only a person may change.** A ticket that touches `.github/`, `docs/agents/` or `.gitmodules` is handed over, because those could run code with the repo's secrets or change the rules of the run.
@@ -150,6 +152,7 @@ It is a dispatcher. It runs `ralph` in its own process, with a few parts replace
 
 - **Codex's sandbox fails on a fresh Ubuntu 24.04**, and every shell command in a non-interactive run fails with it (`bwrap: loopback: Failed RTM_NEWADDR`). Ubuntu denies all capabilities inside unprivileged user namespaces. Fixed here on 2026-12-22 with `skills/setup/scripts/ubuntu_sandbox.sh`. Where it is not fixed, a Codex reviewer sees only the diff, and the report says so. By default both CLIs let commands read the home folder; `containment.py` closes that for unattended agents, Codex reviewers and the sandbox check.
 - **Claude Code's sandbox does not work with the profile that fixes Codex's.** It creates a second namespace inside the first, which Ubuntu's strict profile blocks. Claude Code's docs give a looser profile for `bwrap`. `ubuntu_sandbox.sh claude` installs that one, and the owner chose it for this machine on 2026-12-22. It lets any program get around Ubuntu's restriction through `bwrap`. `ralph` picks the first CLI whose sandbox passes.
+- **Claude Code's sandbox leaves empty files behind when it is killed.** While a command runs, it puts an empty, read-only file at paths such as `.bashrc` and `.gitmodules`. `ralph` removes the ones that were not there before a Claude builder started, because it would otherwise blame the builder for them.
 - **No network in the sandbox** means checks that need one, or a database outside the worktree, fail under `ralph`. New packages are installed by the script between iterations with the repo's own command, or the ticket goes to `ready-for-human`.
 - **Built-in worktree commands**: Claude Code's are redirected to our location by a hook in the plugin. Codex's CLI has no documented setting for it, so start Codex inside a worktree made by our script.
 - **Worktrees sit outside the session's folder**, so either CLI may refuse to edit them until given access. Unattended runs must start the agent inside the worktree.

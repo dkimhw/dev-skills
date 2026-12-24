@@ -8,12 +8,12 @@ This script owns git and GitHub. Agents only edit files. Exit codes: 0 every tic
 needs a person, 2 finished with something for a person, 1 stopped early, 130 interrupted.
 """
 import argparse
-import fcntl
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,11 +96,11 @@ def git(*args, cwd, check=True, raw=False):
     return result.stdout if raw else result.stdout.strip()
 
 
-def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None):
-    """Run in its own process group. Stop it after `silent` seconds without output or `limit` seconds in all."""
+def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=()):
+    """Run it, holding the open files in `hold`. Stop it after `silent` seconds without output or `limit` seconds in all."""
     try:
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
+        process = containment.Guarded(command, hold, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
     except OSError as error:
         return 127, "", str(error)
     began = last = time.monotonic()
@@ -134,11 +134,7 @@ def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None):
                 raise TimedOut(f"it was stopped after {silent / 60:g} minutes without output")
             time.sleep(0.05)
     finally:
-        try:  # also whatever it left running
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
+        process.stop()  # also whatever it left running
     for thread in readers:
         thread.join(5)
     out, err = (b"".join(chunks[s]).decode(errors="replace") for s in (process.stdout, process.stderr))
@@ -222,6 +218,7 @@ class Ralph:
         self.load()
         self.iterations, self.handed, self.coming, self.tried = 0, set(), [], set()
         self.deadline = float("inf")
+        self.lock = ()  # the open lock file, which everything that works in the worktree holds too
 
     # The factory changes these five. See skills/factory/scripts/build.py.
 
@@ -309,6 +306,7 @@ class Ralph:
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
                        "published as part of this. Merge them first, or rename that branch and its worktree")
+        self.clear_placeholders()  # left behind if a run was killed
         self.guard()
         current = self.state["current"]
         merging = ((current or {}).get("item") or {}).get("merge")
@@ -467,7 +465,7 @@ class Ralph:
             argv = containment.bwrap(command, self.work, [*self.readable, *readable], network, masked)
         try:
             code, out, err = watch(argv, self.work, {**containment.clean_env(), **dict(env)},
-                                   limit=limit or self.limits["iterationMinutes"] * 60)
+                                   limit=limit or self.limits["iterationMinutes"] * 60, hold=self.lock)
         except TimedOut as error:
             return False, str(error)
         return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
@@ -480,11 +478,44 @@ class Ralph:
                 return f"`{command}` failed:\n{output}"
         return None
 
+    def empty_files(self):
+        """The empty, read-only files in the worktree that git does not know."""
+        found = []
+        for options in ([], ["--ignored", "--directory"]):
+            for name in git("ls-files", "-z", "--others", "--exclude-standard", *options, cwd=self.work, raw=True).split("\0"):
+                try:
+                    info = Path(self.work, name).lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and not info.st_size and not info.st_mode & 0o333:
+                    found.append(name)
+        return found
+
+    def clear_placeholders(self):
+        """While a command runs, Claude's sandbox has an empty, read-only file at each path it keeps the command from making,
+        such as `.bashrc` and `.gitmodules`. They stay behind if it is killed then, and would pass for the builder's work."""
+        before = self.state.get("empty_before")
+        if before is not None:  # a Claude builder has run since it was noted
+            for name in set(self.empty_files()) - set(before):
+                (self.work / name).unlink()
+            self.state["empty_before"] = None
+            self.save()
+
     def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
-        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write."""
-        place, readable = place or self.work, [*self.readable, *readable]
+        """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write, if not the worktree."""
+        if place or self.builder != "claude":
+            return self.run_builder(prompt, log, schema, valid, place or self.work, readable)
+        self.state["empty_before"] = self.empty_files()
+        self.save()
+        try:
+            return self.run_builder(prompt, log, schema, valid, self.work, readable)
+        finally:
+            self.clear_placeholders()
+
+    def run_builder(self, prompt, log, schema, valid, place, readable):
+        readable = [*self.readable, *readable]
         model = self.args.model or ("opus" if self.builder == "claude" else None)
-        limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left()}
+        limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left(), "hold": self.lock}
         choice = ["--model", model] if model else []
         env = containment.clean_env(self.builder)
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, open(log, "wb") as output:
@@ -1125,8 +1156,8 @@ class Ralph:
         return git("diff", "--name-only", "-z", start, "HEAD", cwd=self.work).split("\0")
 
     def call_cross_review(self, *args):
-        result = subprocess.run([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject",
-                                 f"ralph-{self.id}"], cwd=self.work, capture_output=True, text=True)
+        result = containment.run_guarded([sys.executable, str(SKILLS / "cross-review/scripts/cross_review.py"), *args, "--subject",
+                                          f"ralph-{self.id}"], self.work, self.lock)
         try:
             return json.loads(result.stdout)
         except ValueError:
@@ -1476,11 +1507,10 @@ class Ralph:
 
     def run_alone(self):
         """`run`, unless another process is working on this spec."""
-        with open(self.folder / "lock", "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Stop("another run is working on this spec")
+        with containment.only_one(self.folder / "lock") as lock:
+            if lock is None:
+                raise Stop("another run is working on this spec, or what a killed run started has not stopped yet")
+            self.lock = (lock,)
             self.load()  # again, now that no other run can change it
             try:
                 return self.run()
