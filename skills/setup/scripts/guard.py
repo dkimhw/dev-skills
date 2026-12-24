@@ -19,19 +19,39 @@ DIE_WITH_PARENT, ADOPT = 1, 36  # PR_SET_PDEATHSIG and PR_SET_CHILD_SUBREAPER
 LINUX = sys.platform == "linux"
 
 
+def parent_of(process):
+    return int(Path(f"/proc/{process}/stat").read_bytes().rsplit(b")", 1)[1].split()[1])
+
+
 def descendants():
-    """Found through their parents, so an id that now belongs to an unrelated process is never among them."""
+    """The processes that come from the guard, each with its parent."""
     parents = {}
     for entry in Path("/proc").iterdir() if LINUX else ():
         if entry.name.isdigit():
             try:
-                parents[int(entry.name)] = int((entry / "stat").read_bytes().rsplit(b")", 1)[1].split()[1])
+                parents[int(entry.name)] = parent_of(entry.name)
             except OSError:
                 continue  # it has just ended
     found = {os.getpid()}
     while more := {child for child, parent in parents.items() if parent in found} - found:
         found |= more
-    return found - {os.getpid()}
+    return {process: parents[process] for process in found if process != os.getpid()}
+
+
+def end(process, parent):
+    """Kill it, unless it has ended and its id went to another process since it was found. One whose parent changed is
+    found again in the next round."""
+    try:
+        handle = os.pidfd_open(process)
+    except OSError:
+        return
+    try:
+        if parent_of(process) == parent:  # the handle stays with the process that was just looked at
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+    except OSError:
+        pass  # it has ended, or belongs to someone else
+    finally:
+        os.close(handle)
 
 
 def main():
@@ -62,11 +82,8 @@ def main():
         except ChildProcessError:  # nothing is left
             break
         if gone or code is not None:
-            for process in descendants():
-                try:
-                    os.kill(process, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            for process, parent in descendants().items():
+                end(process, parent)
             if not LINUX:  # only what stayed in the group can be found
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 os.killpg(0, signal.SIGKILL if gone else signal.SIGTERM)  # the first includes the guard

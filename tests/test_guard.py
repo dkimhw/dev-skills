@@ -4,12 +4,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills/setup/scripts"))
 import containment  # noqa: E402
+import guard  # noqa: E402
 from tests.test_ralph import alive, gone  # noqa: E402
 
 LEAVE = "setsid sleep 60 >/dev/null 2>&1 </dev/null & echo $!; "
@@ -82,6 +84,16 @@ class Guard(unittest.TestCase):
         os.kill(left, signal.SIGKILL)
         with containment.only_one(path) as lock:
             self.assertIsNotNone(lock)
+
+    def test_an_id_that_went_to_another_process_is_not_killed(self):
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        guard.end(other.pid, os.getpid() + 1)  # found when it was a child of something else
+        time.sleep(0.1)
+        self.assertIsNone(other.poll())
+        guard.end(other.pid, os.getpid())
+        self.assertEqual(other.wait(10), -signal.SIGKILL)
 
     def detached(self, lock):
         """Something in another session that has closed the lock file, as most programs do for what they start."""
