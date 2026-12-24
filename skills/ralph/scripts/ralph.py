@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
 CONFIG = "docs/agents/factory.json"
+PROGRESS = ".ralph-progress.md"  # the builder's note to the next one, named in build.md
 LIMITS = {"attemptsPerTicket": 3, "ciFixRounds": 2, "noOutputMinutes": 10, "iterationMinutes": 60, "iterationsPerTicket": 2}
 POLL = float(os.environ.get("DEV_RALPH_POLL", 20))  # seconds between looks at CI
 MAX_INSTALLS = 3
@@ -171,6 +173,32 @@ def latest_checks(rollup):
                 "pass" if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "fail"
         found[check.get("workflowName"), name] = {"name": name, "bucket": bucket, "link": link}
     return list(found.values())
+
+
+def context_use(log):
+    """The largest context the agent reached, and its model's limit, in tokens. None where the log does not say: Codex
+    does not report it, and Claude gives the limit only at the end."""
+    largest = window = None
+    with open(log, errors="replace") as lines:
+        for line in lines:
+            try:
+                event = json.loads(line)
+                if event["type"] == "assistant" and not event.get("parent_tool_use_id"):
+                    used = event["message"]["usage"]
+                    largest = max(largest or 0, sum(used.get(k) or 0 for k in (
+                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+                elif event["type"] == "result":
+                    window = max(event["modelUsage"].values(), key=lambda m: m.get("outputTokens", 0)).get("contextWindow")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return largest, window
+
+
+def size_of(run):
+    """One builder run in words."""
+    context = "context unknown" if run["context"] is None else f"context {run['context']:,}" + (
+        f" of {run['window']:,}" if run["window"] else "") + " tokens"
+    return f"{run['minutes']} min, {context}, " + ("changed lines unknown" if run["lines"] is None else f"{run['lines']:,} changed lines so far")
 
 
 def describe(findings):
@@ -346,6 +374,29 @@ class Ralph:
             raise HandOver(f"The change would commit {', '.join(secret)}, which may hold credentials.")
         return any(changed)
 
+    def changed_lines(self):
+        """Lines added and removed since the last commit, without lockfiles. None if it cannot be told."""
+        try:
+            self.guard()
+        except Stop:
+            return None
+        git("add", "-A", cwd=self.work)
+        rows = [row.split("\t", 2) for row in git("diff", "--cached", "--numstat", "--no-renames", "-z", cwd=self.work).split("\0") if row]
+        git("reset", "-q", cwd=self.work)
+        return sum(int(n) for added, removed, name in rows if Path(name).name not in LOCKFILES
+                   for n in (added, removed) if n.isdigit())
+
+    def take_progress(self, current):
+        """Move the builder's note out of the worktree, so that it is never checked, reviewed or committed."""
+        path = self.work / PROGRESS
+        if path.is_file() and not path.is_symlink():
+            with open(path, errors="replace") as file:
+                current["progress"] = file.read(6000).strip() or current.get("progress", "")
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
     def drop_unstaged(self):
         """Remove what the checks left behind, so only what the builder made is reviewed and committed."""
         git("checkout-index", "--all", "--force", cwd=self.work)
@@ -504,6 +555,8 @@ class Ralph:
         if self.dirty():
             text += ("\n\nAn earlier agent worked on this, and its uncommitted changes are in the worktree. "
                      "Read them first, then keep, change or remove them as needed.")
+        if current.get("progress"):
+            text += cross_review.fenced("The progress note an earlier agent left. Check it against the files", current["progress"])
         if current["feedback"]:
             text += cross_review.fenced("What happened last time", current["feedback"])
         if findings := [f for f in current["ledger"]["findings"] if f["state"] == "open"]:
@@ -586,12 +639,19 @@ class Ralph:
             say(f"  Attempt {current['attempts']} with {self.builder}")
             start = self.head()
             log = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-{self.iterations}.log"
+            self.take_progress(current)  # left behind if this script was killed
+            began = time.monotonic()
             try:
                 outcome = self.ask_builder(self.prompt(item, current), log)
+                self.take_progress(current)
+                self.record_run(current, log, began)
             except TimedOut as error:
+                self.take_progress(current)
+                self.record_run(current, log, began)
                 failed(f"The agent did not finish: {error}.")
                 continue
             except KeyboardInterrupt:
+                self.take_progress(current)
                 current["attempts"] -= 1
                 raise
             if outcome is None:  # the CLI's fault, not the ticket's
@@ -652,6 +712,14 @@ class Ralph:
                     finding.update(state="unresolved", note=f"still open after {allowed} attempts")
             return True
 
+    def record_run(self, current, log, began):
+        """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
+        context, window = context_use(log)
+        run = {"minutes": round((time.monotonic() - began) / 60), "context": context, "window": window, "lines": self.changed_lines()}
+        current.setdefault("runs", []).append(run)
+        self.save()
+        say(f"  {size_of(run)}")
+
     def commit(self, subject, current, trailers=()):
         body = plain(current["summary"])
         footer = "\n".join([*trailers, *([f"Dependencies: {', '.join(current['packages'])}"] if current["packages"] else [])])
@@ -660,7 +728,8 @@ class Ralph:
     def keep(self, current, **extra):
         """What the pull request needs to know once the work is no longer current."""
         return {"summary": current["summary"], "notes": current["notes"], "packages": current["packages"],
-                "attempts": current["attempts"], "findings": current["ledger"]["findings"], **extra}
+                "attempts": current["attempts"], "findings": current["ledger"]["findings"],
+                "runs": current.get("runs", []), **extra}
 
     def close_current(self):
         self.state["current"] = None
@@ -683,6 +752,8 @@ class Ralph:
             text = f"Ralph stopped on this ticket.\n\n{plain(str(reason))}"
             if current["history"]:
                 text += "\n\nWhat was tried:\n" + "\n".join(f"{n}. {plain(h)}" for n, h in enumerate(current["history"], 1))
+            if current.get("progress"):
+                text += f"\n\nThe builder's last progress note:\n\n{plain(current['progress'])}"
             text += f"\n\nThe unfinished work is on the local branch `{branch}`." if branch else ""
             text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
             self.handed.add(ticket["id"])
@@ -1127,10 +1198,16 @@ class Ralph:
 
     def show(self):
         state = self.state
+        def runs(work):
+            for count, run in enumerate(work.get("runs", []), 1):
+                print(f"  Run {count}: {size_of(run)}")
+
         for number, ticket in state["tickets"].items():
             print(f"{self.tracker.ref(number)} {ticket['title']}: {ticket['outcome']}, {ticket['attempts']} attempt(s)")
+            runs(ticket)
         if current := state["current"]:
             print(f"In progress: {current['id']}, {current['attempts']} attempt(s)")
+            runs(current)
         if state["finish"].get("url"):
             print(f"{state['finish']['url']} (CI: {state['finish'].get('ci', 'unknown')})")
         print(f"Logs: {self.folder}")
