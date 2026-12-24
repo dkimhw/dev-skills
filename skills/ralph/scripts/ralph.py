@@ -285,6 +285,8 @@ class Ralph:
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
+        if git("ls-files", "--", PROGRESS, cwd=self.work):
+            raise Stop(f"this repo has a {PROGRESS} of its own, a name ralph uses for its builders' notes. Rename it")
         ours, foreign = self.commits()
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
@@ -628,6 +630,7 @@ class Ralph:
             say(f"  {why.splitlines()[0]}")
 
         while True:
+            self.take_progress(current)  # left behind if this script was killed
             if current["attempts"] >= allowed:
                 raise HandOver(f"It did not succeed in {allowed} attempts. The last problem:\n\n{tail(current['feedback'], 1500)}")
             if limit and self.iterations >= limit:
@@ -639,7 +642,6 @@ class Ralph:
             say(f"  Attempt {current['attempts']} with {self.builder}")
             start = self.head()
             log = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-{self.iterations}.log"
-            self.take_progress(current)  # left behind if this script was killed
             began = time.monotonic()
             try:
                 outcome = self.ask_builder(self.prompt(item, current), log)
@@ -752,12 +754,11 @@ class Ralph:
             text = f"Ralph stopped on this ticket.\n\n{plain(str(reason))}"
             if current["history"]:
                 text += "\n\nWhat was tried:\n" + "\n".join(f"{n}. {plain(h)}" for n, h in enumerate(current["history"], 1))
-            if current.get("progress"):
-                text += f"\n\nThe builder's last progress note:\n\n{plain(current['progress'])}"
             text += f"\n\nThe unfinished work is on the local branch `{branch}`." if branch else ""
             text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
             self.handed.add(ticket["id"])
-            self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason))
+            self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason),
+                                                              progress=current.get("progress", ""))
             self.state["handover"] = {"ticket": ticket["id"], "text": text}
             self.close_current()
             self.deliver()
@@ -1205,6 +1206,11 @@ class Ralph:
         for number, ticket in state["tickets"].items():
             print(f"{self.tracker.ref(number)} {ticket['title']}: {ticket['outcome']}, {ticket['attempts']} attempt(s)")
             runs(ticket)
+            if ticket.get("progress"):  # not in the ticket's comment, because reviewers read those
+                print("  The builder's last progress note:\n" + "\n".join(f"    {line}" for line in ticket["progress"].splitlines()))
+        for fix in state["finish"].get("fixes", []):
+            print(f"{fix['title']}: {fix['attempts']} attempt(s)")
+            runs(fix)
         if current := state["current"]:
             print(f"In progress: {current['id']}, {current['attempts']} attempt(s)")
             runs(current)

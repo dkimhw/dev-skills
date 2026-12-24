@@ -184,6 +184,9 @@ class Ralph(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def status(self):
+        return subprocess.run([sys.executable, str(SCRIPT), "status", "1"], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout
+
     def lines(self, name):
         path = self.fake / name
         # A line without its end is still being written.
@@ -282,11 +285,33 @@ class OneTicket(Ralph):
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work).splitlines(), ["a.py", "b.py"])
         self.assertFalse((self.work / ".ralph-progress.md").exists())
 
-    def test_a_note_is_in_the_handover_and_not_on_the_unfinished_branch(self):
+    def test_a_note_on_a_handed_over_ticket_is_only_in_status(self):
         self.plan([{"write": {"a.py": "x", ".ralph-progress.md": "WRITER LEFT for @someone"}, "outcome": {"status": "needs_human", "question": "Which?"}}])
         self.ralph("--ticket", "2", code=2)
-        self.assertIn("WRITER LEFT for @\u200bsomeone", self.github["issues"]["2"]["said"][0])
+        self.assertNotIn("WRITER LEFT", self.github["issues"]["2"]["said"][0])  # reviewers read comments
+        self.assertIn("WRITER LEFT", self.status())
         self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+
+    def test_a_note_left_when_ralph_was_killed_on_the_last_attempt(self):
+        self.config(limits={"attemptsPerTicket": 1}, commit=True)
+        self.plan([{"write": {"a.py": "x", ".ralph-progress.md": "WRITER LEFT"}, "do": "hang"}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--ticket", "2", "--builder", "codex"], cwd=self.repo,
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while not (self.work / ".ralph-progress.md").exists():
+            time.sleep(0.05)
+        running.kill()
+        running.wait()
+        self.ralph("--ticket", "2", code=2)
+        self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+        self.assertIn("WRITER LEFT", self.status())
+
+    def test_a_repo_with_a_file_of_that_name_keeps_it(self):
+        (self.repo / ".ralph-progress.md").write_text("theirs")
+        self.git("add", "-A")
+        self.config(commit=True)
+        self.assertIn("of its own", self.ralph("--ticket", "2", code=1))
+        self.assertEqual(self.lines("log"), [])
+        self.assertEqual((self.work / ".ralph-progress.md").read_text(), "theirs")
 
     def test_a_planted_note_is_not_followed(self):
         secret = self.tmp / "secret"
@@ -302,7 +327,7 @@ class OneTicket(Ralph):
         self.plan([{"write": {"a.py": "x\ny\n", "uv.lock": "1\n" * 50}, "context": [5000, 189000, 40000]}, {}])
         self.ralph("--ticket", "2", "--builder", "claude")
         self.ralph("--ticket", "3")
-        shown = subprocess.run([sys.executable, str(SCRIPT), "status", "1"], cwd=self.repo, env=self.env, capture_output=True, text=True).stdout
+        shown = self.status()
         self.assertIn("Run 1: 0 min, context 189,000 of 1,000,000 tokens, 2 changed lines so far", shown)
         self.assertIn("Run 1: 0 min, context unknown", shown)
 
@@ -604,6 +629,7 @@ class Finishing(Ralph):
         self.assertIn("The builder rejected: three Evidence: tested", body)
         self.assertIn("tiny", body)
         self.assertIn("2 round(s)", body)
+        self.assertRegex(self.status(), r"Address cross-review findings, round 1: 1 attempt\(s\)\n  Run 1: 0 min")
 
     def test_later_tickets_are_known_to_the_builder_and_the_reviewers(self):
         self.issues({"2": {"title": "First"}, "3": {"title": "SECOND", "blockers": [2]}, "4": {"title": "STUCK", "labels": ["ready-for-human"]},

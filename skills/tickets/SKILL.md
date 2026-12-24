@@ -16,7 +16,7 @@ Cut **vertical slices**. Each ticket goes through every layer it needs, however 
 Each ticket must:
 
 - be testable on its own, at a seam the spec names;
-- fit in one fresh agent session, which usually means under about 1,000 changed lines;
+- fit in one fresh agent session, which usually means under about 1,000 changed lines (an estimate; `ralph.py status` shows what real runs used);
 - stand alone: a builder who reads only the ticket and the spec has nothing left to decide.
 
 Put any refactoring that makes the rest easier first. Link a ticket as blocked only by tickets it cannot start without.
