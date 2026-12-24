@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
 CONFIG = "docs/agents/factory.json"
+PROGRESS = ".ralph-progress.md"  # the builder's note to the next one, named in build.md
 LIMITS = {"attemptsPerTicket": 3, "ciFixRounds": 2, "noOutputMinutes": 10, "iterationMinutes": 60, "iterationsPerTicket": 2}
 POLL = float(os.environ.get("DEV_RALPH_POLL", 20))  # seconds between looks at CI
 MAX_INSTALLS = 3
@@ -173,6 +175,34 @@ def latest_checks(rollup):
     return list(found.values())
 
 
+def context_use(log):
+    """The largest context the agent reached, and its model's limit, in tokens. None where the log does not say: Codex
+    does not report it, and Claude gives the limit only at the end."""
+    largest = window = None
+    with open(log, errors="replace") as lines:
+        for line in lines:
+            try:
+                event = json.loads(line)
+                if event["type"] == "assistant" and not event.get("parent_tool_use_id"):
+                    used = event["message"]["usage"]
+                    largest = max(largest or 0, sum(used.get(k) or 0 for k in (
+                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+                elif event["type"] == "result":
+                    window = max(event["modelUsage"].values(), key=lambda m: m.get("outputTokens", 0)).get("contextWindow")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return largest, window
+
+
+def size_of(run):
+    """One builder run in words."""
+    if run["minutes"] is None:
+        return "cut off with ralph itself, so nothing was measured"
+    context = "context unknown" if run["context"] is None else f"context {run['context']:,}" + (
+        f" of {run['window']:,}" if run["window"] else "") + " tokens"
+    return f"{run['minutes']} min, {context}, " + ("changed lines unknown" if run["lines"] is None else f"{run['lines']:,} changed lines so far")
+
+
 def describe(findings):
     return "\n\n".join(f"{f['id']} ({f['severity']}) {f['location']}\n{f['problem']}\n{f['consequence']}\n"
                        f"Evidence: {f['evidence']}" for f in findings)
@@ -264,6 +294,9 @@ class Ralph:
         self.guard()
         self.set_up()
         current = self.state["current"]
+        # Without unfinished work there is no note of ours, so whatever is there, ignored files included, is theirs.
+        if git("ls-files", "--", PROGRESS, cwd=self.work) or (not current and os.path.lexists(self.work / PROGRESS)):
+            raise Stop(f"{self.work} has a {PROGRESS} that ralph did not make. Ralph uses that name for its builders' notes, so rename yours")
         if self.dirty() and not current:
             raise Stop(f"{self.work} has changes that ralph did not make. Commit or remove them")
         if not current and not self.done():
@@ -346,6 +379,30 @@ class Ralph:
             raise HandOver(f"The change would commit {', '.join(secret)}, which may hold credentials.")
         return any(changed)
 
+    def changed_lines(self):
+        """Lines added and removed since the last commit, without lockfiles. None if it cannot be told."""
+        try:
+            self.guard()
+        except Stop:
+            return None
+        git("add", "-A", cwd=self.work)
+        rows = [row.split("\t", 2) for row in git("diff", "--cached", "--numstat", "--no-renames", "-z", cwd=self.work).split("\0") if row]
+        git("reset", "-q", cwd=self.work)
+        return sum(int(n) for added, removed, name in rows if Path(name).name not in LOCKFILES
+                   for n in (added, removed) if n.isdigit())
+
+    def take_progress(self, current):
+        """Move the builder's note out of the worktree, so that it is never checked, reviewed or committed."""
+        path = self.work / PROGRESS
+        if path.is_file() and not path.is_symlink():
+            with open(path, errors="replace") as file:
+                current["progress"] = file.read(6000).strip() or current.get("progress", "")
+            self.save()  # before the file goes, or a kill in between would lose it
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
     def drop_unstaged(self):
         """Remove what the checks left behind, so only what the builder made is reviewed and committed."""
         git("checkout-index", "--all", "--force", cwd=self.work)
@@ -353,6 +410,7 @@ class Ralph:
 
     def set_aside(self, name):
         """Move unfinished work to a branch of its own, and return the branch."""
+        self.take_progress(self.state["current"] or {})
         self.guard()
         git("add", "-A", cwd=self.work)
         branch = None
@@ -504,6 +562,8 @@ class Ralph:
         if self.dirty():
             text += ("\n\nAn earlier agent worked on this, and its uncommitted changes are in the worktree. "
                      "Read them first, then keep, change or remove them as needed.")
+        if current.get("progress"):
+            text += cross_review.fenced("The progress note an earlier agent left. Check it against the files", current["progress"])
         if current["feedback"]:
             text += cross_review.fenced("What happened last time", current["feedback"])
         if findings := [f for f in current["ledger"]["findings"] if f["state"] == "open"]:
@@ -575,6 +635,7 @@ class Ralph:
             say(f"  {why.splitlines()[0]}")
 
         while True:
+            self.take_progress(current)  # left behind if this script was killed
             if current["attempts"] >= allowed:
                 raise HandOver(f"It did not succeed in {allowed} attempts. The last problem:\n\n{tail(current['feedback'], 1500)}")
             if limit and self.iterations >= limit:
@@ -582,17 +643,25 @@ class Ralph:
             self.iterations += 1
             self.deadline = time.monotonic() + self.limits["iterationMinutes"] * 60
             current["attempts"] += 1
+            current.setdefault("runs", []).append(dict.fromkeys(("minutes", "context", "window", "lines")))  # until it ends
             self.save()
             say(f"  Attempt {current['attempts']} with {self.builder}")
             start = self.head()
             log = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-{self.iterations}.log"
+            began = time.monotonic()
             try:
                 outcome = self.ask_builder(self.prompt(item, current), log)
+                self.take_progress(current)
+                self.record_run(current, log, began)
             except TimedOut as error:
+                self.take_progress(current)
+                self.record_run(current, log, began)
                 failed(f"The agent did not finish: {error}.")
                 continue
             except KeyboardInterrupt:
+                self.take_progress(current)
                 current["attempts"] -= 1
+                current["runs"].pop()
                 raise
             if outcome is None:  # the CLI's fault, not the ticket's
                 current["attempts"] -= 1
@@ -652,6 +721,14 @@ class Ralph:
                     finding.update(state="unresolved", note=f"still open after {allowed} attempts")
             return True
 
+    def record_run(self, current, log, began):
+        """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
+        context, window = context_use(log) if self.builder == "claude" else (None, None)
+        run = {"minutes": round((time.monotonic() - began) / 60), "context": context, "window": window, "lines": self.changed_lines()}
+        current["runs"][-1] = run
+        self.save()
+        say(f"  {size_of(run)}")
+
     def commit(self, subject, current, trailers=()):
         body = plain(current["summary"])
         footer = "\n".join([*trailers, *([f"Dependencies: {', '.join(current['packages'])}"] if current["packages"] else [])])
@@ -660,7 +737,8 @@ class Ralph:
     def keep(self, current, **extra):
         """What the pull request needs to know once the work is no longer current."""
         return {"summary": current["summary"], "notes": current["notes"], "packages": current["packages"],
-                "attempts": current["attempts"], "findings": current["ledger"]["findings"], **extra}
+                "attempts": current["attempts"], "findings": current["ledger"]["findings"],
+                "runs": current.get("runs", []), **extra}
 
     def close_current(self):
         self.state["current"] = None
@@ -686,7 +764,8 @@ class Ralph:
             text += f"\n\nThe unfinished work is on the local branch `{branch}`." if branch else ""
             text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
             self.handed.add(ticket["id"])
-            self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason))
+            self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason),
+                                                              progress=current.get("progress", ""))
             self.state["handover"] = {"ticket": ticket["id"], "text": text}
             self.close_current()
             self.deliver()
@@ -1127,10 +1206,21 @@ class Ralph:
 
     def show(self):
         state = self.state
+        def runs(work):
+            for count, run in enumerate(work.get("runs", []), 1):
+                print(f"  Run {count}: {size_of(run)}")
+
         for number, ticket in state["tickets"].items():
             print(f"{self.tracker.ref(number)} {ticket['title']}: {ticket['outcome']}, {ticket['attempts']} attempt(s)")
+            runs(ticket)
+            if ticket.get("progress"):  # not in the ticket's comment, because reviewers read those
+                print("  The builder's last progress note:\n" + "\n".join(f"    {line}" for line in ticket["progress"].splitlines()))
+        for fix in state["finish"].get("fixes", []):
+            print(f"{fix['title']}: {fix['attempts']} attempt(s)")
+            runs(fix)
         if current := state["current"]:
             print(f"In progress: {current['id']}, {current['attempts']} attempt(s)")
+            runs(current)
         if state["finish"].get("url"):
             print(f"{state['finish']['url']} (CI: {state['finish'].get('ci', 'unknown')})")
         print(f"Logs: {self.folder}")

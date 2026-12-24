@@ -47,13 +47,17 @@ elif role == "notes":
     answer = {"notes": step.get("notes", []), "outdated": step.get("outdated", [])}
 else:
     answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
+if step.get("say"):
+    print(step["say"], flush=True)
 if step.get("do") == "hang":
     time.sleep(60)
 if step.get("do") == "crash":
     print("usage limit reached", file=sys.stderr)
     sys.exit(1)
 if cli == "claude":
-    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {"claude-opus-5": {"outputTokens": 1}}}))
+    for used in step.get("context", []):
+        print(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}))
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {"claude-opus-5": {"outputTokens": 1, "contextWindow": 1000000}}}))
 else:
     print("model: gpt-x", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
@@ -182,6 +186,9 @@ class Ralph(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def status(self):
+        return subprocess.run([sys.executable, str(SCRIPT), "status", "1"], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout
+
     def lines(self, name):
         path = self.fake / name
         # A line without its end is still being written.
@@ -267,6 +274,85 @@ class OneTicket(Ralph):
         self.ralph("--ticket", "2")
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work), "made.py")
         self.assertEqual(self.git("show", "HEAD:made.py", cwd=self.work), "x")
+
+    def test_a_note_from_an_agent_that_was_cut_off_reaches_only_the_next_one(self):
+        self.config(limits={"noOutputMinutes": 0.02}, commit=True)
+        self.plan([{"write": {"a.py": "x\ny\n", ".ralph-progress.md": "PARSER DONE, WRITER LEFT"}, "do": "hang"}, {"write": {"b.py": "z\n"}}])
+        self.ralph("--ticket", "2")
+        first, second = [c["prompt"] for c in self.calls("build")]
+        self.assertNotIn("PARSER DONE", first)
+        self.assertIn("PARSER DONE, WRITER LEFT", second)
+        for call in self.calls("review"):
+            self.assertNotIn("PARSER DONE", call["prompt"])
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work).splitlines(), ["a.py", "b.py"])
+        self.assertFalse((self.work / ".ralph-progress.md").exists())
+
+    def test_a_note_on_a_handed_over_ticket_is_only_in_status(self):
+        self.plan([{"write": {"a.py": "x", ".ralph-progress.md": "WRITER LEFT for @someone"}, "outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.ralph("--ticket", "2", code=2)
+        self.assertNotIn("WRITER LEFT", self.github["issues"]["2"]["said"][0])  # reviewers read comments
+        self.assertIn("WRITER LEFT", self.status())
+        self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+
+    def killed_after_the_note(self):
+        self.config(limits={"attemptsPerTicket": 1}, commit=True)
+        self.plan([{"write": {"a.py": "x", ".ralph-progress.md": "WRITER LEFT"}, "do": "hang"}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--ticket", "2", "--builder", "codex"], cwd=self.repo,
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(600):
+            if (self.work / ".ralph-progress.md").exists():
+                break
+            time.sleep(0.05)
+        running.kill()
+        running.wait()
+        self.assertTrue((self.work / ".ralph-progress.md").exists())
+
+    def test_a_note_left_when_ralph_was_killed_on_the_last_attempt(self):
+        self.killed_after_the_note()
+        self.ralph("--ticket", "2", code=2)
+        self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+        self.assertIn("WRITER LEFT", self.status())
+        self.assertIn("Run 1: cut off with ralph itself", self.status())
+
+    def test_a_note_left_on_a_ticket_that_is_no_longer_ready(self):
+        self.killed_after_the_note()
+        self.issues({"2": {"title": "First", "labels": ["ready-for-human"]}, "3": {"title": "Second"}})
+        self.plan()
+        self.ralph("--ticket", "3")
+        self.assertEqual(self.git("show", "--name-only", "--format=", "ralph-unfinished/2"), "a.py")
+
+    def test_an_ignored_file_of_that_name_is_kept_too(self):
+        self.config(worktree={"setup": "echo theirs > .ralph-progress.md"}, commit=True)
+        (self.repo / ".git/info/exclude").write_text(".ralph-progress.md\n")
+        self.assertIn("did not make", self.ralph("--ticket", "2", code=1))
+        self.assertEqual((self.work / ".ralph-progress.md").read_text(), "theirs\n")
+
+    def test_a_repo_with_a_file_of_that_name_keeps_it(self):
+        (self.repo / ".ralph-progress.md").write_text("theirs")
+        self.git("add", "-A")
+        self.config(commit=True)
+        self.assertIn("did not make", self.ralph("--ticket", "2", code=1))
+        self.assertEqual(self.lines("log"), [])
+        self.assertEqual((self.work / ".ralph-progress.md").read_text(), "theirs")
+
+    def test_a_planted_note_is_not_followed(self):
+        secret = self.tmp / "secret"
+        secret.write_text("PRIVATE")
+        self.config(["! grep BAD *.py"], commit=True)
+        self.plan([{"write": {"a.py": "BAD"}, "link": {".ralph-progress.md": str(secret)}}, {"write": {"a.py": "good"}}])
+        self.ralph("--ticket", "2")
+        self.assertNotIn("PRIVATE", self.calls("build")[1]["prompt"])
+        self.assertEqual(secret.read_text(), "PRIVATE")
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD", cwd=self.work), "a.py")
+
+    def test_status_shows_how_much_each_run_used(self):
+        fixture = json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 777}}})
+        self.plan([{"write": {"a.py": "x\ny\n", "uv.lock": "1\n" * 50}, "context": [5000, 189000, 40000]}, {"say": fixture}])
+        self.ralph("--ticket", "2", "--builder", "claude")
+        self.ralph("--ticket", "3")
+        shown = self.status()
+        self.assertIn("Run 1: 0 min, context 189,000 of 1,000,000 tokens, 2 changed lines so far", shown)
+        self.assertIn("Run 1: 0 min, context unknown", shown)
 
     def test_repo_hooks_do_not_run(self):
         hook = self.repo / ".git/hooks/pre-commit"
@@ -566,6 +652,7 @@ class Finishing(Ralph):
         self.assertIn("The builder rejected: three Evidence: tested", body)
         self.assertIn("tiny", body)
         self.assertIn("2 round(s)", body)
+        self.assertRegex(self.status(), r"Address cross-review findings, round 1: 1 attempt\(s\)\n  Run 1: 0 min")
 
     def test_later_tickets_are_known_to_the_builder_and_the_reviewers(self):
         self.issues({"2": {"title": "First"}, "3": {"title": "SECOND", "blockers": [2]}, "4": {"title": "STUCK", "labels": ["ready-for-human"]},

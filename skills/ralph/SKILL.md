@@ -35,7 +35,11 @@ It refuses to start without a working sandbox. `--dangerously-skip-sandbox` exis
 
 ## 3. While it runs
 
-It prints one line per step. `ralph.py status <spec>` shows where it stands and where the agents' full output is. To stop it, interrupt it; running the same command again continues without repeating finished tickets.
+It prints one line per step. `ralph.py status <spec>` shows where it stands and where the agents' full output is. For each builder run it also shows the time, the largest context the agent reached and the changed lines so far, which tells whether tickets are cut to the right size. Codex does not report its context.
+
+Each builder keeps a progress note, so that the next one can go on after an attempt that was cut off. The note is never committed or shown to reviewers. If the ticket is handed over, `status` shows it.
+
+To stop it, interrupt it; running the same command again continues without repeating finished tickets.
 
 | It stops or skips when | What happens |
 |---|---|
