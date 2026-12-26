@@ -85,9 +85,9 @@ def plain(text):
     return text.replace("<!--", "<\u200b!--").strip()
 
 
-def git(*args, cwd, check=True, raw=False):
+def git(*args, cwd, check=True, raw=False, timeout=None):
     """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd,
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd, timeout=timeout,
                             capture_output=True, text=True, errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if result.returncode:
         if check:
@@ -208,6 +208,8 @@ def describe(findings):
 
 
 class Ralph:
+    remote_timeout = None
+
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
@@ -261,7 +263,7 @@ class Ralph:
             if git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
                 self.base = f"origin/{self.base}"
             elif git("remote", "get-url", "origin", cwd=self.root, check=False) and git(
-                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root, check=False) != "":
+                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root, check=False, timeout=self.remote_timeout) != "":
                 raise Stop(f"origin could not be asked about {self.base}, so it is unknown whether the local branch is up to date")
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
@@ -272,7 +274,8 @@ class Ralph:
 
     def fetch(self, name):
         """Whether it worked. The ref is named in full, because a clone of a single branch does not keep the others up to date."""
-        return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}", cwd=self.root, check=False) is not None
+        return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
+                   cwd=self.root, check=False, timeout=self.remote_timeout) is not None
 
     def read_config(self, at=None):
         # From the base, because the branch being built must not change its own checks or limits.
@@ -1316,7 +1319,7 @@ class Ralph:
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
         self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
-        git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+        git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
@@ -1364,6 +1367,8 @@ class Ralph:
                 if empty > (6 if expected else 3):  # it can take a moment for them to appear
                     return "unclear" if answer.get("mergeable") == "UNKNOWN" else "none", []
             time.sleep(POLL)
+        if errors and self.args.command == "watch":
+            return "unknown", []
         return "still running", []
 
     def follow_ci(self, number):
@@ -1411,7 +1416,7 @@ class Ralph:
     def push(self):
         self.confirm_approval()
         self.open_pull_request()  # someone may have taken it over since
-        git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+        git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
 
     # --- reporting ------------------------------------------------------------
 

@@ -106,7 +106,7 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 ## factory
 
-`factory run` makes one pass over the labelled issues, one at a time, on your machine. `factory watch`, which keeps polling, is not built yet: first a real ticket goes through `factory run` with someone watching.
+`factory run` makes one pass over the labelled issues, one at a time, on your machine. `factory watch` keeps polling for work. It handles one issue by default or two with `--workers 2`. One scheduler holds the repository lock and starts a separate process per issue. A worker checks eligibility again before acting. Each spec still has one branch, one ticket at a time and one draft pull request.
 
 It is a dispatcher. It runs `ralph` in its own process, with a few parts replaced: where tickets are read from, what happens before a bug is fixed, and what is tried at the end.
 
@@ -124,7 +124,7 @@ It is a dispatcher. It runs `ralph` in its own process, with a few parts replace
 - **Holdout scenarios** are written by a goldfish after approval, from the approved text and the base branch, and stored in `~/.local/state/dev-factory/`. A different goldfish runs them at the end in a throwaway copy, and once more if the cross-review changed something. The builder is told which behaviour failed, not the scenario, and gets 2 rounds to correct it. Bugs have none: their reproducing test does that job.
 - **How well they are hidden.** The home folder is closed to the builder and to the checks, and the factory refuses to start if `sandbox.readable` opens that folder. But everything runs as one user on one machine: a hole in the sandbox, or `--dangerously-skip-sandbox`, would show them, and while they are tried the copy is in the temporary folder. The behaviour's name is also a hint. They discourage building for the test; they do not prove that it did not happen.
 - **Trust:** acts only on issues you labelled, ignores comments from people without write access, and stops if the issue or one of its tickets was edited by someone else after you labelled it. "You" is the owner of the repo, who is also the only one who can run the factory there, or in an organization's repo whoever runs it. The text and its history are read in one request, each time they are used and again before anything is pushed. Text that GitHub does not show, such as an HTML comment, is removed before an agent reads it. Removing `ready-for-agent` stops the work.
-- **Trouble outside the issue**, such as a usage limit, pauses it. The next pass continues, and hands it over if it ends the same way.
+- **Trouble outside the issue**, such as a usage limit, pauses it. The next pass continues, and hands it over if it ends the same way. In watch mode GitHub outages get progressively longer waits between retries without handing the issue over.
 - **One machine.** A lock keeps two factories in one repo apart. An issue that a factory on another machine has commented on is left alone unless you say `--take-over`.
 - **The factory never applies `ready-for-spec`, or `ready-for-agent` to a parent issue.** It shares your GitHub login, so its labels would look like your approval.
 

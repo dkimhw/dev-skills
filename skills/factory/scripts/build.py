@@ -97,6 +97,18 @@ def digest(ticket, comments=False):
 class Build(Ralph):
     bug = False
 
+    def fetch(self, name):
+        fetched = super().fetch(name)
+        if self.args.command == "watch" and not fetched:
+            raise Stop(f"git fetch failed for {name}")
+        return fetched
+
+    def ci_result(self, number):
+        state, checks = super().ci_result(number)
+        if self.args.command == "watch" and state == "unknown":
+            raise Stop("gh pr view failed repeatedly while waiting for CI")
+        return state, checks
+
     def open_tracker(self):
         return Approved(self.root, self.args.spec)
 
@@ -366,7 +378,9 @@ class Build(Ralph):
             answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
                             cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
-        path.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
+        temporary.replace(path)
         say(f"  {len(found)} scenarios, kept out of the builder's reach")
         return True
 
