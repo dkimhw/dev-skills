@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, ask, checkout, choice, many, shape  # noqa: E402
-from ralph import HandOver, Stop, containment, cross_review, git, plain, sandbox_check, say  # noqa: E402
+from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -486,6 +486,10 @@ class Factory:
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
                 say(f"  Not run, or in part: {missing[0]}")
+            if self.args.command == "watch":
+                for reason in missing:
+                    if outage(RemoteError(reason)):
+                        raise RemoteError(reason)
             found = [f for r in results for f in r.get("findings", [])]
             serious = [f for f in found if f["severity"] != "minor"]
             for finding in found:
@@ -646,19 +650,6 @@ class Factory:
                     for i, t in ralph.state["tickets"].items()]
             return "\n\n" + "\n".join(rows) if rows else ""
         ralph.do_ticket = do_ticket
-
-
-def outage(error):
-    """Retry positive signs of a temporary failure, whichever CLI reported it."""
-    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, ConnectionError)):
-        return True
-    return bool(re.search(
-        r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error:?)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
-        r"rate[ _-]?limit|usage limit|hit your limit|too many requests|overloaded|temporarily unavailable|"
-        r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
-        r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
-        r"network (?:error|is unreachable)|temporary failure in name resolution|TLS handshake timeout|timed out after \d+ seconds|"
-        r"\b(?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|ECONNREFUSED)\b", str(error), re.I))
 
 
 class Watch:

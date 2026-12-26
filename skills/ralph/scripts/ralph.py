@@ -62,6 +62,25 @@ class Stop(Exception):
     """The run cannot go on. Work so far is kept."""
 
 
+class RemoteError(Stop):
+    """A remote git, GitHub or model command failed."""
+
+
+def outage(error):
+    """Retry positive signs of a temporary failure, whichever CLI reported it."""
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, ConnectionError)):
+        return True
+    if not isinstance(error, (RemoteError, TrackerError)):
+        return False  # Local setup and check output can contain the very same words.
+    return bool(re.search(
+        r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error|returned error)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
+        r"rate[ _-]?limit|usage limit|hit your limit|too many requests|overloaded|temporarily unavailable|"
+        r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
+        r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
+        r"network (?:error|is unreachable)|temporary failure in name resolution|TLS handshake timeout|timed out after \d+ seconds|"
+        r"\b(?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|ECONNREFUSED)\b", str(error), re.I))
+
+
 class HandOver(Exception):
     """This piece of work needs a person; others may still go on."""
 
@@ -91,7 +110,8 @@ def git(*args, cwd, check=True, raw=False, timeout=None):
                             capture_output=True, text=True, errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if result.returncode:
         if check:
-            raise Stop(f"git {args[0]} failed: {result.stderr.strip()}")
+            failure = RemoteError if args[0] in ("fetch", "push", "ls-remote") else Stop
+            raise failure(f"git {args[0]} failed: {result.stderr.strip()}")
         return None
     return result.stdout if raw else result.stdout.strip()
 
@@ -364,7 +384,7 @@ class Ralph:
                     say(f"Not using {reason}")
                 return
             reasons.append(f"{cli}: {why}")
-        raise Stop("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
+        raise RemoteError("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
 
     # --- the worktree ---------------------------------------------------------
 
@@ -600,7 +620,7 @@ class Ralph:
                     raise
         for result in results:
             if result["status"] != "reviewed":
-                raise Stop(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
+                raise RemoteError(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
         return results
 
     # --- one piece of work ----------------------------------------------------
@@ -733,7 +753,7 @@ class Ralph:
                 current["attempts"] -= 1
                 broken += 1
                 if broken == 2:
-                    raise Stop(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
+                    raise RemoteError(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
                 say(f"  {self.builder} gave no usable answer; trying once more")
                 continue
             broken = 0
@@ -1199,6 +1219,8 @@ class Ralph:
                     report = call(*command, *excluded)
                 result = report.get("results", [{"status": "not run", "reason": report.get("error")}])[0]
                 if result["status"] != "reviewed":
+                    if self.args.command == "watch" and outage(RemoteError(result["reason"])):
+                        raise RemoteError(result["reason"])
                     review["reason"] = result["reason"]
                     say(f"  Not run: {result['reason']}")
                     break
@@ -1302,7 +1324,7 @@ class Ralph:
     def gh(self, *args, check=True, text=None):
         result = subprocess.run(["gh", *args], cwd=self.work, capture_output=True, text=True, input=text, timeout=180)
         if result.returncode and check:
-            raise Stop(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
+            raise RemoteError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
         return result.stdout
 
     def open_pull_request(self):

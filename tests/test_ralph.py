@@ -56,7 +56,7 @@ if step.get("leave"):  # something in a session of its own, as the CLIs start th
     left = subprocess.Popen(["sleep", "60"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     (fake / "pids").write_text(f"{os.getppid()} {os.getpid()} {left.pid}")
 if step.get("do") == "hang":
-    time.sleep(60)
+    time.sleep(step.get("seconds", 60))
 if step.get("do") == "crash":
     print("usage limit reached", file=sys.stderr)
     sys.exit(1)

@@ -1,5 +1,6 @@
 """Runs factory.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -1021,8 +1022,8 @@ class Watch(Factory):
             process.terminate()
             self.assertEqual(process.wait(20), 130, self.output.read_text())
 
-    def until(self, condition):
-        end = time.monotonic() + 30
+    def until(self, condition, timeout=60):
+        end = time.monotonic() + timeout
         while self.watcher.poll() is None and time.monotonic() < end:
             if condition():
                 return
@@ -1041,9 +1042,9 @@ class Watch(Factory):
 
     def test_two_workers_refill_one_slot_without_waiting_for_a_busy_builder(self):
         self.issues({str(n): self.labelled() for n in range(1, 4)})
-        self.plan(build=[{"do": "hang", "leave": True}, {}])
+        self.plan(build=[{"do": "hang", "leave": True, "seconds": 120}, {}])
         self.start_watch("--workers", "2", "--interval", "120")
-        self.until(lambda: len(self.github.get("prs", [])) == 2)
+        self.until(lambda: len(self.github.get("prs", [])) == 2, timeout=90)
         self.assertEqual(len({c["cwd"] for c in self.calls("build")}), 3)
         self.assertIn("another factory", self.factory(code=1))
         self.stop_watch(self.watcher)
@@ -1178,20 +1179,20 @@ class Watch(Factory):
     def test_outage_fetching_the_base_after_building_retries_before_publishing(self):
         self.issues({"1": self.labelled()})
         # The scheduler's fetch works. Only the worker's base update fails.
-        remote = self.tools / "upload"
-        remote.write_text(f'''#!/bin/sh
-if test -f "{self.fake}/built"; then
-    echo "temporarily unavailable" >&2
-    exit 1
-fi
-exec git-upload-pack "$@"
-''')
-        remote.chmod(0o755)
-        self.git("config", "remote.origin.uploadpack", str(remote))
-        self.config(checks=(f"touch {self.fake}/built",), commit=True)
+        wrapper = self.tools / "git"
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"fetch --quiet origin +refs/heads/main:"*)
+        echo "fatal: unable to access origin: The requested URL returned error: 503" >&2
+        exit 1 ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
         self.start_watch()
         self.until(lambda: "retry in 1s" in self.output.read_text() or "prs" in self.github)
         self.assertIn("retry in 1s", self.output.read_text())
+        self.until(lambda: "retry in 2s" in self.output.read_text())
         self.assertNotIn("prs", self.github)
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
 
@@ -1263,3 +1264,32 @@ exec git-upload-pack "$@"
         self.assertIn("retry in 2s", self.output.read_text())
         self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])
         self.assertEqual(self.said().count("# Draft "), 1)
+
+    def test_sandboxed_check_output_cannot_turn_a_failure_into_an_outage(self):
+        self.issues({"1": self.labelled()})
+        self.config(checks=("echo ECONNREFUSED && exit 1",), commit=True)
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("ECONNREFUSED", self.said())
+        self.assertFalse(self.calls("build"))
+
+    def test_provider_limit_during_acceptance_keeps_the_pr_unpublished(self):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[{"do": "crash"}] * 4 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or "pr" in self.github)
+        self.assertNotIn("pr", self.github)
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_provider_limit_during_branch_review_retries_before_publishing(self):
+        self.issues({"1": self.labelled()})
+        self.plan(cross=[{"do": "crash"}] * 2 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text() or "pr" in self.github)
+        self.assertNotIn("pr", self.github)
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(len(self.calls("cross")), 3)
