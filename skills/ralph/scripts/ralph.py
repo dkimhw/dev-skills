@@ -272,10 +272,10 @@ class Ralph:
                        "Move it to a credential helper")
         self.choose_builder()
 
-    def fetch(self, name):
+    def fetch(self, name, check=False):
         """Whether it worked. The ref is named in full, because a clone of a single branch does not keep the others up to date."""
         return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
-                   cwd=self.root, check=False, timeout=self.remote_timeout) is not None
+                   cwd=self.root, check=check, timeout=self.remote_timeout) is not None
 
     def read_config(self, at=None):
         # From the base, because the branch being built must not change its own checks or limits.
@@ -914,7 +914,7 @@ class Ralph:
     def update(self):
         """Merge the base branch in if it has moved. Returns "merged", "current" (nothing to merge), or "stuck" (the reason is kept)."""
         target, finish = self.base.removeprefix("origin/"), self.state["finish"]
-        if self.base != target and not self.fetch(target):
+        if self.base != target and not self.fetch(target, check=self.args.command == "watch"):
             finish["stuck"] = {"conflict": False, "why": f"`{target}` could not be fetched, so it is unknown whether this still fits it."}
             say(f"  Could not fetch {target}")
             return "stuck"
@@ -1348,6 +1348,8 @@ class Ralph:
                 seen, checks = answer["headRefOid"] == self.head(), latest_checks(answer["statusCheckRollup"] or [])
                 errors = 0
             except (Stop, ValueError, subprocess.TimeoutExpired):  # GitHub did not answer, which is not the same as having no checks
+                if self.args.command == "watch":
+                    raise  # the scheduler needs the cause to decide whether to retry
                 errors += 1
                 if errors > 5:
                     return "unknown", []
@@ -1367,8 +1369,6 @@ class Ralph:
                 if empty > (6 if expected else 3):  # it can take a moment for them to appear
                     return "unclear" if answer.get("mergeable") == "UNKNOWN" else "none", []
             time.sleep(POLL)
-        if errors and self.args.command == "watch":
-            return "unknown", []
         return "still running", []
 
     def follow_ci(self, number):

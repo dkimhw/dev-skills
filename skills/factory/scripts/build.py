@@ -97,18 +97,6 @@ def digest(ticket, comments=False):
 class Build(Ralph):
     bug = False
 
-    def fetch(self, name):
-        fetched = super().fetch(name)
-        if self.args.command == "watch" and not fetched:
-            raise Stop(f"git fetch failed for {name}")
-        return fetched
-
-    def ci_result(self, number):
-        state, checks = super().ci_result(number)
-        if self.args.command == "watch" and state == "unknown":
-            raise Stop("gh pr view failed repeatedly while waiting for CI")
-        return state, checks
-
     def open_tracker(self):
         return Approved(self.root, self.args.spec)
 

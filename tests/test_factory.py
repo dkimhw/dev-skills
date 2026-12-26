@@ -127,6 +127,8 @@ elif verb == ["issue", "comment"]:
 elif verb == ["pr", "list"]:
     print(json.dumps([p for p in db.get("prs", []) if p["head"] == option("--head")]))
 elif verb == ["pr", "create"]:
+    if (fake / "refuse-pr").exists():
+        sys.exit("HTTP 403: Resource not accessible by integration")
     assert "--draft" in args
     n = 70 + len(db.get("prs", []))
     db["pr"] = {"number": n, "head": option("--head"), "url": f"https://github.com/me/r/pull/{n}", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
@@ -1220,3 +1222,44 @@ exec git-upload-pack "$@"
         self.start_watch()
         self.until(lambda: "#1 Add sums" in self.output.read_text() or "#2 Add sums" in self.output.read_text())
         self.assertIn("#1 Add sums", self.output.read_text())
+
+    def test_permanent_pr_refusal_is_explained_and_handed_over(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "refuse-pr").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.assertIn("HTTP 403", self.factory(command="status"))
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("Resource not accessible", self.said())
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_provider_limit_during_build_retries_until_recovery(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "crash"}] * 4 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("usage limit", self.said())
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertEqual(len(self.github["prs"]), 1)
+
+    def test_stale_markers_do_not_keep_withdrawn_work_in_status(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "flaky").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        (self.fake / "flaky").unlink()
+        self.drop_label("1", AGENT_LABEL)
+        self.assertNotIn("#1", self.factory(command="status"))
+
+    def test_outage_during_drafting_recovers_with_a_local_base(self):
+        self.git("branch", "local-base")
+        self.issues({"1": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "crash"}] * 4 + [{}])
+        self.start_watch("--base", "local-base")
+        self.until(lambda: "waits for your approval" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn("retry in 2s", self.output.read_text())
+        self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])
+        self.assertEqual(self.said().count("# Draft "), 1)

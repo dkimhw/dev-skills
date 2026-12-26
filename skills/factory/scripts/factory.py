@@ -224,7 +224,7 @@ class Factory:
         labels = (SPEC, AGENT, APPROVAL)
         if self.args.command == "status":
             labels += (HUMAN,)
-            found.update(map(int, self.marked()))
+            found.update(int(n) for n in self.marked() if self.worker_status(n) == "running")
         for label in labels:
             tracker = Approved(self.root, "1")
             limit = 500
@@ -356,22 +356,19 @@ class Factory:
                            f"`{self.name(HUMAN)}`.")
             return 2
         except TROUBLE as error:
-            if self.args.command == "watch" and outage(error):
-                # An outage can outlast many polls. Don't count those as repeated failures of the issue.
-                say(f"#{number} paused: {error}")
-                return 1
-            return self.pause(str(error) or type(error).__name__)
+            retry = self.args.command == "watch" and outage(error)
+            return self.pause(str(error) or type(error).__name__, retry)
         if code != 1 and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code
 
-    def pause(self, reason):
-        """Something outside the issue. It is tried again on the next pass, and handed over if that ends the same way."""
+    def pause(self, reason, retry):
+        """Keep the cause visible. Only a temporary outage gets more than one retry."""
         say(f"  Stopped: {reason}")
         reason = public(reason)
         first = reason.splitlines()[0]
-        if self.issue and (self.state.get("paused") or {}).get("reason") == first:
+        if not retry and self.issue and (self.state.get("paused") or {}).get("reason") == first:
             self.state["paused"] = None
             try:
                 self.hand_over(f"The factory stopped twice on this issue for the same reason.\n\n{plain(reason)}\n\nThe work so far is kept. "
@@ -381,7 +378,7 @@ class Factory:
             return 1
         self.state["paused"] = {"reason": first}
         self.save()
-        if self.state.get("comment"):
+        if self.issue and self.state.get("comment"):
             self.progress(f"paused. {plain(first)} The next pass continues.")
         return 1
 
@@ -652,9 +649,16 @@ class Factory:
 
 
 def outage(error):
-    # Both the tracker and Ralph prefix failed remote commands with their name.
-    return isinstance(error, subprocess.TimeoutExpired) or str(error).startswith(
-        ("gh ", "git push ", "git fetch ", "origin could not be asked"))
+    """Retry positive signs of a temporary failure, whichever CLI reported it."""
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, ConnectionError)):
+        return True
+    return bool(re.search(
+        r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error:?)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
+        r"rate[ _-]?limit|usage limit|hit your limit|too many requests|overloaded|temporarily unavailable|"
+        r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
+        r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
+        r"network (?:error|is unreachable)|temporary failure in name resolution|TLS handshake timeout|timed out after \d+ seconds|"
+        r"\b(?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|ECONNREFUSED)\b", str(error), re.I))
 
 
 class Watch:
@@ -713,6 +717,12 @@ class Watch:
     def fill(self):
         factory = self.factory
         numbers = factory.candidates()
+        if not factory.args.issues:
+            # Only a complete poll can tell which issues left the queue.
+            active = {n for n, _ in self.running}
+            for number in set(factory.marked()) - set(numbers) - active:
+                (factory.folder / f"{number}.running").unlink(missing_ok=True)
+                self.retries.pop(number, None)
         if not numbers:
             say("No open issue has a label that asks for work")
         for number in numbers:
