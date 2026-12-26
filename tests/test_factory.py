@@ -141,7 +141,7 @@ elif verb == ["pr", "edit"]:
     db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
 elif verb == ["pr", "view"]:
     if (fake / "no-ci-answer").exists():
-        sys.exit("HTTP 502")
+        sys.exit("Post https://api.github.com/graphql: dial tcp: i/o timeout")
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     result = db["ci"].pop(0) if db.get("ci") else None
     print(json.dumps({"headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "startedAt": "1", "workflowName": "w",
@@ -1169,7 +1169,7 @@ class Watch(Factory):
         down = self.fake / "no-ci-answer"
         down.touch()
         self.start_watch()
-        self.until(lambda: "retry in 1s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
         down.unlink()
         self.until(lambda: "it is built" in self.output.read_text())
@@ -1276,7 +1276,7 @@ exec "{shutil.which('git')}" "$@"
 
     def test_provider_limit_during_acceptance_keeps_the_pr_unpublished(self):
         self.issues({"1": self.labelled()})
-        self.plan(accept=[{"do": "crash"}] * 4 + [{}])
+        self.plan(accept=[{"do": "crash", "error": "You've hit your Opus limit · resets 3:45pm"}] * 4 + [{}])
         self.start_watch()
         self.until(lambda: "retry in 2s" in self.output.read_text() or "pr" in self.github)
         self.assertNotIn("pr", self.github)
@@ -1293,3 +1293,22 @@ exec "{shutil.which('git')}" "$@"
         self.until(lambda: "it is built" in self.output.read_text())
         self.assertEqual(len(self.calls("build")), 1)
         self.assertEqual(len(self.calls("cross")), 3)
+
+    def test_outage_checking_a_local_base_does_not_hand_over(self):
+        self.git("branch", "local-base")
+        self.issues({"1": self.labelled(SPEC)})
+        wrapper = self.tools / "git"
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"ls-remote --heads origin refs/heads/local-base"*)
+        echo "fatal: unable to access origin: No route to host" >&2
+        exit 1 ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.start_watch("--base", "local-base")
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("No route to host", self.output.read_text())
+        self.assertFalse(self.calls("draft"))

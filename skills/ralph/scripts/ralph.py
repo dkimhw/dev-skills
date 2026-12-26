@@ -74,9 +74,10 @@ def outage(error):
         return False  # Local setup and check output can contain the very same words.
     return bool(re.search(
         r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error|returned error)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
-        r"rate[ _-]?limit|usage limit|hit your limit|too many requests|overloaded|temporarily unavailable|"
+        r"rate[ _-]?limit|usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|too many requests|overloaded|temporarily unavailable|"
         r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
         r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
+        r"i/o timeout|unexpected EOF|no route to host|the remote end hung up unexpectedly|"
         r"network (?:error|is unreachable)|temporary failure in name resolution|TLS handshake timeout|timed out after \d+ seconds|"
         r"\b(?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|ECONNREFUSED)\b", str(error), re.I))
 
@@ -283,7 +284,8 @@ class Ralph:
             if git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
                 self.base = f"origin/{self.base}"
             elif git("remote", "get-url", "origin", cwd=self.root, check=False) and git(
-                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root, check=False, timeout=self.remote_timeout) != "":
+                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root,
+                    check=self.args.command == "watch", timeout=self.remote_timeout) != "":
                 raise Stop(f"origin could not be asked about {self.base}, so it is unknown whether the local branch is up to date")
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
