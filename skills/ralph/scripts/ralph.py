@@ -62,6 +62,26 @@ class Stop(Exception):
     """The run cannot go on. Work so far is kept."""
 
 
+class RemoteError(Stop):
+    """A remote git, GitHub or model command failed."""
+
+
+def outage(error):
+    """Retry positive signs of a temporary failure, whichever CLI reported it."""
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, ConnectionError)):
+        return True
+    if not isinstance(error, (RemoteError, TrackerError)):
+        return False  # Local setup and check output can contain the very same words.
+    return bool(re.search(
+        r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error|returned error)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
+        r"rate[ _-]?limit|usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|too many requests|overloaded|temporarily unavailable|"
+        r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
+        r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
+        r"i/o timeout|unexpected EOF|no route to host|the remote end hung up unexpectedly|"
+        r"network (?:error|is unreachable)|temporary failure in name resolution|TLS handshake timeout|timed out after \d+ seconds|"
+        r"\b(?:EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENETUNREACH|ECONNREFUSED)\b", str(error), re.I))
+
+
 class HandOver(Exception):
     """This piece of work needs a person; others may still go on."""
 
@@ -85,13 +105,14 @@ def plain(text):
     return text.replace("<!--", "<\u200b!--").strip()
 
 
-def git(*args, cwd, check=True, raw=False):
+def git(*args, cwd, check=True, raw=False, timeout=None):
     """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd,
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd, timeout=timeout,
                             capture_output=True, text=True, errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if result.returncode:
         if check:
-            raise Stop(f"git {args[0]} failed: {result.stderr.strip()}")
+            failure = RemoteError if args[0] in ("fetch", "push", "ls-remote") else Stop
+            raise failure(f"git {args[0]} failed: {result.stderr.strip()}")
         return None
     return result.stdout if raw else result.stdout.strip()
 
@@ -208,6 +229,8 @@ def describe(findings):
 
 
 class Ralph:
+    remote_timeout = None
+
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
@@ -261,7 +284,8 @@ class Ralph:
             if git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
                 self.base = f"origin/{self.base}"
             elif git("remote", "get-url", "origin", cwd=self.root, check=False) and git(
-                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root, check=False) != "":
+                    "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root,
+                    check=self.args.command == "watch", timeout=self.remote_timeout) != "":
                 raise Stop(f"origin could not be asked about {self.base}, so it is unknown whether the local branch is up to date")
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
@@ -270,9 +294,10 @@ class Ralph:
                        "Move it to a credential helper")
         self.choose_builder()
 
-    def fetch(self, name):
+    def fetch(self, name, check=False):
         """Whether it worked. The ref is named in full, because a clone of a single branch does not keep the others up to date."""
-        return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}", cwd=self.root, check=False) is not None
+        return git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
+                   cwd=self.root, check=check, timeout=self.remote_timeout) is not None
 
     def read_config(self, at=None):
         # From the base, because the branch being built must not change its own checks or limits.
@@ -361,7 +386,7 @@ class Ralph:
                     say(f"Not using {reason}")
                 return
             reasons.append(f"{cli}: {why}")
-        raise Stop("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
+        raise RemoteError("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
 
     # --- the worktree ---------------------------------------------------------
 
@@ -597,7 +622,7 @@ class Ralph:
                     raise
         for result in results:
             if result["status"] != "reviewed":
-                raise Stop(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
+                raise RemoteError(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
         return results
 
     # --- one piece of work ----------------------------------------------------
@@ -730,7 +755,7 @@ class Ralph:
                 current["attempts"] -= 1
                 broken += 1
                 if broken == 2:
-                    raise Stop(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
+                    raise RemoteError(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
                 say(f"  {self.builder} gave no usable answer; trying once more")
                 continue
             broken = 0
@@ -911,7 +936,7 @@ class Ralph:
     def update(self):
         """Merge the base branch in if it has moved. Returns "merged", "current" (nothing to merge), or "stuck" (the reason is kept)."""
         target, finish = self.base.removeprefix("origin/"), self.state["finish"]
-        if self.base != target and not self.fetch(target):
+        if self.base != target and not self.fetch(target, check=self.args.command == "watch"):
             finish["stuck"] = {"conflict": False, "why": f"`{target}` could not be fetched, so it is unknown whether this still fits it."}
             say(f"  Could not fetch {target}")
             return "stuck"
@@ -1196,6 +1221,8 @@ class Ralph:
                     report = call(*command, *excluded)
                 result = report.get("results", [{"status": "not run", "reason": report.get("error")}])[0]
                 if result["status"] != "reviewed":
+                    if self.args.command == "watch" and outage(RemoteError(result["reason"])):
+                        raise RemoteError(result["reason"])
                     review["reason"] = result["reason"]
                     say(f"  Not run: {result['reason']}")
                     break
@@ -1299,7 +1326,7 @@ class Ralph:
     def gh(self, *args, check=True, text=None):
         result = subprocess.run(["gh", *args], cwd=self.work, capture_output=True, text=True, input=text, timeout=180)
         if result.returncode and check:
-            raise Stop(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
+            raise RemoteError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
         return result.stdout
 
     def open_pull_request(self):
@@ -1316,7 +1343,7 @@ class Ralph:
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
         self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
-        git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+        git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
@@ -1345,6 +1372,8 @@ class Ralph:
                 seen, checks = answer["headRefOid"] == self.head(), latest_checks(answer["statusCheckRollup"] or [])
                 errors = 0
             except (Stop, ValueError, subprocess.TimeoutExpired):  # GitHub did not answer, which is not the same as having no checks
+                if self.args.command == "watch":
+                    raise  # the scheduler needs the cause to decide whether to retry
                 errors += 1
                 if errors > 5:
                     return "unknown", []
@@ -1411,7 +1440,7 @@ class Ralph:
     def push(self):
         self.confirm_approval()
         self.open_pull_request()  # someone may have taken it over since
-        git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work)
+        git("push", "--quiet", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
 
     # --- reporting ------------------------------------------------------------
 

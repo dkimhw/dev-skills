@@ -16,7 +16,7 @@ import ralph  # noqa: E402  (first: it adds the folders the next two are in)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 from approval import Approved  # noqa: E402
-from ralph import HandOver, Ralph, Stop, TimedOut, git, plain, say, tail  # noqa: E402
+from ralph import HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
 
 PROMPTS = SKILLS / "factory/prompts"
 ACCEPTANCE_ROUNDS = 2
@@ -80,7 +80,7 @@ def ask(cli, model, prompt, schema, folder, good=lambda answer: True):
             reason = f"{cli} did not answer in the required form"
         except cross_review.NotRun as error:
             reason = str(error)
-    raise Stop(f"{reason} (tried twice)")
+    raise RemoteError(f"{reason} (tried twice)")
 
 
 def block(text):
@@ -211,7 +211,7 @@ class Build(Ralph):
                 tried["attempts"] -= 1
                 broken += 1
                 if broken == 2:
-                    raise Stop(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
+                    raise RemoteError(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
                 continue
             broken = 0
             self.stage(start)
@@ -272,7 +272,7 @@ class Build(Ralph):
                 "opus" if self.builder == "claude" else None), "code-review", ""), "", cross_review.copy_tracked(self.work, tmp))
         if result["status"] != "reviewed":
             self.state["current"]["reproducing"]["attempts"] -= 1  # not the bug's fault
-            raise Stop(f"the bug could not be confirmed: {result['reason']}. The work is kept")
+            raise RemoteError(f"the bug could not be confirmed: {result['reason']}. The work is kept")
         serious = [dict(f, id=f"{n}.") for n, f in enumerate(result["findings"], 1) if f["severity"] != "minor"]
         return ralph.describe(serious)
 
@@ -366,7 +366,9 @@ class Build(Ralph):
             answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
                             cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
-        path.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
+        temporary.replace(path)
         say(f"  {len(found)} scenarios, kept out of the builder's reach")
         return True
 
@@ -397,7 +399,7 @@ class Build(Ralph):
                 if answer:
                     break
             else:
-                raise Stop(f"{self.builder} gave no usable answer: {self.problem}")
+                raise RemoteError(f"{self.builder} gave no usable answer: {self.problem}")
         known = {s["id"]: s for s in scenarios}
         return [{"id": r["id"], "behaviour": known[r["id"]]["behaviour"], "result": r["result"],
                  "evidence": r["evidence"] if r["result"] == "not_run" else ""} for r in sorted(
@@ -417,6 +419,8 @@ class Build(Ralph):
             try:
                 state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
             except Stop as error:
+                if self.args.command == "watch" and outage(error):
+                    raise  # Keep the draft unpublished until acceptance can run.
                 state["failures"] += 1
                 if state["failures"] == 1:  # perhaps a usage limit; the next pass goes on from here
                     raise

@@ -2,6 +2,7 @@
 """Take GitHub issues that a person labelled to a draft pull request.
 
   run     make one pass over the labelled issues, or over the ones named
+  watch   keep polling GitHub until interrupted
   status  show what a pass would do, and change nothing
 
 `ready-for-spec` gets a spec and tickets drafted, which then wait for approval. `ready-for-agent` gets
@@ -13,19 +14,23 @@ import fcntl
 import functools
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from multiprocessing.connection import wait
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, ask, checkout, choice, many, shape  # noqa: E402
-from ralph import HandOver, Stop, containment, cross_review, git, plain, sandbox_check, say  # noqa: E402
+from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -34,6 +39,7 @@ DRAFT = shape(change_needed={"type": "boolean"}, spec=TEXT,
               questions=many(shape(question=TEXT, recommendation=TEXT)),
               notes=TEXT, disputes=many(shape(id=TEXT, evidence=TEXT)))
 MAX_COMMENT = 60000
+REMOTE_TIMEOUT = 180
 TROUBLE = (Stop, TrackerError, cross_review.Failure, OSError, subprocess.SubprocessError, json.JSONDecodeError)
 
 
@@ -74,8 +80,8 @@ class Factory:
 
     def look(self, number, label=AGENT):
         self.number = str(number)
-        self.load(self.number)
         self.issue = None
+        self.load(self.number)
         self.tracker = Approved(self.root, self.number, label)
         self.issue = self.tracker.fetch(self.number)
 
@@ -207,31 +213,83 @@ class Factory:
         if not comment or comment["lastEditedAt"]:
             raise Untrusted("the comment with the draft was edited or removed after it was posted, so it is unclear what was approved. "
                             f"Remove `{self.name(AGENT)}` and say in a new comment what should change")
+        return comment
 
     # --- a pass --------------------------------------------------------------------------
 
     def candidates(self):
         if self.args.issues:
-            return [n.lstrip("#") for n in self.args.issues]
+            return [n.lstrip("#0") or "0" for n in self.args.issues]
         found = set()
-        for label in (SPEC, AGENT, APPROVAL):
+        labels = (SPEC, AGENT, APPROVAL)
+        if self.args.command == "status":
+            labels += (HUMAN,)
+            found.update(int(n) for n in self.marked() if self.worker_status(n) == "running")
+        for label in labels:
             tracker = Approved(self.root, "1")
-            rows = json.loads(tracker.gh("issue", "list", "--state", "open", "--label", self.name(label), "--limit", "500", "--json", "number"))
-            found |= {row["number"] for row in rows}
+            limit = 500
+            while True:
+                rows = json.loads(tracker.gh("issue", "list", "--state", "open", "--label", self.name(label),
+                                             "--limit", str(limit), "--json", "number"))
+                found.update(row["number"] for row in rows)
+                if len(rows) < limit or self.args.command == "run":
+                    break
+                limit *= 2  # gh paginates up to the requested limit
         return [str(n) for n in sorted(found)]
 
+    def marked(self):
+        return [path.stem for path in self.folder.glob("*.running") if path.stem.isdigit()]
+
+    def worker_status(self, number):
+        # A marker may survive a crash. Only a live worker holds the lock.
+        try:
+            with (self.folder / f"{number}.running").open() as marker:
+                fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "running"
+        except FileNotFoundError:
+            return None
+        return "stopped"
+
+    def status(self, number):
+        worker = self.worker_status(number)
+        if worker == "running":
+            return worker, "worker active"
+        try:
+            step, why = self.next_step()
+        except (Untrusted, Withdrawn) as error:
+            return "waiting", str(error)
+        except TrackerError as error:
+            return "stopped", str(error)
+        if HUMAN in self.issue["labels"]:
+            return "stopped", why
+        if step == "wait":
+            return "waiting", why
+        if worker or self.state.get("paused"):
+            return "stopped", f"next step: {step}, {why}"
+        return step, why
+
     def show(self):
-        numbers = self.candidates()
+        code = 0
+        try:
+            numbers = self.candidates()
+        except TROUBLE as error:
+            print(f"Cannot list issues: {error}")
+            for number in self.marked():
+                if state := self.worker_status(number):
+                    print(f"#{number}: {state} (local status only)")
+            return 1
         for number in numbers:
             try:
                 self.look(number)
             except Missing as error:
                 print(f"#{number}: skipped ({error})")
                 continue
-            try:
-                step, why = self.next_step()
-            except (Untrusted, Withdrawn) as error:
-                step, why = "wait", str(error)
+            except TROUBLE as error:
+                print(f"#{number}: {self.worker_status(number) or 'stopped'} ({error})")
+                code = 1
+                continue
+            step, why = self.status(number)
             print(f"#{number} {self.issue['title']}: {step} ({why})")
             if (self.state.get("paused") or {}).get("reason"):
                 print(f"   Last stopped by: {self.state['paused']['reason']}")
@@ -240,6 +298,7 @@ class Factory:
                 print(f"   Acceptance scenarios: {found[0]}")
         if not numbers:
             print("No open issue has a label that asks for work")
+        return code
 
     def run(self):
         with open(self.folder / "lock", "w") as lock:
@@ -249,8 +308,10 @@ class Factory:
                 raise Stop("another factory is working in this repo")
             if git("remote", "get-url", "origin", cwd=self.root, check=False) is None:
                 raise Stop("there is no GitHub repository to work from")
-            git("fetch", "--quiet", "origin", cwd=self.root)
             git("worktree", "prune", cwd=self.root)
+            if self.args.command == "watch":
+                return Watch(self).run()
+            git("fetch", "--quiet", "origin", cwd=self.root)
             sandbox_check.check = functools.lru_cache(sandbox_check.check)  # once per pass is enough
             worst = 0
             numbers = self.candidates()
@@ -264,6 +325,15 @@ class Factory:
             return worst
 
     def work_on(self, number):
+        marker = self.folder / f"{number}.running"
+        with marker.open("w") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            code = self.process(number)
+            if code != 1:
+                marker.unlink()
+            return code
+
+    def process(self, number):
         """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
         try:
             try:
@@ -286,18 +356,19 @@ class Factory:
                            f"`{self.name(HUMAN)}`.")
             return 2
         except TROUBLE as error:
-            return self.pause(str(error) or type(error).__name__)
+            retry = self.args.command == "watch" and outage(error)
+            return self.pause(str(error) or type(error).__name__, retry)
         if code != 1 and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code
 
-    def pause(self, reason):
-        """Something outside the issue. It is tried again on the next pass, and handed over if that ends the same way."""
+    def pause(self, reason, retry):
+        """Keep the cause visible. Only a temporary outage gets more than one retry."""
         say(f"  Stopped: {reason}")
         reason = public(reason)
         first = reason.splitlines()[0]
-        if self.issue and (self.state.get("paused") or {}).get("reason") == first:
+        if not retry and self.issue and (self.state.get("paused") or {}).get("reason") == first:
             self.state["paused"] = None
             try:
                 self.hand_over(f"The factory stopped twice on this issue for the same reason.\n\n{plain(reason)}\n\nThe work so far is kept. "
@@ -307,7 +378,7 @@ class Factory:
             return 1
         self.state["paused"] = {"reason": first}
         self.save()
-        if self.state.get("comment"):
+        if self.issue and self.state.get("comment"):
             self.progress(f"paused. {plain(first)} The next pass continues.")
         return 1
 
@@ -317,6 +388,8 @@ class Factory:
         """Ralph for this issue, with the base branch, its config and a builder settled."""
         options = {**vars(self.args), "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
+        if self.args.command == "watch":
+            self.builder.remote_timeout = REMOTE_TIMEOUT
         self.builder.configure()
         return self.builder
 
@@ -358,10 +431,8 @@ class Factory:
         if len(text) > MAX_COMMENT:
             raise HandOver("The draft is too long for one GitHub comment, which suggests this is more than one piece of work. "
                            "Split the request into several issues.")
-        comment = self.comment(text)
-        posted = next(c["createdAt"] for c in self.tracker.fetch(self.number)["comments"]["nodes"] if c["databaseId"] == comment)
         self.state["draft"] = {**{k: answer[k] for k in ("spec", "tickets", "questions")}, "number": number, "request": request,
-                               "comment": comment, "posted": posted, "heard": heard, "unlabelled": True}
+                               "pending": text, "heard": heard, "unlabelled": True}
         self.save()
         self.relabel()
         say(f"  Draft {number} is posted, with {len(answer['tickets'])} ticket(s), {len(answer['questions'])} open question(s) and {size(answer)} words")
@@ -370,6 +441,18 @@ class Factory:
     def relabel(self):
         """Its own step, so that it is made up for if GitHub fails between the comment and the labels."""
         draft = self.state["draft"]
+        if "pending" in draft:
+            # GitHub may have received the draft even if the worker never got its id.
+            text = draft["pending"]
+            match = next((c for c in self.issue["comments"]["nodes"] if str(c["databaseId"]) not in draft["heard"]
+                          and login(c["author"]) == self.tracker.approver and c["body"] == f"{MARK}\n{text}"), None)
+            draft["comment"] = match["databaseId"] if match else self.comment(text)
+            del draft["pending"]
+            self.save()
+        if "posted" not in draft:
+            self.issue = self.tracker.fetch(self.number)
+            draft["posted"] = self.untouched(draft)["createdAt"]
+            self.save()
         try:
             newer = self.approved(AGENT) > draft["posted"]
         except (Untrusted, Withdrawn):
@@ -403,6 +486,10 @@ class Factory:
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
                 say(f"  Not run, or in part: {missing[0]}")
+            if self.args.command == "watch":
+                for reason in missing:
+                    if outage(RemoteError(reason)):
+                        raise RemoteError(reason)
             found = [f for r in results for f in r.get("findings", [])]
             serious = [f for f in found if f["severity"] != "minor"]
             for finding in found:
@@ -565,6 +652,128 @@ class Factory:
         ralph.do_ticket = do_ticket
 
 
+class Watch:
+    """One scheduler owns the repository lock. Each issue gets its own copy of Factory and Ralph."""
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.running = {}
+        self.interval = factory.args.interval
+        self.retries = {}
+
+    def back_off(self, key, reason):
+        _, previous = self.retries.get(key, (0, 0))
+        delay = min(max(self.interval, previous * 2), max(900, self.interval))
+        self.retries[key] = time.monotonic() + delay, delay
+        say(f"{reason}, retry in {delay}s")
+
+    def run(self):
+        try:
+            while True:
+                try:
+                    self.fill()
+                    self.retries.pop("poll", None)
+                except TROUBLE as error:
+                    self.back_off("poll", error)
+                    time.sleep(self.retries["poll"][1])
+                else:
+                    if self.running:
+                        full = len(self.running) == self.factory.args.workers
+                        wait([worker.sentinel for worker in self.running.values()], None if full else self.interval)
+                    else:
+                        time.sleep(self.interval)
+                self.reap()
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            for worker in self.running.values():
+                worker.terminate()
+            for worker in self.running.values():
+                worker.join(15)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join()
+
+    def reap(self):
+        for (number, parent), worker in list(self.running.items()):
+            if worker.exitcode is None:
+                continue
+            worker.join()
+            del self.running[number, parent]
+            if worker.exitcode in (0, 2):
+                self.retries.pop(number, None)
+            else:
+                self.back_off(number, f"#{number} stopped")
+
+    def fill(self):
+        factory = self.factory
+        numbers = factory.candidates()
+        if not factory.args.issues:
+            # Only a complete poll can tell which issues left the queue.
+            active = {n for n, _ in self.running}
+            for number in set(factory.marked()) - set(numbers) - active:
+                (factory.folder / f"{number}.running").unlink(missing_ok=True)
+                self.retries.pop(number, None)
+        if not numbers:
+            say("No open issue has a label that asks for work")
+        for number in numbers:
+            if len(self.running) == factory.args.workers:
+                break
+            if any(n == number for n, _ in self.running) or time.monotonic() < self.retries.get(number, (0, 0))[0]:
+                continue
+            try:
+                factory.look(number)
+                parent = str(factory.issue["parent"]["number"]) if factory.issue["parent"] else None
+                if any(number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
+                    say(f"#{number} waiting: work on the same spec is running")
+                    continue
+                step, why = factory.next_step()
+                if step == "wait":
+                    say(f"#{number} waiting: {why}")
+                    continue
+            except (Missing, Withdrawn) as error:
+                say(f"#{number} waiting: {error}")
+                continue
+            except TROUBLE as error:
+                if not isinstance(error, TrackerError) or factory.issue is None or outage(error):
+                    self.back_off(number, f"#{number} stopped: {error}")
+                    continue
+                # A permanent problem with this issue (including Untrusted).
+                # Let work_on recheck it and use the usual handover policy.
+            git("fetch", "--quiet", "origin", cwd=factory.root, timeout=REMOTE_TIMEOUT)
+            self.start(number, parent)
+
+    def start(self, number, parent):
+        worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number))
+        # Defer shutdown until the child is registered for cleanup.
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
+            worker.start()
+            self.running[number, parent] = worker
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def work(factory, number):
+    def stop_if_orphaned():
+        multiprocessing.parent_process().join()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    # A worker inherits the repo lock. Even if the scheduler dies, interrupt it
+    # through the usual cleanup path so that Ralph saves progress and stops its agents.
+    os.setsid()
+    threading.Thread(target=stop_if_orphaned, daemon=True).start()
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+        sandbox_check.check = functools.lru_cache(sandbox_check.check)
+        sys.exit(factory.work_on(number))
+    except TROUBLE as error:
+        sys.exit(f"#{number} stopped: {error}")
+    except KeyboardInterrupt:
+        cross_review.stop_all()
+        sys.exit(130)
+
+
 def open_ref(number):
     return f"#{number}" if str(number).isdigit() else str(number)
 
@@ -588,17 +797,22 @@ def size(draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "status"):
+    for name in ("run", "watch", "status"):
         p = commands.add_parser(name)
         p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
         p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
-        if name == "run":
+        if name == "watch":
+            p.add_argument("--workers", type=int, choices=(1, 2), default=1, help="concurrent issues (default: 1)")
+            p.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
+        if name != "status":
             p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
             p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
             p.add_argument("--base", help="the branch to build on (default: the default branch)")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
     args = parser.parse_args()
+    if args.command == "watch" and args.interval < 1:
+        parser.error("--interval must be positive")
     if bad := [n for n in args.issues if not re.fullmatch(r"#?\d+", n)]:
         parser.error(f"not an issue number: {bad[0]}")
 

@@ -41,6 +41,20 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next run continues where it was.
 
+## Keep watching
+
+Start `watch` only when the user asks for an ongoing run. Explain that future labelled issues can spend plan or API credit and make the same GitHub changes as `run` until stopped. Use a terminal that can stay open.
+
+```sh
+python3 <this skill's folder>/scripts/factory.py watch --workers 2
+```
+
+By default one issue runs at a time. `--workers 2` allows two independent issues at once, each in a separate process. Drafting uses a slot too. Tickets within a spec still run one at a time. Spec approval and merging stay with the user.
+
+With room to start work, Factory polls GitHub every 60 seconds (`--interval` sets the seconds). It checks again when a worker finishes. Name issue numbers to watch just those issues. One watcher owns the repository lock across linked worktrees, so a second `watch` or `run` exits. Use `status` from another terminal to see what is running, waiting or stopped.
+
+For temporary network or service failures and provider limits, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
+
 ## What it does with an approved issue
 
 - **With tickets**: all of them are built, into one pull request.

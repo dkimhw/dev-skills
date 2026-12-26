@@ -1,5 +1,6 @@
 """Runs factory.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,11 +32,17 @@ if role in DEFAULTS:
 elif role == "build":''')
 
 GH = r'''#!/usr/bin/env python3
-import json, re, subprocess, sys
+import fcntl, json, re, subprocess, sys, time
 from pathlib import Path
 args, fake = sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
 with open(fake / "gh-log", "a") as log:
     log.write(json.dumps(args) + "\n")
+if args[:2] == ["issue", "comment"] and (fake / f"hold-{args[2]}").exists():
+    (fake / f"commenting-{args[2]}").touch()
+    time.sleep(60)
+# Concurrent workers share one fake GitHub. Serialize its read-modify-write.
+lock = (fake / "github.lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX)
 path = fake / "github.json"
 db = json.loads(path.read_text())
 issues = db["issues"]
@@ -52,7 +59,7 @@ def link(n):
     return {"number": int(n), "url": f"https://github.com/me/r/issues/{n}", "state": issues[str(n)].get("state", "OPEN")}
 
 def links(numbers):
-    return {"totalCount": len(numbers), "nodes": [link(n) for n in numbers]}
+    return {"totalCount": len(numbers), "nodes": [link(n) for n in numbers[:100]]}
 
 def page(comments):
     """GitHub gives the last 100 before the cursor, which here is a position."""
@@ -66,6 +73,10 @@ if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".joi
     sys.exit("HTTP 502")
 if verb == ["api", "graphql"]:
     n = next(a for a in args if a.startswith("number=")).split("=")[1]
+    if (fake / "flaky").exists():
+        log = (fake / "gh-log").read_text()
+        if log.count('"graphql"') % 2 == 0:
+            sys.exit("HTTP 502")
     if n not in issues:
         sys.exit(f"gh: Could not resolve to an Issue with the number of {n}.")
     i = issues[n]
@@ -88,7 +99,7 @@ elif args[:3] == ["api", "-X", "PATCH"]:
             if str(c["databaseId"]) == args[3].rsplit("/", 1)[1]:
                 c["body"] = sys.stdin.read()
 elif verb == ["issue", "list"]:
-    print(json.dumps([{"number": int(n)} for n, i in issues.items() if option("--label") in i.get("labels", []) and i.get("state", "OPEN") == "OPEN"]))
+    print(json.dumps([{"number": int(n)} for n, i in issues.items() if option("--label") in i.get("labels", []) and i.get("state", "OPEN") == "OPEN"][:int(option("--limit"))]))
 elif verb == ["issue", "create"]:
     n = str(max(map(int, issues)) + 1)
     issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "parent": int(option("--parent")), "created": now(),
@@ -96,6 +107,8 @@ elif verb == ["issue", "create"]:
     issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
     print(link(n)["url"])
 elif verb == ["issue", "edit"]:
+    if (fake / "no-labels").exists():
+        sys.exit("HTTP 502")
     i = issues[args[2]]
     if "--body-file" in args:
         i["body"] = sys.stdin.read()
@@ -108,10 +121,15 @@ elif verb == ["issue", "edit"]:
 elif verb == ["issue", "comment"]:
     n = db["comments"] = db.get("comments", 0) + 1
     issues[args[2]].setdefault("comments", []).append({"databaseId": n, "body": sys.stdin.read(), "createdAt": now(), "lastEditedAt": None, "author": who("me")})
+    if "# Draft " in issues[args[2]]["comments"][-1]["body"] and (fake / "after-draft").exists():
+        (fake / "after-draft").unlink()
+        (fake / "fail-once").write_text("api graphql")
     print(f"{link(args[2])['url']}#issuecomment-{n}")
 elif verb == ["pr", "list"]:
     print(json.dumps([p for p in db.get("prs", []) if p["head"] == option("--head")]))
 elif verb == ["pr", "create"]:
+    if (fake / "refuse-pr").exists():
+        sys.exit("HTTP 403: Resource not accessible by integration")
     assert "--draft" in args
     n = 70 + len(db.get("prs", []))
     db["pr"] = {"number": n, "head": option("--head"), "url": f"https://github.com/me/r/pull/{n}", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
@@ -122,13 +140,17 @@ elif verb == ["pr", "edit"]:
     db["pr"]["body"] = sys.stdin.read()
     db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
 elif verb == ["pr", "view"]:
+    if (fake / "no-ci-answer").exists():
+        sys.exit("Post https://api.github.com/graphql: dial tcp: i/o timeout")
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     result = db["ci"].pop(0) if db.get("ci") else None
     print(json.dumps({"headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "startedAt": "1", "workflowName": "w",
         "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}[result], "detailsUrl": "https://github.com/me/r/actions/runs/9/job/1"}] if result else []}))
 elif args[:1] == ["run"]:
     print("CI LOG")
-path.write_text(json.dumps(db))
+temporary = path.with_suffix(".tmp")
+temporary.write_text(json.dumps(db))
+temporary.replace(path)
 '''
 
 SPEC, APPROVAL, AGENT_LABEL, HUMAN = "ready-for-spec", "needs-approval", "ready-for-agent", "ready-for-human"
@@ -986,3 +1008,307 @@ class Bugs(Factory):
         self.factory()
         self.assertIn("WRONG BUG", self.calls("reproduce")[1]["prompt"])
 
+
+class Watch(Factory):
+    def start_watch(self, *options):
+        self.output = self.tmp / "watch.log"
+        with self.output.open("w") as log:
+            self.watcher = subprocess.Popen([sys.executable, str(SCRIPT), "watch", "--builder", "codex", "--interval", "1", *options],
+                                            cwd=self.repo, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop_watch, self.watcher)
+
+    def stop_watch(self, process):
+        if process.poll() is None:
+            process.terminate()
+            self.assertEqual(process.wait(20), 130, self.output.read_text())
+
+    def until(self, condition, timeout=60):
+        end = time.monotonic() + timeout
+        while self.watcher.poll() is None and time.monotonic() < end:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(self.output.read_text())
+
+    def test_picks_up_a_later_request_then_waits_for_manual_approval(self):
+        self.issues({})
+        self.start_watch()
+        self.until(lambda: "No open issue" in self.output.read_text())
+        self.issues({"1": self.labelled(SPEC)})
+        self.until(lambda: "waits for your approval" in self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertFalse(self.calls("build"))
+        self.never_approves()
+
+    def test_two_workers_refill_one_slot_without_waiting_for_a_busy_builder(self):
+        self.issues({str(n): self.labelled() for n in range(1, 4)})
+        self.plan(build=[{"do": "hang", "leave": True, "seconds": 120}, {}])
+        self.start_watch("--workers", "2", "--interval", "120")
+        self.until(lambda: len(self.github.get("prs", [])) == 2, timeout=90)
+        self.assertEqual(len({c["cwd"] for c in self.calls("build")}), 3)
+        self.assertIn("another factory", self.factory(code=1))
+        self.stop_watch(self.watcher)
+        self.assertTrue(test_ralph.gone((self.fake / "pids").read_text().split()))
+        self.assertEqual(len(self.github["prs"]), 2)
+        self.start_watch()
+        self.until(lambda: len(self.github.get("prs", [])) == 3)
+        self.assertEqual(len(self.calls("build")), 4)
+        self.never_approves()
+
+    def test_outage_backs_off_and_recovers_while_idle(self):
+        self.issues({})
+        down = self.fake / "github-down"
+        down.touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        first = time.monotonic()
+        self.until(lambda: "retry in 2s" in self.output.read_text())
+        second = time.monotonic()
+        down.unlink()
+        self.until(lambda: "No open issue" in self.output.read_text())
+        self.assertGreaterEqual(second - first, 0.9)
+        self.assertGreaterEqual(time.monotonic() - second, 1.9)
+        self.assertIn("HTTP 502", self.output.read_text())
+
+    def test_worker_outage_does_not_hand_an_issue_to_a_person(self):
+        self.issues({"1": self.labelled(SPEC)})
+        (self.fake / "after-draft").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        # Restart after posting but before reading the draft back. Keep failing the label write.
+        down = self.fake / "no-labels"
+        down.touch()
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text())
+        down.unlink()
+        self.until(lambda: "waits for your approval" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])
+        self.assertEqual(self.said().count("# Draft "), 1)
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertFalse(self.calls("build"))
+
+    def test_status_distinguishes_running_waiting_and_stopped_with_one_worker_by_default(self):
+        self.issues({"1": self.labelled(edits=[["2026-01-02", "stranger"]]), "2": self.labelled(),
+                     "3": self.labelled(blockers=[2]), "4": self.labelled(HUMAN)})
+        # Keep the first worker in a GitHub call while status is read.
+        (self.fake / "hold-1").touch()
+        self.start_watch()
+        self.until(lambda: (self.fake / "commenting-1").exists())
+        status = self.factory(command="status")
+        self.assertIn("#1 Add sums: running", status)
+        self.assertIn("#2 Add sums: build", status)
+        self.assertIn("#3 Add sums: waiting (it is blocked by #2)", status)
+        self.assertIn("#4 Add sums: stopped", status)
+        self.assertEqual(status.count(": running"), 1)
+        (self.fake / "github-down").touch()
+        self.assertIn("#1: running", self.factory(command="status", code=1))
+        self.assertIn("#1: running", self.factory("1", command="status", code=1))
+        (self.fake / "github-down").unlink()
+        self.stop_watch(self.watcher)
+        self.assertNotIn(": running", self.factory(command="status"))
+
+    def test_a_child_cannot_run_alongside_its_parent_even_when_both_need_handover(self):
+        changed = [["2026-01-02", "stranger"]]
+        self.issues({"1": self.labelled(edits=changed), "2": self.labelled(parent=1, edits=changed),
+                     "3": self.labelled(edits=changed)})
+        (self.fake / "hold-1").touch()
+        self.start_watch("--workers", "2")
+        self.until(lambda: HUMAN in self.github["issues"]["3"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["2"]["labels"])
+
+    def test_force_killing_the_watcher_stops_the_worker_and_releases_the_repo(self):
+        self.issues({"1": self.labelled(edits=[["2026-01-02", "stranger"]])})
+        (self.fake / "hold-1").touch()
+        self.start_watch()
+        self.until(lambda: (self.fake / "commenting-1").exists())
+        self.watcher.kill()
+        self.watcher.wait(10)
+        end = time.monotonic() + 3
+        while ": running" in self.factory(command="status"):
+            if time.monotonic() >= end:
+                self.fail("worker is still running")
+        self.assertIn("skipped", self.factory("99", code=2))
+
+    def test_worker_count_is_bounded_and_polling_must_have_a_delay(self):
+        for option, value in [("--workers", "3"), ("--workers", "0"), ("--interval", "0")]:
+            with self.subTest(option=option, value=value):
+                self.assertIn(option, self.factory(option, value, command="watch", code=2))
+
+    def test_partial_links_do_not_starve_the_next_issue(self):
+        changed = [["2026-01-02", "stranger"]]
+        self.issues({"1": self.labelled(), "2": self.labelled(edits=changed),
+                     **{str(n): {"title": "Child", "parent": 1} for n in range(3, 104)}})
+        self.start_watch()
+        self.until(lambda: HUMAN in self.github["issues"]["2"]["labels"] or "retry in 2s" in self.output.read_text())
+        self.assertIn(HUMAN, self.github["issues"]["2"]["labels"])
+        self.until(lambda: HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn("stopped (it needs you", self.factory("1", command="status"))
+
+    def test_sibling_tickets_run_one_at_a_time(self):
+        changed = [["2026-01-02", "stranger"]]
+        self.issues({"1": self.labelled(parent=4, edits=changed), "2": self.labelled(parent=4, edits=changed),
+                     "3": self.labelled(edits=changed), "4": {"title": "Spec"}})
+        (self.fake / "hold-1").touch()
+        self.start_watch("--workers", "2")
+        self.until(lambda: HUMAN in self.github["issues"]["3"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["2"]["labels"])
+
+    def test_interruption_does_not_hide_a_new_blocker(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Blocker"}})
+        (self.fake / "flaky").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        (self.fake / "flaky").unlink()
+        self.change("1", lambda issue, _: issue.update(blockers=[2]))
+        self.assertIn("waiting (it is blocked by #2)", self.factory(command="status"))
+
+    def test_outage_waiting_for_ci_resumes_the_existing_pr(self):
+        self.issues({"1": self.labelled()})
+        down = self.fake / "no-ci-answer"
+        down.touch()
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        down.unlink()
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertEqual(len(self.github["prs"]), 1)
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_outage_fetching_the_base_after_building_retries_before_publishing(self):
+        self.issues({"1": self.labelled()})
+        # The scheduler's fetch works. Only the worker's base update fails.
+        wrapper = self.tools / "git"
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"fetch --quiet origin +refs/heads/main:"*)
+        echo "fatal: unable to access origin: The requested URL returned error: 503" >&2
+        exit 1 ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text() or "prs" in self.github)
+        self.assertIn("retry in 1s", self.output.read_text())
+        self.until(lambda: "retry in 2s" in self.output.read_text())
+        self.assertNotIn("prs", self.github)
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_a_third_issue_waits_when_both_workers_are_busy(self):
+        changed = [["2026-01-02", "stranger"]]
+        self.issues({str(n): self.labelled(edits=changed) for n in range(1, 4)})
+        for n in (1, 2):
+            (self.fake / f"hold-{n}").touch()
+        self.start_watch("--workers", "2")
+        self.until(lambda: all((self.fake / f"commenting-{n}").exists() for n in (1, 2)))
+        self.assertEqual(self.factory(command="status").count(": running"), 2)
+        self.assertNotIn(HUMAN, self.github["issues"]["3"]["labels"])
+
+    def test_bad_local_state_does_not_block_status_or_work_on_other_issues(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(edits=[["2026-01-02", "stranger"]])})
+        folder = self.repo / ".git/dev-factory"
+        folder.mkdir()
+        (folder / "1.json").write_text("{")
+        self.start_watch()
+        self.until(lambda: HUMAN in self.github["issues"]["2"]["labels"] or "retry in 2s" in self.output.read_text())
+        self.assertIn(HUMAN, self.github["issues"]["2"]["labels"])
+        self.assertIn("#1: stopped", self.factory(command="status", code=1))
+        self.assertEqual((folder / "1.json").read_text(), "{")
+
+    def test_watch_can_see_an_older_request_beyond_the_first_500(self):
+        self.issues({**{str(n): self.labelled() for n in range(501, 1, -1)},
+                     "1": self.labelled(edits=[["2026-01-02", "stranger"]])})
+        self.start_watch()
+        self.until(lambda: "#1 Add sums" in self.output.read_text() or "#2 Add sums" in self.output.read_text())
+        self.assertIn("#1 Add sums", self.output.read_text())
+
+    def test_permanent_pr_refusal_is_explained_and_handed_over(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "refuse-pr").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.assertIn("HTTP 403", self.factory(command="status"))
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("Resource not accessible", self.said())
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_provider_limit_during_build_retries_until_recovery(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "crash"}] * 4 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("usage limit", self.said())
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertEqual(len(self.github["prs"]), 1)
+
+    def test_stale_markers_do_not_keep_withdrawn_work_in_status(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "flaky").touch()
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        (self.fake / "flaky").unlink()
+        self.drop_label("1", AGENT_LABEL)
+        self.assertNotIn("#1", self.factory(command="status"))
+
+    def test_outage_during_drafting_recovers_with_a_local_base(self):
+        self.git("branch", "local-base")
+        self.issues({"1": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "crash"}] * 4 + [{}])
+        self.start_watch("--base", "local-base")
+        self.until(lambda: "waits for your approval" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn("retry in 2s", self.output.read_text())
+        self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])
+        self.assertEqual(self.said().count("# Draft "), 1)
+
+    def test_sandboxed_check_output_cannot_turn_a_failure_into_an_outage(self):
+        self.issues({"1": self.labelled()})
+        self.config(checks=("echo ECONNREFUSED && exit 1",), commit=True)
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("ECONNREFUSED", self.said())
+        self.assertFalse(self.calls("build"))
+
+    def test_provider_limit_during_acceptance_keeps_the_pr_unpublished(self):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[{"do": "crash", "error": "You've hit your Opus limit · resets 3:45pm"}] * 4 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 2s" in self.output.read_text() or "pr" in self.github)
+        self.assertNotIn("pr", self.github)
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_provider_limit_during_branch_review_retries_before_publishing(self):
+        self.issues({"1": self.labelled()})
+        self.plan(cross=[{"do": "crash"}] * 2 + [{}])
+        self.start_watch()
+        self.until(lambda: "retry in 1s" in self.output.read_text() or "pr" in self.github)
+        self.assertNotIn("pr", self.github)
+        self.until(lambda: "it is built" in self.output.read_text())
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(len(self.calls("cross")), 3)
+
+    def test_outage_checking_a_local_base_does_not_hand_over(self):
+        self.git("branch", "local-base")
+        self.issues({"1": self.labelled(SPEC)})
+        wrapper = self.tools / "git"
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"ls-remote --heads origin refs/heads/local-base"*)
+        echo "fatal: unable to access origin: No route to host" >&2
+        exit 1 ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.start_watch("--base", "local-base")
+        self.until(lambda: "retry in 2s" in self.output.read_text() or HUMAN in self.github["issues"]["1"]["labels"])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("No route to host", self.output.read_text())
+        self.assertFalse(self.calls("draft"))
