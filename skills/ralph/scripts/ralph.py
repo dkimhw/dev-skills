@@ -121,6 +121,20 @@ def git(*args, cwd, check=True, raw=False, timeout=None):
     return result.stdout if raw else result.stdout.strip()
 
 
+def ensure_claim_base(claims, read_only=False, timeout=None):
+    """History checks precede builder configuration, including in single-branch clones."""
+    base = claims.base
+    if git("rev-parse", "--verify", "-q", f"{base}^{{commit}}", cwd=claims.root, check=False):
+        return
+    name = base.removeprefix("origin/")
+    if read_only:
+        raise Busy(f"Fetch origin/{name} before checking ownership on this base")
+    git("check-ref-format", f"refs/heads/{name}", cwd=claims.root)
+    git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
+        cwd=claims.root, timeout=timeout)
+    claims.base = f"origin/{name}"
+
+
 def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=()):
     """Run it, holding the open files in `hold`. Stop it after `silent` seconds without output or `limit` seconds in all."""
     try:
@@ -283,9 +297,9 @@ class Ralph:
         """Everything that needs no worktree: the base branch, its config, and a builder whose sandbox works."""
         self.base = self.args.base or cross_review.default_branch()
         if self.args.base and not self.base.startswith("origin/") and git(
-                "rev-parse", "--verify", "-q", f"refs/heads/{self.base}", cwd=self.root, check=False) is None:
-            self.fetch(self.base)
-            self.base = f"origin/{self.base}"
+                "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
+            if git("rev-parse", "--verify", "-q", f"refs/heads/{self.base}", cwd=self.root, check=False) is None:
+                self.base = f"origin/{self.base}"
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
         self.base = git("rev-parse", "--abbrev-ref", self.base, cwd=self.root) or self.base  # origin/HEAD -> origin/main
@@ -1666,6 +1680,8 @@ class Ralph:
             self.load()  # again, now that no other run can change it
             if self.tracker.kind == "github":
                 self.claims.reserve([self.id])
+                if self.args.base:
+                    ensure_claim_base(self.claims, timeout=self.remote_timeout)
                 if url := recover_draft(self.folder, self.tracker, self.state):
                     self.state["pull_request"] = url
                     save_draft(self.folder, {"url": url})

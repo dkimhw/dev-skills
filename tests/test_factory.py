@@ -262,6 +262,17 @@ class Ownership(Factory):
         self.claim("release", "306", parent)
         self.assertIn("free", self.claim("status", "313"))
 
+    def test_unfetched_base_status_is_read_only_and_run_can_fetch_it(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        self.git("branch", "release", "main", cwd=self.tmp / "origin")
+        self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        status = self.factory("--base", "release", command="status")
+        self.assertIn("#1 Add sums: waiting", status)
+        self.assertIn("#2 Add sums: waiting", status)
+        self.assertEqual(self.git("branch", "-a", "--list", "*release"), "")
+        self.factory("1", "--base", "release")
+        self.assertEqual(self.github["pr"]["baseRefName"], "release")
+
     def test_resuming_on_a_custom_base_ignores_tickets_already_on_that_base(self):
         self.git("checkout", "-qb", "release")
         self.git("commit", "--allow-empty", "-m", "Released work\n\nRalph-Ticket: 9")

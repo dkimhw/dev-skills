@@ -32,7 +32,7 @@ import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from issue_claim import Busy, Claims, check_built, check_prs, children_of, recover_draft  # noqa: E402
-from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
+from ralph import HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -188,6 +188,8 @@ class Factory:
                 owner.inspect(numbers)
             else:
                 owner.reserve(numbers)
+            if self.args.base:
+                ensure_claim_base(owner, read_only=self.args.command == "status", timeout=REMOTE_TIMEOUT)
             built = owner.check_worktrees(self.number)
             branch = owner.draft_branch(self.issue) if own else None
             for raw in issues:

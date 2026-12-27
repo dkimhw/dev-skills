@@ -208,7 +208,10 @@ class Claims(contextlib.ExitStack):
                                 and worktree.matches(row, issue, rows[0]["path"]) and not owner_file(row["path"]).exists()):
                             self.checkout = row
                             break
-                    raise Busy(f"#{issue} has a separate worktree on {row['branch'] or 'a detached HEAD'}")
+                    reason = f"#{issue} has a separate worktree on {row['branch'] or 'a detached HEAD'}"
+                    if issue == spec and (self.folder.parent / "dev-ralph" / spec / "state.json").exists():
+                        reason += f". For a verified idle pre-upgrade Ralph checkout, see resume-legacy {spec}"
+                    raise Busy(reason)
                 else:
                     others.append(row["head"])
             # Interactive parent work can outlive its lease, just like a Ralph checkout.
@@ -312,6 +315,44 @@ def verifier(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def resume_legacy(issue, base):
+    """Explicitly bind a verified idle checkout that predates ownership markers."""
+    root = Path(worktree.worktrees(Path.cwd())[0]["path"])
+    with Claims(root, base) as claims:
+        folder = claims.folder.parent / "dev-ralph" / issue
+        path = folder / "state.json"
+        if not path.exists():
+            raise Busy(f"no recorded Ralph work on #{issue}")
+        with containment.only_one(folder / "lock", seconds=0) as lock:
+            if lock is None:
+                raise Busy("another Ralph run is active")
+            claims.reserve([issue])
+            tracker = GitHub(root, issue)
+            raw = open_issue(tracker, issue)
+            check_prs(raw)
+            children = children_of(tracker, raw)
+            tickets = [t for t in children or [raw] if t["state"] == "OPEN"]
+            claims.reserve(str(t["number"]) for t in tickets)
+            for ticket in tickets:
+                check_prs(ticket)
+            state = json.loads(path.read_text())
+            current = (state.get("current") or {}).get("id")
+            recorded = {i for i, t in state["tickets"].items() if t["outcome"] == "human"}
+            if current:
+                recorded = {current}
+            if not recorded.intersection(str(t["number"]) for t in tickets):
+                raise Busy(f"no recorded interruption or handover for an open ticket of #{issue}")
+            claims.check_worktrees(issue, resume=issue)
+            row = claims.checkout
+            branch = f"{issue}-{spec_slug(raw['title'])}"
+            expected = worktree.standard_root(root) / branch
+            if (not row or row["branch"] != branch or Path(row["path"]) != expected or Path.cwd() != expected
+                    or owner_file(expected).exists() or interactive_file(row).exists()
+                    or worktree.git("merge-base", "--is-ancestor", row["head"], claims.base, cwd=root, check=False) is None):
+                raise Busy(f"expected a pre-upgrade Ralph worktree without commits at {expected}")
+            owner_file(expected).write_text(f"{issue} {branch}")
+
+
 def interactive(args):
     with Claims(Path.cwd()) as claims:
         issue = number(args.issue)
@@ -387,6 +428,9 @@ def interactive(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    legacy = commands.add_parser("resume-legacy", help="bind a confirmed idle pre-upgrade Ralph worktree")
+    legacy.add_argument("issue")
+    legacy.add_argument("--base")
     for name in ("claim", "renew", "release", "release-stale", "status"):
         command = commands.add_parser(name)
         command.add_argument("issue")
@@ -396,6 +440,10 @@ if __name__ == "__main__":
         if name in ("renew", "release"):
             command.add_argument("token")
     try:
-        interactive(parser.parse_args())
+        args = parser.parse_args()
+        if args.command == "resume-legacy":
+            resume_legacy(number(args.issue), args.base)
+        else:
+            interactive(args)
     except (Busy, TrackerError, ValueError, OSError, worktree.Failure) as error:
         sys.exit(f"issue claim: {error}")

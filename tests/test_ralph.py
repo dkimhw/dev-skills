@@ -598,9 +598,28 @@ class OneTicket(Ralph):
 
 class Loop(Ralph):
     def test_remote_only_base(self):
-        self.git("push", "origin", "main:release")
+        self.git("branch", "release", "main", cwd=self.tmp / "origin")
+        self.assertEqual(self.git("branch", "-a", "--list", "*release"), "")
         self.ralph("--base", "release")
         self.assertEqual(self.github["pr"]["baseRefName"], "release")
+
+    def test_explicit_recovery_after_a_legacy_handover_before_first_commit(self):
+        self.issues({"2": {"title": "First"}})
+        self.plan([{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.ralph(code=2)
+        marker = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work)) / "dev-ralph-owner"
+        marker.unlink()
+        self.issues({"2": {"title": "First"}})
+        self.assertIn("resume-legacy", self.ralph(code=1))
+        self.claim("resume-legacy", "1", cwd=self.work)
+        self.plan()
+        self.ralph()
+        self.assertEqual(self.subjects(), ["First (#2)"])
+
+    def test_legacy_recovery_refuses_an_unrelated_checkout(self):
+        self.git("worktree", "add", "-b", "1-the-spec", str(self.work), "main")
+        self.assertIn("no recorded", self.claim("resume-legacy", "1", cwd=self.work, code=1))
+        self.assertIn("separate worktree", self.ralph(code=1))
 
     def test_reopened_after_merge(self):
         url = "https://github.com/o/r/pull/42"
@@ -891,6 +910,11 @@ path.write_text(json.dumps(db))
         state = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())
         self.assertEqual(state["current"]["attempts"], 0)
         self.assertIn("#2 is unfinished", self.claim("claim", "2", code=1))
+        marker = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work)) / "dev-ralph-owner"
+        marker.unlink()
+        (self.work / "uncommitted").write_text("keep this")
+        self.claim("resume-legacy", "1", cwd=self.work)
+        self.assertEqual((self.work / "uncommitted").read_text(), "keep this")
         self.git("checkout", "--detach", cwd=self.work)
         self.git("worktree", "move", str(self.work), str(self.tmp / "moved"))
         (self.repo / ".git/dev-ralph/1/state.json").write_text("{")

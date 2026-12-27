@@ -22,6 +22,8 @@ Ralph reserves a GitHub spec and its open tickets in the clone's common Git dire
 
 A separate matching worktree or an existing linked PR, including a draft, means another session may own the work. Ralph leaves it alone. Its own recorded worktree and draft can be resumed. If the checkout was removed, keep its local branch and spec title unchanged so Ralph can recreate it. If GitHub lost the reply to a draft creation, Ralph checks the PR against the recorded branch, base, commit and draft marker before resuming. A merged PR stops work unless the issue was reopened after the merge. If creation was interrupted before the checkout was recorded, treat it as an independent worktree. Check its branch, edits, and active sessions before deciding whether to remove it and retry. When GitHub returns an incomplete list of linked PRs (including more than 100), the issue waits for manual review. Other clones can see linked PRs only. Local Markdown runs keep their existing per-spec lock.
 
+For an older Ralph checkout interrupted or handed over **before its first commit**, check that no session is using it and that its edits belong to that run. From the checkout root, run `python3 <this skill's folder>/scripts/issue_claim.py resume-legacy <spec>` with the original `--base` if needed. This records ownership without editing the work or starting a builder. Then retry the original Factory or Ralph command.
+
 ## 2. Run
 
 ```sh
