@@ -215,8 +215,9 @@ class Claims(contextlib.ExitStack):
             self.checkout = None
             others = []
             for row in rows:
-                if row == rows[0] and not row["head"]:  # bare repo, no main checkout
-                    continue
+                # A bare repo has no HEAD here. An unborn branch has an all-zero id.
+                # Still match the name, but never log or adopt an unborn checkout.
+                has_commit = bool(row["head"] and row["head"].strip("0"))
                 if row != rows[0]:
                     self.check_unfinished(row, spec)
                 for issue in self.handles:
@@ -224,7 +225,7 @@ class Claims(contextlib.ExitStack):
                         continue
                     if not Path(row["path"]).is_dir():
                         raise Busy(f"#{issue} has a missing worktree")
-                    if not self.checkout:
+                    if has_commit and not self.checkout:
                         if issue == spec and self.ours(row, spec, base):
                             self.checkout = row
                             break
@@ -237,7 +238,8 @@ class Claims(contextlib.ExitStack):
                         reason += f". For a verified idle pre-upgrade Ralph checkout, see resume-legacy {spec}"
                     raise Busy(reason)
                 else:
-                    others.append(row["head"])
+                    if has_commit:
+                        others.append(row["head"])
             # Interactive parent work can outlive its lease, just like a Ralph checkout.
             mine = interactive_file(self.checkout) if self.checkout else None
             for marker in (self.folder.parent / "worktrees").glob("*/dev-implement"):

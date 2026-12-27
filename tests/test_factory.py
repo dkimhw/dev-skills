@@ -232,6 +232,21 @@ class Factory(test_ralph.Ralph):
 
 
 class Ownership(Factory):
+    def test_orphan_worktree_only_blocks_its_own_issue(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        orphan = self.tmp / "pages"
+        self.git("worktree", "add", "--detach", str(orphan), "main")
+        self.git("checkout", "--orphan", "2-docs", cwd=orphan)
+        status = self.factory(command="status")
+        self.assertIn("#1 Add sums: build", status)
+        self.assertIn("#2 has a separate worktree", status)
+        self.assertIn("worktree", self.claim("claim", "2", "--resume", code=1))
+        token = self.claim("claim", "1")
+        self.claim("renew", "1", token)
+        self.claim("release", "1", token)
+        self.factory("1")
+        self.assertIn("Closes #1", self.github["pr"]["body"])
+
     def test_remaining_work_after_squash_merge(self):
         self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
                      "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})
