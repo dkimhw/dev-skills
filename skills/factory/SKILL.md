@@ -41,6 +41,12 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next run continues where it was.
 
+## Shared issue ownership
+
+Factory checks the issue and its open tickets before dispatch and reserves them together while working. A reservation from Ralph or `dev:implement`, a separate matching worktree, or a linked pull request (including a draft) makes the spec wait. Use `status` to see why. Other independent issues can still run. Factory checks again before building each ticket and publishing. If a conflict appears during work, Factory reports a stop in the progress comment and returns 2 from `run`. It leaves the labels alone. In `watch`, a worker that stops for an ownership conflict waits at least one poll interval before retrying that issue. Resolve conflicts before resuming. `--take-over` does not bypass these checks.
+
+Reservations cover all linked worktrees in this clone. Other clones see linked PRs but cannot see a local reservation. To hold a ticket manually, use `ready-for-human` before work starts. Removing `ready-for-agent` on a child alone leaves its parent approval in place.
+
 ## Keep watching
 
 Start `watch` only when the user asks for an ongoing run. Explain that future labelled issues can spend plan or API credit and make the same GitHub changes as `run` until stopped. Use a terminal that can stay open.

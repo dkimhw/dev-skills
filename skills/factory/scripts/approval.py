@@ -24,7 +24,12 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String
   repository(owner: $owner, name: $name) { nameWithOwner owner { __typename login } issue(number: $number) {
     number title body url state createdAt author { login } parent { number }
     labels(first: 100) { nodes { name } }
-    subIssues(first: 100) { totalCount nodes { number url state } }
+    reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
+    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { number state url isDraft baseRefName headRefName mergeCommit { oid } mergedAt headRefOid } }
+    subIssues(first: 100) { totalCount nodes { number url state
+      reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { number state url isDraft baseRefName headRefName mergeCommit { oid } mergedAt headRefOid } }
+    } }
     blockedBy(first: 100) { totalCount nodes { number url state } }
     userContentEdits(first: 100) { nodes { editedAt editor { login } } }
     comments(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { databaseId body createdAt lastEditedAt author { login } } }
@@ -96,6 +101,10 @@ class Approved(GitHub):
         if answer["viewer"]["login"] != self.approver:  # or its own edits could not be told from someone else's
             raise TrackerError(f"only {self.approver}, who owns this repo, can run the factory in it")
         self.repo = repo["nameWithOwner"]
+
+    def ownership(self, number):
+        return self.fetch(number)
+
 
     def approved_at(self, raw):
         events = [e for e in raw["timelineItems"]["nodes"] if e["__typename"] == "LabeledEvent"

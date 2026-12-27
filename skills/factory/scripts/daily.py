@@ -12,6 +12,7 @@ import time
 import agenda
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
+from issue_claim import Busy
 from ralph import PATIENCE, POLL, Stop, cross_review, git, outage, plain, sandbox_check, say
 from schedule import Schedule
 from rework import said
@@ -268,7 +269,8 @@ class Daily:
         for number, labels in rows.items():
             factory.load(str(number))
             if factory.state.get("building") and factory.state.get("url") not in urls \
-                    and factory.name(AGENT) in labels and factory.name(HUMAN) not in labels:
+                    and factory.name(AGENT) in labels and factory.name(HUMAN) not in labels \
+                    and not self.elsewhere(str(number)):
                 building.append(number)
             draft = factory.state.get("draft")
             # A draft whose labels GitHub did not take waits all the same.
@@ -282,6 +284,18 @@ class Daily:
                         raise
                     drafts.append(number)  # one that cannot be read may well be waiting
         return agenda.Room(caps, urls, building, drafts)
+
+    def elsewhere(self, number):
+        """Who else has the issue now, or None. What they have is not the factory's work waiting for the user."""
+        try:
+            self.factory.look(number)
+            self.factory.check_ownership(None)
+        except Busy as error:
+            return str(error)
+        except (Missing, *self.trouble) as error:
+            if outage(error):
+                raise
+        return None
 
     def requests(self):
         """The factory's own open pull requests, oldest first."""
@@ -374,6 +388,8 @@ class Daily:
                   if request["url"] not in factory.held]
         lines += [f"- {request['url']}: merge the base into it" for _, request in self.conflicting() if request["url"] not in factory.held]
         for number in queue:
+            if number in factory.busy:
+                continue  # Rest says who has it
             try:
                 factory.look(number)
                 step, _ = factory.next_step()
@@ -469,6 +485,10 @@ class Daily:
                     factory.look(row["number"])
                     paused = (factory.state.get("paused") or {}).get("reason")
                     why = f"stopped, and will be tried again: {paused}" if paused else factory.status(str(row["number"]))[1]
+                    taken = factory.busy.get(str(row["number"]))
+                    if not taken and factory.name(AGENT) in labels:  # which says more than, say, that a cap is full
+                        taken = self.elsewhere(str(row["number"]))
+                    why = taken or why
                     lines.append(f"- #{row['number']} {plain(factory.issue['title'])}: {plain(self.public(why))}")
                 except (Missing, *self.trouble) as error:
                     lines.append(f"- #{row['number']}: could not be read. {plain(self.public(str(error)))[:300]}")

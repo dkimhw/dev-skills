@@ -12,6 +12,7 @@ built. Only a person adds those two labels. Exit codes: 0 nothing needs a person
 1 stopped early, 130 interrupted.
 """
 import argparse
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -35,7 +36,8 @@ from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  #
 from daily import Daily  # noqa: E402
 from schedule import Schedule  # noqa: E402
 from rework import Rework  # noqa: E402
-from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
+from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft  # noqa: E402
+from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -73,6 +75,8 @@ class Factory(Rework):
         self.folder.mkdir(exist_ok=True)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
         self.held = {}  # pull requests that rework was not allowed to touch, and why
+        self.busy = {}  # issues this process stopped on because someone else has them, and why
+        self.blocked = False  # whether the issue just worked on is someone else's for now
         self.room = None  # the daily run's caps, which `run` and `watch` do not have
         self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
 
@@ -161,7 +165,55 @@ class Factory(Rework):
 
     # --- deciding ----------------------------------------------------------------------
 
-    def next_step(self):
+    def next_step(self, claims=None):
+        try:
+            try:
+                step, why = self.request()
+            except Untrusted:
+                self.check_ownership(claims)  # a handover also changes the issue
+                raise
+            if step != "wait":
+                self.check_ownership(claims)
+            return step, why
+        except Busy as error:
+            self.blocked = True
+            return "wait", str(error)
+
+    def refresh_ownership(self):
+        self.issue = self.tracker.fetch(self.number)
+        if self.issue["state"] != "OPEN":
+            raise Busy(f"#{self.number} is closed")
+        self.check_ownership(self.claims)
+
+    def check_ownership(self, claims):
+        children = children_of(self.tracker, self.issue)
+        issues = [self.issue] + [child for child in children if child["state"] == "OPEN"]
+        numbers = [str(raw["number"]) for raw in issues]
+        state = self.folder.parent / "dev-ralph" / self.number / "state.json"
+        try:
+            saved = json.loads(state.read_text()) if state.exists() else {}
+            own = recover_draft(state.parent, self.tracker, saved)
+        except (ValueError, AttributeError):
+            raise Busy(f"Check the damaged Ralph state for #{self.number}")
+        # A scheduler probe releases immediately. A worker holds through publication.
+        context = contextlib.nullcontext(claims) if claims is not None else Claims(self.root, self.args.base)
+        with context as owner:
+            if claims is None:
+                owner.inspect(numbers)
+            else:
+                owner.reserve(numbers)
+            if self.args.base:
+                ensure_claim_base(owner, read_only=self.args.command == "status", timeout=REMOTE_TIMEOUT)
+            built = owner.check_worktrees(self.number)
+            branch = owner.draft_branch(self.issue, saved.get("after_pr")) if own else None
+            for raw in issues:
+                check_prs(raw, own, owner.base, branch)
+            if owner.checkout and merged_partial(built, children, own, branch, owner.checkout["head"], owner.base):
+                return  # Ralph starts the remaining tickets on a new branch from the updated base.
+            check_built(built, [{"id": str(t["number"]), "closed": t["state"] == "CLOSED"}
+                                for t in children or [self.issue]])
+
+    def request(self):
         """Return (what to do, why). Reads only."""
         labels, draft = self.issue["labels"], self.state.get("draft")
         if self.issue["state"] != "OPEN":
@@ -358,10 +410,13 @@ class Factory(Rework):
 
     def work_on(self, number, upkeep=None):
         marker = self.folder / f"{number}.running"
-        with marker.open("w") as file:
+        resumed, self.blocked = marker.exists(), False
+        with marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
             fcntl.flock(file, fcntl.LOCK_EX)
             code = self.process(number, upkeep)
-            if code != 1:
+            # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
+            unfinished = self.args.command == "daily" and self.blocked and (resumed or self.state.get("building"))
+            if code != 1 and not unfinished:
                 marker.unlink()
             return code
 
@@ -384,11 +439,22 @@ class Factory(Rework):
                 say(f"  Rework: {len(found)} comment(s) on {request['url']}" if found else f"  Merge the base into {request['url']}")
                 code = self.rework(request, found) if found else self.merge(request)
             else:
-                step, why = self.next_step()
+                step, why = self.next_step(self.claims)
                 self.step = step
                 say(f"  {step.capitalize()}: {why}")
                 code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel,
                         "publish": self.publish, "build": self.build}[step]()
+        except Busy as error:
+            say(f"  Stopped: {error}")
+            self.blocked = True
+            if upkeep:
+                self.held[upkeep[0]["url"]] = str(error)  # for the report, and so no merge is tried either
+            else:
+                self.busy[number] = str(error)  # the check before dispatch may not see this one
+            if self.state.get("comment") and not upkeep:  # nothing about the build changed, so its comment stands
+                self.progress(f"stopped. {plain(str(error))} Review the branch before continuing.")
+            # A worker-only conflict may still look ready to the scheduler. Back off this issue.
+            return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
             if self.state.get("comment"):
@@ -491,6 +557,7 @@ class Factory(Rework):
             text = draft["pending"]
             match = next((c for c in self.issue["comments"]["nodes"] if str(c["databaseId"]) not in draft["heard"]
                           and login(c["author"]) == self.tracker.approver and c["body"] == f"{MARK}\n{text}"), None)
+            self.refresh_ownership()
             draft["comment"] = match["databaseId"] if match else self.comment(text)
             del draft["pending"]
             self.save()
@@ -605,12 +672,14 @@ class Factory(Rework):
             text = f"{body}\n\n{ORIGINAL}\n<details><summary>The original request</summary>\n\n{original}\n\n</details>"
             draft["wrote"] = text.replace("\r\n", "\n").strip()  # to recognize it, if this is stopped right after the edit
             self.save()
+            self.refresh_ownership()
             self.gh("issue", "edit", self.number, "--body-file", "-", text=text)
             draft["described"] = True
             self.save()
         for number, ticket in enumerate(draft["tickets"], 1):
             title = plain(ticket["title"].strip())
             if str(number) not in made:
+                self.refresh_ownership()
                 blockers = [made[str(b)] for b in ticket["blocked_by"]]
                 made[str(number)] = there.get(title) or self.gh(
                     "issue", "create", "--title", title, "--body-file", "-", "--parent", self.number,
@@ -668,7 +737,7 @@ class Factory(Rework):
         self.state["building"] = True  # it holds a place under the review cap until its pull request does
         self.save()
         self.watch_tickets(ralph)
-        code = ralph.run_alone()
+        code = ralph.run_alone(self.claims)
         self.tracker.label = AGENT
         self.issue = self.tracker.fetch(self.number)
         url = ralph.state["finish"].get("url") if ralph.done() else None
@@ -864,13 +933,13 @@ def main():
         else:
             p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
             p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
+        p.add_argument("--base", help="the branch to build on (default: the default branch)")
         if name == "watch":
             p.add_argument("--workers", type=int, choices=(1, 2), default=1, help="concurrent issues (default: 1)")
             p.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
         if name != "status":
             p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
             p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
-            p.add_argument("--base", help="the branch to build on (default: the default branch)")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
     args = parser.parse_args()

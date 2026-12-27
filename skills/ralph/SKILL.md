@@ -16,6 +16,16 @@ The script is `scripts/ralph.py` in this skill's folder. It does the work, not y
 - `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail. `worktree.setup` does get the network and can read the main checkout, but not the home folder. It runs again when a merge of the base branch changes the packages, so it must be safe to repeat.
 - Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets (at least 3), two reviews of each, and a few more runs to fix what cross-review and CI find, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
 
+## Shared issue ownership
+
+Ralph reserves a GitHub spec and its open tickets in the clone's common Git directory. With `--ticket` it reserves the spec and only the selected ticket. Factory and `dev:implement` use the same reservations. Automatic claims release when the run and its guarded commands exit. Use `python3 <this skill's folder>/scripts/issue_claim.py status <number>` to check a reservation. Interactive reservations and stale recovery are described in `dev:implement`.
+
+A separate matching worktree or an existing linked PR, including a draft, means another session may own the work. Ralph leaves it alone. Its own recorded worktree and draft can be resumed. If the checkout was removed, keep its local branch and spec title unchanged so Ralph can recreate it. If GitHub lost the reply to a draft creation, Ralph checks the PR against the recorded branch, base, commit and draft marker before resuming. A merged PR stops work unless the issue was reopened after the merge. If creation was interrupted before the checkout was recorded, treat it as an independent worktree. Check its branch, edits, and active sessions before deciding whether to remove it and retry. When GitHub returns an incomplete list of linked PRs (including more than 100), the issue waits for manual review. Other clones can see linked PRs only. Local Markdown runs keep their existing per-spec lock.
+
+If a partial draft was squash-merged or rebased, Ralph can continue the remaining tickets on a new branch from the updated base. It checks that its recorded PR merged the exact checkout commit and accounts for all the tickets on that branch. The previous branch is kept. Uncommitted work or uncertain ownership stops the run for review.
+
+For an older Ralph checkout interrupted or handed over **before its first commit**, check that no session is using it and that its edits belong to that run. From the checkout root, run `python3 <this skill's folder>/scripts/issue_claim.py resume-legacy <spec>` with the original `--base` if needed. This records ownership without editing the work or starting a builder. Then retry the original Factory or Ralph command.
+
 ## 2. Run
 
 ```sh
