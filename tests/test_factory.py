@@ -58,11 +58,13 @@ def now():
 def link(n):
     prs = [{"url": url, "state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefName": "elsewhere"} for url in issues[str(n)].get("closing", [])]
     if "includeClosedPrs: true" in " ".join(args):
-        prs += [{"url": url, "state": "MERGED"} for url in issues[str(n)].get("merged", [])]
+        prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in issues[str(n)].get("merged", [])]
     for pr in prs:
         if pr["url"] == db.get("pr", {}).get("url"):
             pr.update(db["pr"], headRefName=db["pr"]["head"])
-    return {"number": int(n), "url": issues[str(n)].get("url", f"https://github.com/me/r/issues/{n}"), "state": issues[str(n)].get("state", "OPEN"),
+    reopened = issues[str(n)].get("reopened") if "REOPENED_EVENT" in " ".join(args) else None
+    return {"reopens": {"nodes": [{"createdAt": reopened}] if reopened else []},
+            "number": int(n), "url": issues[str(n)].get("url", f"https://github.com/me/r/issues/{n}"), "state": issues[str(n)].get("state", "OPEN"),
             "closedByPullRequestsReferences": {"totalCount": len(prs) + issues[str(n)].get("incomplete", 0), "nodes": prs}}
 
 def links(numbers):
@@ -269,6 +271,9 @@ class Ownership(Factory):
         self.factory("1", "--base", "release")
         self.add_label("1", AGENT_LABEL)
         self.change("1", lambda i, db: i.update(closing=[db["pr"]["url"]]))
+        self.git("branch", "-f", "release", "main")
+        self.assertIn("Add sums: build", self.factory("1", "--base", "release", command="status"))
+        self.git("branch", "-D", "release")
         self.assertIn("Build:", self.factory("1", "--base", "release"))
 
     def test_status_does_not_create_claims_and_partial_pr_data_only_blocks_one_issue(self):
@@ -298,6 +303,8 @@ class Ownership(Factory):
     def test_merged_pr_blocks_a_still_open_ticket(self):
         self.issues({"312": self.labelled(merged=["https://github.com/me/r/pull/412"])})
         self.assertIn("pull/412", self.factory("312", command="status"))
+        self.change("312", lambda issue, _: issue.update(reopened="2026-01-03T00:00:00Z"))
+        self.assertIn("Add sums: build", self.factory("312", command="status"))
 
     def test_interactive_claim_checks_existing_work_and_rechecks_before_commit(self):
         self.issues({"312": self.labelled()})
@@ -394,7 +401,9 @@ if role == 'cross':
     data['issues']['312']['state'] = 'CLOSED'
     path.write_text(json.dumps(data))
 if role in DEFAULTS:"""))
-        self.assertIn("#312 is closed", self.factory("306"))
+        self.assertIn("#312 is closed", self.factory("306", code=2))
+        self.assertIn("stopped", self.said("306"))
+        self.assertNotIn(HUMAN, self.github["issues"]["306"]["labels"])
         self.factory("306")
         self.assertEqual(len(self.calls("build")), 1)
         self.assertNotIn("pr", self.github)

@@ -31,16 +31,24 @@ def number(value):
     return str(int(str(value).lstrip("#")))
 
 
-def check_prs(raw, own=None, base=None, checkout=None):
+def spec_slug(title):
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "spec"
+
+
+def check_prs(raw, own=None, base=None, branch=None):
     issue, found = raw["number"], raw["closedByPullRequestsReferences"]
     if found["totalCount"] != len(found["nodes"]):
         raise Busy(f"#{issue} has an incomplete list of linked pull requests")
     for pr in found["nodes"]:
         if pr["state"] == "CLOSED":
             continue
+        if pr["state"] == "MERGED" and pr.get("mergedAt"):
+            # GitHub timestamps are UTC. A later reopening starts a new round of work.
+            if any(event["createdAt"] > pr["mergedAt"] for event in raw["reopens"]["nodes"]):
+                continue
         if (pr["state"] == "OPEN" and pr["url"] == own and pr["isDraft"]
                 and pr["baseRefName"] == base.removeprefix("origin/")
-                and checkout and pr["headRefName"] == checkout["branch"]):
+                and branch and pr["headRefName"] == branch):
             continue
         raise Busy(f"#{issue} already has {pr['url']}")
 
@@ -53,16 +61,39 @@ def children_of(tracker, raw):
     return children
 
 
-def check_open(tracker, issue, own=None, base=None, checkout=None):
+def open_issue(tracker, issue):
     raw = tracker.ownership(issue)
     if raw["state"] != "OPEN":
         raise Busy(f"#{issue} is closed")
-    check_prs(raw, own, base, checkout)
     return raw
 
 
 def own_pr(state):
     return state.get("pull_request") or state.get("finish", {}).get("url")
+
+
+def save_draft(folder, record):
+    tmp = folder / "draft.tmp"
+    tmp.write_text(json.dumps(record))
+    tmp.replace(folder / "draft.json")
+
+
+def recover_draft(folder, tracker, state):
+    """Keep the PR identity independent of progress, even if create lost its reply."""
+    path = folder / "draft.json"
+    if not path.exists():
+        return own_pr(state)
+    record = json.loads(path.read_text())
+    if record.get("url"):
+        return record["url"]
+    found = json.loads(tracker.gh("pr", "list", "--head", record["branch"], "--state", "open",
+                                  "--json", "url,body,headRefName,headRefOid,isCrossRepository,isDraft,baseRefName"))
+    if len(found) == 1:
+        pr = found[0]
+        if (pr["isDraft"] and not pr["isCrossRepository"] and pr["headRefName"] == record["branch"]
+                and pr["baseRefName"] == record["base"] and pr["headRefOid"] == record["head"]
+                and record["marker"] in pr["body"]):
+            return pr["url"]
 
 
 def check_built(built, tickets):
@@ -85,6 +116,9 @@ class Claims(contextlib.ExitStack):
             raise ValueError("not in a git repository")
         self.root = root
         self.base = base or worktree.default_base(root)
+        if base and not base.startswith("origin/") and worktree.git(
+                "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}", cwd=root, check=False):
+            self.base = f"origin/{base}"
         self.folder = common / "dev-claims"
         self.handles = {}
 
@@ -225,6 +259,16 @@ class Claims(contextlib.ExitStack):
         return set(worktree.git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)",
                                 *heads, "--not", base, "--", cwd=self.root).split())
 
+    def draft_branch(self, spec):
+        if self.checkout:
+            return self.checkout["branch"]
+        # Worktree cleanup leaves branches behind. Only accept the exact branch prepare() will reuse.
+        name = f"{spec['number']}-{spec_slug(spec['title'])}"
+        head = worktree.git("rev-parse", "--verify", "-q", f"refs/heads/{name}", cwd=self.root, check=False)
+        tickets = {str(t["number"]) for t in spec["subIssues"]["nodes"] or [spec]}
+        if head and self.committed([head], self.base) & tickets:
+            return name
+
     def ours(self, row, spec, base):
         if row["locked"] or Path(row["path"]).parent != worktree.standard_root(self.root) or not row["branch"]:
             return False
@@ -232,8 +276,15 @@ class Claims(contextlib.ExitStack):
         if record.exists():
             return record.read_text() == f"{spec} {row['branch']}"
         # A legacy checkout needs a local Ralph commit at the tip and a ticket in this spec.
-        last = worktree.git("reflog", "show", "-1", "--format=%gs", "HEAD", cwd=row["path"])
-        if not last.startswith(("commit:", "commit (amend):", "commit (merge):")):
+        # A reset after a handover may have restored a commit made in this same checkout.
+        history = worktree.git("reflog", "show", "--format=%H %gs", "HEAD", cwd=row["path"])
+        for entry in history.splitlines():
+            head, _, action = entry.partition(" ")
+            if head == row["head"] and action.startswith(("commit:", "commit (amend):", "commit (merge):")):
+                break
+            if not action.startswith("reset:"):
+                return False
+        else:
             return False
         tip = worktree.git("log", "-1", "--format=%(trailers:key=Ralph-Ticket,valueonly)"
                            "%(trailers:key=Ralph-Fix,valueonly)%(trailers:key=Ralph-Merge,valueonly)",
@@ -289,7 +340,8 @@ def interactive(args):
                 return
             token = args.token
         tracker = GitHub(Path.cwd(), issue)
-        raw = check_open(tracker, issue)
+        raw = open_issue(tracker, issue)
+        check_prs(raw)
         children = [child for child in children_of(tracker, raw) if child["state"] == "OPEN"]
         numbers = sorted(str(child["number"]) for child in children)
         if args.command == "renew" and numbers != record["children"]:

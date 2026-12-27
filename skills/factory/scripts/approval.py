@@ -21,9 +21,11 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String
   repository(owner: $owner, name: $name) { nameWithOwner owner { __typename login } issue(number: $number) {
     number title body url state createdAt author { login } parent { number }
     labels(first: 100) { nodes { name } }
-    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName } }
+    reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
+    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName mergedAt } }
     subIssues(first: 100) { totalCount nodes { number url state
-      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName } }
+      reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName mergedAt } }
     } }
     blockedBy(first: 100) { totalCount nodes { number url state } }
     userContentEdits(first: 100) { nodes { editedAt editor { login } } }

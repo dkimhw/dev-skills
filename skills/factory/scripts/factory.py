@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
-from issue_claim import Busy, Claims, check_built, check_prs, children_of, own_pr  # noqa: E402
+from issue_claim import Busy, Claims, check_built, check_prs, children_of, recover_draft  # noqa: E402
 from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
@@ -178,7 +178,7 @@ class Factory:
         numbers = [str(raw["number"]) for raw in issues]
         state = self.folder.parent / "dev-ralph" / self.number / "state.json"
         try:
-            own = own_pr(json.loads(state.read_text())) if state.exists() else None
+            own = recover_draft(state.parent, self.tracker, json.loads(state.read_text()) if state.exists() else {})
         except (ValueError, AttributeError):
             raise Busy(f"Check the damaged Ralph state for #{self.number}")
         # A scheduler probe releases immediately. A worker holds through publication.
@@ -189,8 +189,9 @@ class Factory:
             else:
                 owner.reserve(numbers)
             built = owner.check_worktrees(self.number)
+            branch = owner.draft_branch(self.issue) if own else None
             for raw in issues:
-                check_prs(raw, own, owner.base, owner.checkout)
+                check_prs(raw, own, owner.base, branch)
             check_built(built, [{"id": str(t["number"]), "closed": t["state"] == "CLOSED"}
                                 for t in children or [self.issue]])
 
@@ -390,8 +391,10 @@ class Factory:
             code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
                     "build": self.build}[step]()
         except Busy as error:
-            say(f"  Waiting: {error}")
-            return 0
+            say(f"  Stopped: {error}")
+            if self.state.get("comment"):
+                self.progress(f"stopped. {plain(str(error))} Review the branch before continuing.")
+            return 2
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
             if self.state.get("comment"):

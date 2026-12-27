@@ -109,8 +109,10 @@ if verb == ["api", "graphql"]:
             if pr["url"] == db.get("pr", {}).get("url") and "isDraft" in " ".join(args):
                 pr.update(db["pr"])
         if "includeClosedPrs: true" in " ".join(args):
-            prs += [{"url": url, "state": "MERGED"} for url in ticket.get("merged", [])]
-        return {"number": int(n), "url": f"https://github.com/o/r/issues/{n}", "state": ticket.get("state", "OPEN"),
+            prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in ticket.get("merged", [])]
+        reopened = [{"createdAt": ticket["reopened"]}] if ticket.get("reopened") and "REOPENED_EVENT" in " ".join(args) else []
+        return {"number": int(n), "title": ticket["title"], "reopens": {"nodes": reopened},
+                "url": f"https://github.com/o/r/issues/{n}", "state": ticket.get("state", "OPEN"),
                 "closedByPullRequestsReferences": {"nodes": prs, "totalCount": len(prs)}}
     tickets = [link(n) for n in db["issues"][issue].get("tickets", [])]
     print(json.dumps({"data": {"repository": {"issue": {**link(issue), "subIssues": {"nodes": tickets, "totalCount": len(tickets)}}}}}))
@@ -135,6 +137,12 @@ elif verb == ["pr", "list"]:
 elif verb == ["pr", "create"]:
     assert "--draft" in args
     db["pr"] = {"number": 7, "headRefName": option("--head"), "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
+    db["pr"]["isCrossRepository"] = False
+    db["pr"]["headRefOid"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if db.pop("lost_reply", False):
+        db["issues"]["1"]["closing"] = [db["pr"]["url"]]
+        path.write_text(json.dumps(db))
+        sys.exit("lost reply")
     print(db["pr"]["url"])
 elif verb == ["pr", "edit"]:
     db["pr"]["body"] = sys.stdin.read()
@@ -589,6 +597,44 @@ class OneTicket(Ralph):
 
 
 class Loop(Ralph):
+    def test_remote_only_base(self):
+        self.git("push", "origin", "main:release")
+        self.ralph("--base", "release")
+        self.assertEqual(self.github["pr"]["baseRefName"], "release")
+
+    def test_reopened_after_merge(self):
+        url = "https://github.com/o/r/pull/42"
+        self.issues({"2": {"title": "First", "merged": [url], "reopened": "2026-01-01T00:00:00Z"}})
+        self.assertIn(url, self.claim("claim", "2", code=1))
+        self.issues({"2": {"title": "First", "merged": [url], "reopened": "2026-01-03T00:00:00Z"}})
+        self.claim("release", "2", self.claim("claim", "2"))
+        self.ralph()
+
+    def test_recovers_a_draft_when_the_create_reply_and_state_are_lost(self):
+        self.issues({"2": {"title": "First"}}, lost_reply=True)
+        self.assertIn("lost reply", self.ralph(code=1))
+        (self.repo / ".git/dev-ralph/1/state.json").unlink()
+        db = self.github
+        original = db["pr"]["body"]
+        db["pr"]["body"] = "Somebody else's draft"
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.assertIn(db["pr"]["url"], self.ralph(code=1))
+        db["pr"]["body"] = original
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.ralph()
+        self.assertEqual(len([c for c in self.lines("gh-log") if c[:2] == ["pr", "create"]]), 1)
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_returns_to_existing_draft_branch_after_checkout_removed(self):
+        self.issues({"2": {"title": "First"}})
+        self.ralph()
+        pr = self.github["pr"]
+        self.git("worktree", "remove", "--force", str(self.work))
+        self.issues({"2": {"title": "First", "closing": [pr["url"]]}, "3": {"title": "Next"}}, pr=pr)
+        self.ralph()
+        self.assertIn("Closes #3", self.github["pr"]["body"])
+        self.assertEqual(self.subjects(), ["First (#2)", "Next (#3)"])
+
     def test_merged_pr_blocks_claim_and_standalone_run(self):
         url = "https://github.com/o/r/pull/42"
         self.issues({"2": {"title": "First", "merged": [url]}})
@@ -654,6 +700,8 @@ class Loop(Ralph):
         marker = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work)) / "dev-ralph-owner"
         marker.unlink()
         self.git("commit", "--allow-empty", "-m", "Follow-up\n\nRalph-Fix: fix-1", cwd=self.work)
+        self.git("reset", "--hard", "HEAD", cwd=self.work)
+        path.with_name("draft.json").unlink(missing_ok=True)
         state.pop("pull_request", None)
         path.write_text(json.dumps(state))
         pr = self.github["pr"]

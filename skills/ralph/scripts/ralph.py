@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -29,7 +30,8 @@ for folder in ("cross-review/scripts", "setup/scripts"):
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
-from issue_claim import Busy, Claims, check_built, check_open, check_prs, children_of, own_pr, owner_file  # noqa: E402
+from issue_claim import (Busy, Claims, check_built, check_prs, children_of, open_issue, own_pr, owner_file,  # noqa: E402
+                         recover_draft, save_draft, spec_slug)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
@@ -280,6 +282,10 @@ class Ralph:
     def configure(self):
         """Everything that needs no worktree: the base branch, its config, and a builder whose sandbox works."""
         self.base = self.args.base or cross_review.default_branch()
+        if self.args.base and not self.base.startswith("origin/") and git(
+                "rev-parse", "--verify", "-q", f"refs/heads/{self.base}", cwd=self.root, check=False) is None:
+            self.fetch(self.base)
+            self.base = f"origin/{self.base}"
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
         self.base = git("rev-parse", "--abbrev-ref", self.base, cwd=self.root) or self.base  # origin/HEAD -> origin/main
@@ -323,7 +329,7 @@ class Ralph:
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
-        slug = re.sub(r"[^a-z0-9]+", "-", spec["title"].lower()).strip("-")[:40].strip("-") or "spec"
+        slug = spec_slug(spec["title"])
         options = []
         if self.tracker.kind == "github":
             self.claims.base = self.base
@@ -926,7 +932,7 @@ class Ralph:
     def do_ticket(self, ticket, limit):
         if self.tracker.kind == "github":
             self.claims.check_worktrees(self.id)
-            check_open(self.tracker, ticket["id"], own_pr(self.state), self.base, self.claims.checkout)
+            check_prs(open_issue(self.tracker, ticket["id"]), own_pr(self.state), self.base, self.branch)
             (self.folder / "building").write_text(ticket["id"])
         say(f"{self.tracker.ref(ticket['id'])} {ticket['title']}")
         try:
@@ -1440,9 +1446,15 @@ class Ralph:
             self.gh("pr", "edit", str(found[0]["number"]), "--body-file", "-", text=body)
             number, url = found[0]["number"], found[0]["url"]
         else:
+            if self.tracker.kind == "github":
+                marker = f"<!-- ralph:draft:{secrets.token_hex(16)} -->"
+                save_draft(self.folder, {"branch": self.branch, "base": target, "head": self.head(), "marker": marker})
+                text += f"\n{marker}"
             url = self.gh("pr", "create", "--draft", "--base", target, "--head", self.branch,
                           "--title", plain(self.spec_title), "--body-file", "-", text=text).strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[1])
+        if self.tracker.kind == "github":
+            save_draft(self.folder, {"url": url})
         self.state["finish"]["url"] = url
         self.state["pull_request"] = url  # finish is reset for another round of work
         self.save()
@@ -1630,7 +1642,9 @@ class Ralph:
             selected = [t for t in tickets if not t["closed"] and (not wanted or wanted == t["id"])]
             self.claims.reserve(t["id"] for t in selected)
             self.claims.check_worktrees(self.id)
-            raw = check_open(self.tracker, self.id, own, self.claims.base, self.claims.checkout)
+            raw = open_issue(self.tracker, self.id)
+            branch = self.claims.draft_branch(raw) if own else None
+            check_prs(raw, own, self.claims.base, branch)
             children = children_of(self.tracker, raw)
             live = {str(t["number"]): t for t in children or [raw]}
             if hasattr(self, "work"):
@@ -1639,7 +1653,7 @@ class Ralph:
                 issue = ticket["id"]
                 if issue not in live or live[issue]["state"] != "OPEN":
                     raise Busy(f"#{issue} closed or left this spec while checking ownership")
-                check_prs(live[issue], own, self.claims.base, self.claims.checkout)
+                check_prs(live[issue], own, self.claims.base, branch)
             self.lock = (self.lock[0], *self.claims.handles.values())
 
     def run_alone(self, claims=None):
@@ -1650,10 +1664,11 @@ class Ralph:
                 raise Stop("another run is working on this spec, or what a killed run started has not stopped yet")
             self.lock = (lock,)
             self.load()  # again, now that no other run can change it
-            if url := own_pr(self.state):
-                self.state["pull_request"] = url  # preserve legacy finish.url across review rounds
             if self.tracker.kind == "github":
                 self.claims.reserve([self.id])
+                if url := recover_draft(self.folder, self.tracker, self.state):
+                    self.state["pull_request"] = url
+                    save_draft(self.folder, {"url": url})
                 self.reserve_tickets(self.tracker.tickets())
             try:
                 return self.run()
