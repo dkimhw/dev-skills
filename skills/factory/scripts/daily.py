@@ -6,14 +6,15 @@ import os
 import re
 import time
 
-from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Withdrawn, login
+import agenda
+from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
-from ralph import git, plain, sandbox_check, say
+from ralph import Stop, cross_review, git, outage, plain, sandbox_check, say
 from tracker import HUMAN
 
 REPORT_MARK = "<!-- dev-factory:report -->"
 RUN_MARK = "<!-- dev-factory:run {} -->"
-SECTIONS = ("Review", "Answer", "Rest")
+SECTIONS = ("Review", "Answer", "Next", "Rest")
 MAX_REPORT = 60000
 UNREAD = "Could not be read."
 RALPH_STOPPED = "Ralph stopped on this ticket."  # how ralph starts its hand-over comment
@@ -45,7 +46,7 @@ class Daily:
                     raise
                 except Exception as error:  # an unforeseen failure is reported like any other
                     say(f"  Stopped: {error}")
-                    outcome, why = "Failed", str(error) or type(error).__name__
+                    outcome, why = "Stopped early" if outage(error) else "Failed", str(error) or type(error).__name__
             needs = self.report(identity, outcome, why)
         if held and outcome == "Finished" and needs is not None:
             return 2 if needs else 0
@@ -71,11 +72,19 @@ class Daily:
         git("worktree", "prune", cwd=factory.root)
         git("fetch", "--quiet", "origin", cwd=factory.root, timeout=factory.remote_timeout)
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
-        last = None
-        for number in factory.candidates():
+        agenda.settings(factory.root, self.base())  # a bad setting fails the run before it does anything
+        last, taken, changed = None, set(), True
+        while True:
+            if changed:  # the queue and what there is room for are read again after each issue
+                queue, factory.room = self.queue(), self.room()
+            if (number := next((n for n in queue if n not in taken), None)) is None:
+                return "Finished", ""
+            taken.add(number)
             factory.stopped = factory.step = None
-            if factory.work_on(number) != 1:
-                if factory.step != "wait":  # an issue with nothing to do says nothing about the trouble
+            code = factory.work_on(number)
+            changed = factory.step != "wait"
+            if code != 1:
+                if changed:  # an issue with nothing to do says nothing about the trouble
                     last = None
                 continue
             kind, reason = factory.stopped
@@ -86,7 +95,54 @@ class Daily:
             if reason == last:
                 return "Failed", f"two issues in a row stopped for the same reason: {reason}"
             last = reason
-        return "Finished", ""
+
+    # --- what there is to do ------------------------------------------------------------
+
+    def base(self):
+        name = self.factory.args.base or cross_review.default_branch() or "main"
+        remote = f"origin/{name}"
+        return remote if git("rev-parse", "--verify", "-q", remote, cwd=self.factory.root, check=False) else name
+
+    def open_issues(self):
+        return json.loads(self.tracker().gh("issue", "list", "--state", "open", "--limit", "1000", "--json",
+                                            "number,body,labels,createdAt,blockedBy,parent"))
+
+    def queue(self):
+        return agenda.ordered(self.factory.candidates(), self.open_issues(), self.factory.name("bug"), self.tracker().repo)
+
+    def room(self):
+        """Count what waits for the user."""
+        factory = self.factory
+        caps = agenda.settings(factory.root, self.base())
+        requests = self.requests()
+        urls = {request["url"] for request in requests}
+        rows = {row["number"]: {label["name"] for label in row["labels"]} for row in self.open_issues()}
+        building, drafts = [], []
+        for number, labels in rows.items():
+            factory.load(str(number))
+            if factory.state.get("building") and factory.state.get("url") not in urls \
+                    and factory.name(AGENT) in labels and factory.name(HUMAN) not in labels:
+                building.append(number)
+            draft = factory.state.get("draft")
+            # A draft whose labels GitHub did not take waits all the same.
+            if factory.name(APPROVAL) in labels or draft and not draft.get("published"):
+                try:
+                    factory.look(number)
+                    if self.waits_for_approval():
+                        drafts.append(number)
+                except (Missing, *self.trouble) as error:
+                    if outage(error):
+                        raise
+                    drafts.append(number)  # one that cannot be read may well be waiting
+        return agenda.Room(caps, urls, building, drafts)
+
+    def requests(self):
+        """The factory's own open pull requests, oldest first."""
+        tracker = self.tracker()
+        found = json.loads(tracker.gh("pr", "list", "--state", "open", "--author", "@me", "--limit", "200", "--json",
+                                      "number,title,url,body,author,additions,deletions,isDraft"))
+        return [request for request in sorted(found, key=lambda r: r["number"])
+                if PR_MARK in request["body"] and login(request["author"]) == tracker.approver]
 
     # --- the report -----------------------------------------------------------------
 
@@ -114,8 +170,14 @@ class Daily:
             sections["Review"], covered = self.review()
         except self.trouble:
             sections["Review"] = [UNREAD]
+        coming = set()
+        self.factory.room = None
         try:
-            sections["Rest"] = self.rest(answered | covered)
+            sections["Next"], coming = self.coming()
+        except (Stop, *self.trouble):
+            sections["Next"] = [UNREAD]
+        try:
+            sections["Rest"] = self.rest(answered | covered | coming)
         except self.trouble:
             sections["Rest"] = [UNREAD]
         first = f"**{outcome}:** {why}" if why else f"**{outcome}.**"
@@ -130,15 +192,10 @@ class Daily:
         return "\n".join(head), needs
 
     def review(self):
-        """The factory's own open pull requests, oldest first, and the numbers of the issues they close."""
-        tracker = self.tracker()
-        found = json.loads(tracker.gh("pr", "list", "--state", "open", "--author", "@me", "--limit", "200", "--json",
-                                      "number,title,url,body,author,additions,deletions,isDraft"))
+        """A line or more for each of the factory's pull requests, and the numbers of the issues they close."""
         lines, covered = [], set()
-        for request in sorted(found, key=lambda r: r["number"]):
+        for request in self.requests():
             body = request["body"].replace("\r\n", "\n")
-            if PR_MARK not in body or login(request["author"]) != tracker.approver:
-                continue
             closed = [int(n) for n in re.findall(r"\bCloses #(\d+)", body)]
             covered.update(closed)
             tickets = ", ".join(f"#{n}" for n in dict.fromkeys(closed))
@@ -149,6 +206,41 @@ class Daily:
             if check and check[1].strip() != "Nothing.":
                 lines += [f"  {line}" for line in check[1].strip().splitlines()]
         return lines, covered
+
+    def coming(self):
+        """What the next run would take, in order, if nothing is reviewed in between, and those numbers.
+
+        Leaves `factory.room` as full as that would make it, so that what is left says why.
+        """
+        factory = self.factory
+        queue, room = self.queue(), self.room()
+        factory.room = room
+        lines, numbers = [], set()
+        for number in queue:
+            try:
+                factory.look(number)
+                step, _ = factory.next_step()
+                split = step == "build" and factory.to_split(factory.approved(AGENT))
+            except (Missing, Withdrawn, Untrusted, *self.trouble):
+                continue  # Rest says what is wrong with it
+            if step not in ("draft", "publish", "build"):
+                continue
+            new = split or step == "draft" and not factory.state.get("draft")
+            will = {"draft": "draft a spec" if new else "revise the draft", "publish": "publish the approved draft", "build": "build"}[step]
+            if split:
+                will = "draft a spec, since it is too big to build as one"
+            if new:
+                room.drafts.add(int(number))
+            elif step != "draft":
+                if room.build_held(int(number), factory.state.get("url")):
+                    will += ", and leave the build until there is room"
+                elif factory.state.get("url") not in room.requests:
+                    room.building.add(int(number))
+            if paused := (factory.state.get("paused") or {}).get("reason"):
+                will += f". It stopped last time: {plain(self.public(paused))}"
+            lines.append(f"- #{number} {plain(factory.issue['title'])}: {will}")
+            numbers.add(int(number))
+        return lines, numbers
 
     def answer(self):
         """Drafts waiting for approval and issues handed over. Returns their numbers too."""
@@ -198,7 +290,7 @@ class Daily:
     def rest(self, listed):
         """Every other open issue, once, under why it was left."""
         factory = self.factory
-        rows = json.loads(self.tracker().gh("issue", "list", "--state", "open", "--limit", "1000", "--json", "number,body,labels"))
+        rows = self.open_issues()
         asking = {factory.name(label) for label in (SPEC, AGENT, APPROVAL)}
         unlabelled, lines = 0, []
         for row in sorted(rows, key=lambda r: r["number"]):

@@ -109,7 +109,8 @@ elif verb == ["issue", "list"]:
     found = [(n, i) for n, i in issues.items() if i.get("state", "OPEN") == "OPEN"
              and ("--label" not in args or option("--label") in i.get("labels", []))
              and ("--author" not in args or i.get("author", "me") == db.get("viewer", "me"))]
-    print(json.dumps([{"number": int(n), "title": i["title"], "body": i.get("body", "body"),
+    print(json.dumps([{"number": int(n), "title": i["title"], "body": i.get("body", "body"), "createdAt": i.get("created", "2025"),
+                       "parent": link(i["parent"]) if i.get("parent") else None, "blockedBy": links(i.get("blockers", [])),
                        "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))]))
 elif verb == ["issue", "view"]:
     print(json.dumps({"comments": [{"body": c["body"]} for c in issues[args[2]].get("comments", [])]}))
@@ -304,6 +305,114 @@ class Daily(Factory):
         self.daily()
         self.assertEqual(self.section(self.report()[1][0], "Review").strip(), "Nothing.")
 
+    def built(self):
+        return sorted(p["head"].split("-")[0] for p in self.github.get("prs", []) if p.get("head"))
+
+    def test_builds_stop_at_the_review_cap(self):
+        self.config(commit=True, daily={"review_cap": 2})
+        self.issues({n: self.labelled(title=f"Sum {n}", created=f"2025-0{n}") for n in ("1", "3", "4")})
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3"])
+        rest = self.section(self.report()[1][0], "Rest")
+        self.assertIn("#4 Sum 4: the review cap is full (2 of 2", rest)
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3"])
+
+    def test_a_cap_of_one_counts_a_pull_request_that_was_taken_over(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled()}, prs=[{"number": 5, "head": "old", "url": "https://github.com/me/r/pull/5",
+                                                  "body": "<!-- dev-factory:pr -->", "isDraft": False}])
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual(self.calls("preflight"), [])
+
+    def test_bugs_then_blockers_then_the_oldest(self):
+        self.config(commit=True, daily={"review_cap": 9})
+        later = {"title": "Later", "blockers": [6]}
+        self.issues({"1": self.labelled(created="2025-03"), "3": self.labelled(created="2025-02"), "6": self.labelled(created="2025-04"),
+                     "7": {**self.labelled(created="2025-05"), "labels": [AGENT_LABEL, "bug"]}, "9": later})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "no"}}])
+        (self.repo / ".git/dev-factory").mkdir()
+        with (self.repo / ".git/dev-factory/lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        coming = self.section(self.report()[1][0], "Next")
+        self.assertEqual([line.split()[1] for line in coming.split("\n") if line.startswith("- ")], ["#7", "#6", "#3", "#1"])
+        output = self.daily(code=2)
+        self.assertEqual([line.split()[1] for line in output.splitlines() if " Add sums" in line and " #" in line], ["#7", "#6", "#3", "#1"])
+
+    def noted(self, number, **state):
+        folder = self.repo / ".git/dev-factory"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{number}.json").write_text(json.dumps({"here": True, **state}))
+
+    def test_an_unfinished_build_holds_a_place_until_it_is_handed_over(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled(), "5": {**self.labelled(), "blockers": [9]}, "9": {"title": "Blocker"}})
+        self.noted("5", building=True)
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+        self.add_label("5", HUMAN)
+        self.daily()
+        self.assertEqual(self.built(), ["1"])
+
+    def test_a_build_handed_over_gives_up_its_place(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.daily(code=2)
+        self.assertFalse(json.loads((self.repo / ".git/dev-factory/1.json").read_text())["building"])
+
+    def test_a_pull_request_that_was_closed_keeps_no_place(self):
+        self.config(commit=True, daily={"review_cap": 0})
+        self.issues({"1": self.labelled()})
+        self.noted("1", url="https://github.com/me/r/pull/3")
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+
+    def test_caps_come_from_the_base_branch_and_default_to_three(self):
+        self.config(daily={"review_cap": 0})  # not committed
+        self.issues({n: self.labelled(title=f"Sum {n}") for n in ("1", "3", "4", "6")})
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3", "4"])
+
+    def test_a_spec_with_a_bug_among_its_tickets_goes_first(self):
+        self.issues({"1": self.labelled(created="2025-01"), "3": self.labelled(created="2025-02"),
+                     "4": {"title": "Fix", "parent": 3, "labels": ["bug"]}})
+        (self.repo / ".git/dev-factory").mkdir()
+        with (self.repo / ".git/dev-factory/lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        coming = self.section(self.report()[1][0], "Next")
+        self.assertEqual([line.split()[1] for line in coming.split("\n") if line.startswith("- ")], ["#3", "#1"])
+
+    def test_an_issue_too_big_to_build_waits_for_room_to_draft(self):
+        self.config(commit=True, daily={"draft_cap": 0})
+        self.issues({"1": self.labelled()})
+        self.plan(preflight=[{"answer": {"route": "split", "reason": "big"}}])
+        self.daily()
+        self.assertEqual(self.calls("draft"), [])
+        self.assertIn("drafts already wait", self.section(self.report()[1][0], "Rest"))
+
+    def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
+        self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})
+        self.issues({"1": self.labelled(SPEC, created="2025-01"), "3": self.labelled(SPEC, title="Second", created="2025-02")})
+        self.daily(code=2)
+        self.assertIn(APPROVAL, self.github["issues"]["1"]["labels"])
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertIn("drafts already wait for approval (1 of 1)", self.section(self.report()[1][0], "Rest"))
+        self.add_label("1", AGENT_LABEL)
+        self.daily(code=2)  # the draft of the second is now waiting
+        self.assertEqual([i["title"] for i in self.github["issues"].values() if i.get("parent") == 1], ["One", "Two"])
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("review cap is full", self.section(self.report()[1][1], "Rest"))
+
+    def test_a_setting_that_makes_no_sense_fails_the_run(self):
+        self.config(commit=True, daily={"review_cap": "three"})
+        self.issues({"1": self.labelled()})
+        self.daily(code=1)
+        self.assertIn("**Failed:** `daily.review_cap`", self.report()[1][0])
+        self.assertEqual(self.lines("log"), [])
+
     def test_what_waits_for_the_user_is_listed_once(self):
         self.issues({"1": self.labelled(SPEC), "3": {"title": "Mine to do", "labels": [HUMAN]}})
         question = {"question": "WHICH SUMS?", "recommendation": "ALL OF THEM"}
@@ -407,7 +516,7 @@ class Daily(Factory):
         self.daily()
         comments = self.report()[1]
         self.assertEqual(len(comments), 2)
-        self.assertIn("**Failed:**", comments[0])
+        self.assertIn("**Stopped early:**", comments[0])
         self.assertIn("**Finished.**", comments[1])
 
     def test_a_report_whose_answer_was_lost_is_not_posted_twice(self):

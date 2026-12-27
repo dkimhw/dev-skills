@@ -61,9 +61,15 @@ When a provider reaches its usage limit, a run goes on with the other one, as `r
 python3 <this skill's folder>/scripts/factory.py daily run
 ```
 
-One unattended pass over every labelled issue, one at a time. Nothing schedules it yet. Start it only when the user asks, as with `run`.
+One unattended pass over the labelled issues, one at a time: bugs first, then those that block the most open issues, then the oldest. Nothing schedules it yet. Start it only when the user asks, as with `run`.
 
-It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
+It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Next** has what the next run would take if nothing is reviewed first. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
+
+New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps, shown here with their defaults:
+
+```json
+"daily": {"review_cap": 3, "draft_cap": 2}
+```
 
 A pull request counts as the factory's only if it opened it since this was added. It takes the same `--builder`, `--model` and `--base` as `run`.
 

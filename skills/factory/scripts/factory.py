@@ -69,6 +69,7 @@ class Factory:
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
+        self.room = None  # the daily run's caps, which `run` and `watch` do not have
         self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
 
     # --- what is known about an issue ----------------------------------------------
@@ -140,6 +141,7 @@ class Factory:
     def hand_over(self, text, *remove):
         """Kept until GitHub has it, so a failure is repeated on the next pass."""
         self.state["handover"] = {"text": text, "remove": list(remove)}
+        self.state["building"] = False  # it gives up its place under the review cap
         self.save()
         self.deliver()
 
@@ -185,15 +187,37 @@ class Factory:
             return "wait", "the draft waits for your approval"
         if SPEC in labels and not draft:
             self.approved(SPEC)
+            if reason := self.room and self.room.draft_held(int(self.number)):
+                return "wait", reason
             return "draft", "a spec is asked for"
         if AGENT not in labels:
             return "wait", f"its spec is published; `{self.name(AGENT)}` builds it"
         since = self.approved(AGENT)
         if self.state.get("done") == since:
             return "wait", f"it is built: {self.state['url']}"
-        if reason := self.held_back():
+        if reason := self.held_back() or self.no_room(since):
             return "wait", reason
         return "build", "it is approved"
+
+    def no_room(self, since):
+        """Why the caps keep an approved issue from being built now, or None."""
+        if not self.room:
+            return None
+        if reason := self.room.build_held(int(self.number), self.state.get("url")):
+            return reason
+        return self.room.draft_held(int(self.number)) if self.to_split(since) else None
+
+    def to_split(self, since):
+        """Whether the last pre-flight, still current, found that building this means drafting a spec first."""
+        found = self.state.get("preflight") or {}
+        if self.issue["subIssues"]["nodes"] or found.get("route") != "split" or found.get("kind") == "bug":
+            return False
+        return found["for"] == self.seen(since, self.tracker.plain_issue(self.issue))
+
+    @staticmethod
+    def seen(since, issue):
+        """What a pre-flight's answer rests on."""
+        return hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
 
     def held_back(self):
         """Why an approved issue is not built now, or None."""
@@ -588,7 +612,7 @@ class Factory:
     def preflight(self, since):
         """For an issue without tickets: can it be built as it is? Asked once per approval."""
         known, issue = self.state.get("preflight"), self.tracker.plain_issue(self.issue)
-        seen = hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
+        seen = self.seen(since, issue)
         if known and known["for"] == seen:
             return known
         say("  Pre-flight")
@@ -604,6 +628,9 @@ class Factory:
 
     def build(self):
         since = self.approved(AGENT)
+        if reason := self.no_room(since):  # it may have just been published, which the caps do not hold back
+            say(f"  Not built now: {reason}")
+            return 0
         ralph = self.ralph()
         single = not self.issue["subIssues"]["nodes"]
         if single:
@@ -612,6 +639,10 @@ class Factory:
             if found["route"] == "send_back":
                 raise HandOver(f"It cannot be built yet: {found['reason']}\n\nAnswer in a comment, or change the description.")
             if found["route"] == "split" and found["kind"] != "bug":
+                if reason := self.room and self.room.draft_held(int(self.number)):
+                    say(f"  Not drafted now: {reason}")
+                    self.progress("it is too big to build as one, so it needs a spec. That waits until fewer drafts wait for approval.")
+                    return 0
                 return self.draft(f"You asked for this to be built, but it is more than one piece of work: {plain(found['reason'])} "
                                   "So here are a spec and tickets for you to approve first.")
             ralph.bug = found["kind"] == "bug"
@@ -620,6 +651,8 @@ class Factory:
             raise HandOver("It is labelled `bug` and has tickets, but none of them is labelled `bug`, so it is unclear which one needs a test that "
                            "reproduces it. Add `bug` to those that fix something.")
         self.progress("building.")
+        self.state["building"] = True  # it holds a place under the review cap until its pull request does
+        self.save()
         self.watch_tickets(ralph)
         code = ralph.run_alone()
         self.tracker.label = AGENT
@@ -633,9 +666,12 @@ class Factory:
         else:
             self.progress("stopped before there was anything to open a pull request for.")
         if code == 0:
+            self.state["building"] = False
             self.state["done"] = since
             self.save()
             return 0
+        self.state["building"] = False  # it is the user's now
+        self.save()
         if HUMAN in self.issue["labels"]:  # ralph has said so already, since this issue is its own ticket
             return 2
         where = f"The draft pull request is {url}. " if url else ""
