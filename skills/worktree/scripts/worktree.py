@@ -116,17 +116,28 @@ def add(name, base, cwd):
     return str(path), main
 
 
-def create(issue, slug, base, cwd, setup=True):
+def matches(row, issue, main, external=False):
+    names = [row["branch"] or ""]
+    # For ownership checks also recognise CLI namespaces and detached worktrees.
+    # Only reuse worktrees named according to our original convention.
+    if external:
+        for leaf in (names[0].rsplit("/", 1)[-1], Path(row["path"]).name):
+            names.extend((leaf, leaf.removeprefix("issue-"), leaf.removeprefix("worktree-")))
+    elif Path(row["path"]).parent == standard_root(main):
+        names.append(Path(row["path"]).name)
+    return any(n == issue or n.startswith(f"{issue}-") for n in names)
+
+
+def create(issue, slug, base, cwd, setup=True, fresh=False):
     if not NAME.fullmatch(issue):
         raise Failure(f"'{issue}' is not usable as an issue id")
     rows = worktrees(cwd)
     main = rows[0]["path"]
     path = None
+    if fresh and any(matches(row, issue, main, external=True) for row in rows):
+        raise Failure(f"a worktree for {issue} appeared during setup")
     for row in rows[1:]:
-        names = [row["branch"] or ""]
-        if Path(row["path"]).parent == standard_root(main):
-            names.append(Path(row["path"]).name)
-        if any(n == issue or n.startswith(f"{issue}-") for n in names) and Path(row["path"]).exists():
+        if matches(row, issue, main) and Path(row["path"]).exists():
             path = row["path"]
             note(f"Reusing the worktree for {issue}.")
             break
@@ -262,6 +273,7 @@ def main():
     p.add_argument("issue")
     p.add_argument("slug", nargs="?", help="short name; needed only when creating")
     p.add_argument("--base", help="start point (default: the remote's default branch)")
+    p.add_argument("--fresh", action="store_true", help="refuse to reuse a worktree")
     p.add_argument("--no-setup", action="store_true", help="skip worktree.setup; ralph runs it itself, contained")
     p = commands.add_parser("list", help="show every worktree of this repo")
     p.add_argument("--json", action="store_true")
@@ -273,7 +285,7 @@ def main():
     cwd = os.getcwd()
     try:
         if args.command == "create":
-            print(create(args.issue, args.slug, args.base, cwd, not args.no_setup))
+            print(create(args.issue, args.slug, args.base, cwd, not args.no_setup, args.fresh))
         elif args.command == "list":
             rows = inspect(cwd)
             print(json.dumps(rows, indent=2)) if args.json else show_list(rows)

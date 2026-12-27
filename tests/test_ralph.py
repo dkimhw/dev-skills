@@ -93,7 +93,21 @@ path = fake / "github.json"
 db = json.loads(path.read_text())
 option = lambda name: args[args.index(name) + 1]
 verb = args[:2]
-if verb == ["issue", "view"]:
+if verb == ["api", "graphql"]:
+    issue = next(arg.split("=")[1] for arg in args if arg.startswith("number="))
+    def link(n):
+        ticket = db["issues"][str(n)]
+        prs = [{"url": url, "state": "OPEN"} for url in ticket.get("closing", [])]
+        for pr in prs:
+            if pr["url"] == db.get("pr", {}).get("url") and "isDraft" in " ".join(args):
+                pr.update(db["pr"])
+        if "includeClosedPrs: true" in " ".join(args):
+            prs += [{"url": url, "state": "MERGED"} for url in ticket.get("merged", [])]
+        return {"number": int(n), "url": f"https://github.com/o/r/issues/{n}", "state": ticket.get("state", "OPEN"),
+                "closedByPullRequestsReferences": {"nodes": prs, "totalCount": len(prs)}}
+    tickets = [link(n) for n in db["issues"][issue].get("tickets", [])]
+    print(json.dumps({"data": {"repository": {"issue": {**link(issue), "subIssues": {"nodes": tickets, "totalCount": len(tickets)}}}}}))
+elif verb == ["issue", "view"]:
     issue = db["issues"][args[2]]
     if "subIssues" in option("--json"):
         nodes = [{"number": n, "url": f"https://github.com/o/r/issues/{n}"} for n in issue["tickets"]] + issue.get("away", [])
@@ -110,14 +124,16 @@ elif verb == ["issue", "edit"]:
 elif verb == ["issue", "comment"]:
     db["issues"][args[2]].setdefault("said", []).append(sys.stdin.read())
 elif verb == ["pr", "list"]:
-    print(json.dumps([db["pr"]] if db.get("pr") else []))
+    print(json.dumps([db["pr"]] if db.get("pr") and db["pr"].get("headRefName", option("--head")) == option("--head") else []))
 elif verb == ["pr", "create"]:
     assert "--draft" in args
-    db["pr"] = {"number": 7, "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
+    db["pr"] = {"number": 7, "headRefName": option("--head"), "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
     print(db["pr"]["url"])
 elif verb == ["pr", "edit"]:
     db["pr"]["body"] = sys.stdin.read()
 elif verb == ["pr", "view"]:
+    if db.get("close_during_ci"):
+        db["issues"][db["close_during_ci"]]["state"] = "CLOSED"
     results, checks = db.get("ci", []), []
     if results == ["error"]:
         sys.exit("HTTP 502")
@@ -183,6 +199,13 @@ class Ralph(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}})
         self.plan()
+
+    def claim(self, *args, cwd=None, code=0):
+        script = ROOT / "skills/ralph/scripts/issue_claim.py"
+        result = subprocess.run([sys.executable, str(script), *args], cwd=cwd or self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return (result.stdout + result.stderr).strip()
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
@@ -496,6 +519,141 @@ class OneTicket(Ralph):
 
 
 class Loop(Ralph):
+    def test_merged_pr_blocks_claim_and_standalone_run(self):
+        url = "https://github.com/o/r/pull/42"
+        self.issues({"2": {"title": "First", "merged": [url]}})
+        self.assertIn(url, self.claim("claim", "2", code=1))
+        self.assertIn(url, self.ralph(code=1))
+
+    def test_interactive_claim_cannot_repeat_a_parent_ticket_pending_publication(self):
+        self.ralph("--ticket", "2")
+        self.assertIn("#2 was already built", self.claim("claim", "2", code=1))
+        self.assertIn("#2 was already built", self.claim("claim", "2", "--resume", code=1))
+
+    def test_a_stored_draft_cannot_be_rebuilt_from_another_branch(self):
+        self.issues({"2": {"title": "First"}})
+        self.ralph()
+        self.git("worktree", "remove", "--force", str(self.work))
+        db = self.github
+        db["issues"]["1"].update(title="Renamed", closing=[db["pr"]["url"]])
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.plan()
+        self.assertIn(db["pr"]["url"], self.ralph(code=1))
+        self.assertFalse(self.calls("build"))
+
+    def test_a_taken_over_draft_blocks_the_next_ticket(self):
+        self.issues({"2": {"title": "First"}})
+        self.ralph()
+        pr = self.github["pr"]
+        self.plan()
+        for change in ({"isDraft": False}, {"baseRefName": "other"}):
+            self.issues({"2": {"title": "First"}, "3": {"title": "Second"}}, pr={**pr, **change})
+            db = self.github
+            db["issues"]["1"]["closing"] = [pr["url"]]
+            (self.fake / "github.json").write_text(json.dumps(db))
+            self.assertIn(pr["url"], self.ralph("--ticket", "3", code=1))
+            self.assertFalse(self.calls("build"))
+
+    def test_malformed_state_in_an_unrelated_worktree_does_not_block_claims(self):
+        self.git("worktree", "add", "-b", "7-other", str(self.tmp / "repo-worktrees/7-other"), "main")
+        folder = self.repo / ".git/dev-ralph/7"
+        folder.mkdir(parents=True)
+        (folder / "state.json").write_text("{")
+        token = self.claim("claim", "2")
+        self.claim("release", "2", token)
+        self.ralph("--ticket", "2")
+
+    def test_interactive_creation_refuses_a_late_worktree(self):
+        token = self.claim("claim", "2")
+        script = ROOT / "skills/worktree/scripts/worktree.py"
+        for branch in ("2-other", "codex/2-other"):
+            path = self.tmp / branch
+            self.git("worktree", "add", "-b", branch, str(path), "main")
+            result = subprocess.run([sys.executable, str(script), "create", "2", "new", "--fresh"],
+                                    cwd=self.repo, env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("appeared during setup", result.stderr)
+            self.git("worktree", "remove", str(path))
+        self.claim("release", "2", token)
+
+    def test_resume_legacy_draft_with_a_new_ticket(self):
+        self.issues({"2": {"title": "First"}})
+        self.ralph()
+        path = self.repo / ".git/dev-ralph/1/state.json"
+        state = json.loads(path.read_text())
+        marker = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work)) / "dev-ralph-owner"
+        marker.unlink()
+        self.git("commit", "--allow-empty", "-m", "Follow-up\n\nRalph-Fix: fix-1", cwd=self.work)
+        state.pop("pull_request", None)
+        path.write_text(json.dumps(state))
+        pr = self.github["pr"]
+        self.issues({"2": {"title": "First", "closing": [pr["url"]]}, "3": {"title": "Second"}}, pr=pr)
+        self.ralph()
+        self.assertIn("Closes #3", self.github["pr"]["body"])
+        self.issues({"2": {"title": "First", "merged": [pr["url"]]}, "3": {"title": "Second"}}, pr=pr)
+        self.assertIn(pr["url"], self.ralph(code=1))
+
+    def test_foreign_worktree_created_during_setup_is_not_adopted(self):
+        # The CLI probe runs after reservation but before worktree creation.
+        tool = self.tools / "codex"
+        tool.write_text(tool.read_text().replace('if args[0] == "sandbox"', """
+if not (fake.parent / "repo-worktrees/1-human").exists():
+    subprocess.run(["git", "worktree", "add", "-b", "1-human", str(fake.parent / "repo-worktrees/1-human"), "main"],
+                   cwd=fake.parent / "repo", check=True)
+if args[0] == "sandbox" """))
+        self.assertIn("worktree", self.ralph(code=1))
+        self.assertTrue((self.tmp / "repo-worktrees/1-human").exists())
+        self.assertFalse(self.calls("build"))
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.tmp / "repo-worktrees/1-human"), "")
+
+    def test_resumed_commit_for_closed_or_detached_ticket_never_publishes(self):
+        self.ralph("--ticket", "2")
+        (self.repo / ".git/dev-ralph/1/state.json").unlink()
+        self.issues({"2": {"title": "First", "state": "CLOSED"}})
+        self.assertIn("#2 is closed", self.ralph(code=1))
+        self.issues({"3": {"title": "Other"}})
+        self.assertIn("#2 is no longer part", self.ralph(code=1))
+        self.assertNotIn("pr", self.github)
+
+    def test_closed_during_push_does_not_create_a_pr(self):
+        hook = self.tmp / "origin/hooks/post-receive"
+        hook.write_text(f"""#!/usr/bin/env python3
+import json
+from pathlib import Path
+path = Path({str(self.fake / 'github.json')!r})
+db = json.loads(path.read_text())
+db["issues"]["2"]["state"] = "CLOSED"
+path.write_text(json.dumps(db))
+""")
+        hook.chmod(0o755)
+        self.assertIn("#2 is closed", self.ralph(code=1))
+        self.assertNotIn("pr", self.github)
+
+    def test_child_closed_during_ci_blocks_a_second_push(self):
+        self.issues({"2": {"title": "First"}}, ci=["fail", "pass"], close_during_ci="2")
+        self.assertIn("#2 is closed", self.ralph(code=1))
+        self.assertEqual(len([c for c in self.lines("gh-log") if c[:2] == ["pr", "edit"]]), 0)
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/1-the-spec"), "First (#2)")
+
+    def test_foreign_pr_blocks_standalone_ralph(self):
+        url = "https://github.com/o/r/pull/42"
+        self.issues({"2": {"title": "First", "closing": [url]}})
+        self.assertIn(url, self.ralph(code=1))
+        self.assertFalse(self.calls("build"))
+
+    def test_interactive_reservation_blocks_the_spec_and_single_ticket(self):
+        token = self.claim("claim", "2")
+        for options in ([], ["--ticket", "2"]):
+            self.assertIn("#2 is claimed", self.ralph(*options, code=1))
+        self.assertFalse(self.calls("build"))
+        self.claim("renew", "2", token)
+        self.assertIn("claimed", self.claim("claim", "2", "--take-over", code=1))
+        self.claim("release", "2", token)
+        other = self.claim("claim", "3")
+        self.ralph("--ticket", "2")
+        self.assertEqual(self.subjects(), ["First (#2)"])
+        self.claim("release", "3", other)
+
     def test_builds_all_tickets_in_order_into_one_draft_pull_request(self):
         self.issues({"2": {"title": "Second", "blockers": [3]}, "3": {"title": "First"}, "4": {"title": "Old", "state": "CLOSED"}})
         self.ralph()
@@ -614,6 +772,11 @@ class Loop(Ralph):
         self.assertEqual(running.wait(10), 130)
         state = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())
         self.assertEqual(state["current"]["attempts"], 0)
+        self.assertIn("#2 is unfinished", self.claim("claim", "2", code=1))
+        self.git("checkout", "--detach", cwd=self.work)
+        self.git("worktree", "move", str(self.work), str(self.tmp / "moved"))
+        (self.repo / ".git/dev-ralph/1/state.json").write_text("{")
+        self.assertIn("#2 is unfinished", self.claim("claim", "2", "--resume", code=1))
 
     def test_interrupted_and_resumed_without_repeating(self):
         self.plan([{}, {"do": "hang"}])
@@ -648,6 +811,8 @@ class Loop(Ralph):
         (self.fake / "github-down").touch()
         self.assertIn("HTTP 502", self.ralph(code=1))
         (self.fake / "github-down").unlink()
+        self.assertIn("pending handover", self.ralph("--ticket", "3", code=1))
+        self.assertNotIn("said", self.github["issues"]["2"])
         self.ralph(code=2)
         self.assertEqual(len(self.calls("build")), 1)
         self.assertIn("Which?", self.github["issues"]["2"]["said"][0])

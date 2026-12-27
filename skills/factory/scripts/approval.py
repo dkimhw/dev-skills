@@ -21,7 +21,10 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String
   repository(owner: $owner, name: $name) { nameWithOwner owner { __typename login } issue(number: $number) {
     number title body url state createdAt author { login } parent { number }
     labels(first: 100) { nodes { name } }
-    subIssues(first: 100) { totalCount nodes { number url state } }
+    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName } }
+    subIssues(first: 100) { totalCount nodes { number url state
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName } }
+    } }
     blockedBy(first: 100) { totalCount nodes { number url state } }
     userContentEdits(first: 100) { nodes { editedAt editor { login } } }
     comments(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { databaseId body createdAt lastEditedAt author { login } } }
@@ -87,6 +90,9 @@ class Approved(GitHub):
             raw["comments"]["nodes"] = page["nodes"] + raw["comments"]["nodes"]
         raw["labels"] = [self.known(label["name"]) for label in raw["labels"]["nodes"]]
         return raw
+
+    def ownership(self, number):
+        return self.fetch(number)
 
     def approved_at(self, raw):
         events = [e for e in raw["timelineItems"]["nodes"] if e["__typename"] == "LabeledEvent"

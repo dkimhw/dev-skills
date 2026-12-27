@@ -35,7 +35,7 @@ class GitHub:
     def __init__(self, root, spec):
         if not re.fullmatch(r"#?\d+", spec):
             raise TrackerError(f"'{spec}' is not an issue number")
-        self.root, self.id, self.names = root, spec.lstrip("#"), label_names(root)
+        self.root, self.id, self.names = root, str(int(spec.lstrip("#"))), label_names(root)
         self.meaning = {name: known for known, name in self.names.items()}
 
     def known(self, label):
@@ -56,6 +56,20 @@ class GitHub:
         if found.get("totalCount", 0) > len(found["nodes"]):
             raise TrackerError(f"{what}: gh lists only {len(found['nodes'])} of {found['totalCount']} linked issues")
         return found["nodes"]
+
+    def ownership(self, number):
+        query = """query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) { issue(number: $number) {
+            ...ownership
+            subIssues(first: 100) { totalCount nodes { ...ownership } }
+          } }
+        }
+        fragment ownership on Issue {
+          number url state closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName } }
+        }"""
+        answer = json.loads(self.gh("api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", f"number={number}",
+                                    "-f", f"query={query}"))
+        return answer["data"]["repository"]["issue"]
 
     def issue(self, number):
         fields = "number,title,body,state,labels,blockedBy,comments,url"
