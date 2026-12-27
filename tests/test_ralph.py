@@ -22,6 +22,8 @@ from pathlib import Path
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
 if args[:2] in (["auth", "status"], ["login", "status"]):
     sys.exit(0)
+if "Run exactly this command" in args[-1] and (fake / f"out-{cli}").exists() and "probe" in (fake / f"out-{cli}").read_text():
+    sys.exit("You've hit your limit · resets 3pm")
 if args[0] == "sandbox" or "Run exactly this command" in args[-1]:
     if "probe.py" in " ".join(args) and not (fake / f"no-{cli}-sandbox").exists():
         Path("result").write_text("blocked blocked blocked blocked")
@@ -31,6 +33,11 @@ schema = args[args.index("--json-schema") + 1] if cli == "claude" else Path(args
 role = "notes" if '"outdated"' in schema else "build" if "needs_dependency" in schema else "cross" if "Review this code change before" in prompt else "review"
 with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
+    out = fake / f"out-{cli}"
+    if out.exists() and role in out.read_text().split():
+        log.write(json.dumps({"role": "refused", "cli": cli}) + "\n")
+        print("You've hit your usage limit.", file=sys.stderr)
+        sys.exit(1)
     log.seek(0)
     count = sum(json.loads(line)["role"] == role for line in log)
     log.write(json.dumps({"role": role, "cli": cli, "args": args, "prompt": prompt, "env": dict(os.environ), "cwd": os.getcwd(),
@@ -63,7 +70,7 @@ if step.get("do") == "crash":
 if cli == "claude":
     for used in step.get("context", []):
         print(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}))
-    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {"claude-opus-5": {"outputTokens": 1, "contextWindow": 1000000}}}))
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {f"claude-{args[args.index('--model') + 1] if '--model' in args else 'opus'}-5": {"outputTokens": 1, "contextWindow": 1000000}}}))
 else:
     print("model: gpt-x", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
@@ -230,6 +237,69 @@ class Ralph(unittest.TestCase):
 
     def subjects(self):
         return self.git("log", "--reverse", "--format=%s", "main..HEAD", cwd=self.work).splitlines()
+
+
+class UsageLimit(Ralph):
+    def out(self, cli, *roles):
+        (self.fake / f"out-{cli}").write_text(" ".join(roles))
+
+    def run_any(self, *args, code=0):
+        """As `ralph`, but leaving the choice of builder to the script."""
+        result = subprocess.run([sys.executable, str(SCRIPT), "run", "1", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def used(self, role):
+        return [c["cli"] for c in self.calls(role)]
+
+    def test_the_other_cli_takes_over_and_reviews_its_own_work(self):
+        self.out("claude", "build", "review", "cross", "notes")
+        said = self.run_any()
+        self.assertIn("claude reached its usage limit, so codex carried on", said)
+        self.assertEqual(len(self.subjects()), 2)
+        self.assertEqual(set(self.used("build") + self.used("review") + self.used("cross")), {"codex"})
+        body = self.github["pr"]["body"]
+        self.assertIn("claude reached its usage limit, so codex carried on", body)
+        self.assertIn("Same-provider review by gpt-x", body)
+        self.assertNotIn("cross-review was not run", body)
+
+    def test_a_limit_reached_during_review_moves_the_review_too(self):
+        self.out("claude", "review")
+        self.run_any("--ticket", "2")
+        self.assertEqual(self.used("review"), ["codex", "codex"])
+        self.assertEqual(self.subjects(), ["First (#2)"])
+
+    def test_a_reviewer_out_of_usage_is_replaced_by_the_builders_provider(self):
+        self.out("codex", "cross")
+        self.run_any()
+        self.assertEqual(self.used("cross"), ["claude"])
+        self.assertIn("Cross-model review by", self.github["pr"]["body"])
+
+    def test_a_cli_out_of_usage_from_the_start(self):
+        self.out("claude", "probe")
+        self.assertIn("claude reached its usage limit", self.run_any("--ticket", "2"))
+        self.assertEqual(self.used("build"), ["codex"])
+
+    def test_no_switch_without_agreement_to_a_second_provider(self):
+        (self.repo / "docs/agents/reviewers.md").write_text(REVIEWERS.replace("@CONSENT@", "no"))
+        self.git("commit", "-qam", "no")
+        self.git("push", "-q", "origin", "main")
+        for roles in (("build",), ("probe",)):
+            with self.subTest(roles):
+                self.out("claude", *roles)
+                self.assertIn("does not agree to a second provider", self.run_any("--ticket", "2", code=1))
+                self.assertNotIn("codex", [c["cli"] for c in self.lines("log")])
+
+    def test_a_builder_named_by_the_user_is_kept(self):
+        self.out("claude", "build")
+        self.assertIn("claude failed twice", self.run_any("--builder", "claude", code=1))
+        self.assertNotIn("codex", [c["cli"] for c in self.lines("log")])
+
+    def test_stops_when_both_are_out(self):
+        self.out("claude", "build")
+        self.out("codex", "build")
+        self.assertIn("codex failed twice", self.run_any("--ticket", "2", code=1))
+        self.assertNotIn("labels", self.github["issues"]["2"])
 
 
 class OneTicket(Ralph):

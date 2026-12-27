@@ -31,6 +31,8 @@ python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subje
 
 Pass on nothing else. The script has no option for explaining your work to the reviewer, on purpose.
 
+If the other provider has reached its usage limit, the script has the author's own provider review instead, and says so in `notes`.
+
 If a review comes back `not run`, it was already tried twice. Report the reason. It is not the same as a review with no findings, so do not replace it with your own opinion.
 
 ## 2. Settle every finding

@@ -53,7 +53,7 @@ By default one issue runs at a time. `--workers 2` allows two independent issues
 
 With room to start work, Factory polls GitHub every 60 seconds (`--interval` sets the seconds). It checks again when a worker finishes. Name issue numbers to watch just those issues. One watcher owns the repository lock across linked worktrees, so a second `watch` or `run` exits. Use `status` from another terminal to see what is running, waiting or stopped.
 
-For temporary network or service failures and provider limits, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
+When a provider reaches its usage limit, a run goes on with the other one, as `ralph` does. For temporary network or service failures, or when no provider has usage left, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
 
 ## What it does with an approved issue
 
