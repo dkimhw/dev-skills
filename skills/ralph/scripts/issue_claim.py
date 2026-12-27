@@ -353,6 +353,30 @@ def resume_legacy(issue, base):
             owner_file(expected).write_text(f"{issue} {branch}")
 
 
+def check_interactive_prs(issues, row, requested):
+    """Only the live token holder can register a draft, after pushing this checkout."""
+    if requested and not row:
+        raise Busy("Bind the claim to its worktree before recording a draft")
+    path = interactive_file(row).with_name("dev-implement-draft") if row else None
+    saved = json.loads(path.read_text()) if path and path.exists() else {}
+    url = requested or saved.get("url")
+    branch = row["branch"] if row else None
+    base = saved.get("base")
+    if requested:
+        linked = [pr for issue in issues for pr in issue["closedByPullRequestsReferences"]["nodes"]]
+        draft = next((pr for pr in linked if pr["url"] == requested), None)
+        if (not draft or draft["state"] != "OPEN" or not draft["isDraft"] or draft["isCrossRepository"]
+                or draft["headRefName"] != branch or draft["headRefOid"] != row["head"]):
+            raise Busy(f"{requested} is not a linked draft at this worktree's commit")
+        base = draft["baseRefName"]
+    for raw in issues:
+        check_prs(raw, url, base, branch)
+    if requested:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"url": url, "base": base}))
+        tmp.replace(path)
+
+
 def interactive(args):
     with Claims(Path.cwd()) as claims:
         issue = number(args.issue)
@@ -382,13 +406,10 @@ def interactive(args):
             token = args.token
         tracker = GitHub(Path.cwd(), issue)
         raw = open_issue(tracker, issue)
-        check_prs(raw)
         children = [child for child in children_of(tracker, raw) if child["state"] == "OPEN"]
         numbers = sorted(str(child["number"]) for child in children)
         if args.command == "renew" and numbers != record["children"]:
             raise Busy(f"#{issue}'s open tickets changed. Check the spec before claiming again")
-        for child in children:
-            check_prs(child)
         if args.command == "claim":
             if record:
                 claims.reserve(record["children"], exclude=issue)
@@ -407,6 +428,9 @@ def interactive(args):
                 raise Busy(f"#{issue} changed worktrees")
             if checkout and not record["checkout"] and not Path.cwd().is_relative_to(checkout[0]):
                 raise Busy(f"Renew #{issue} from its worktree")
+            if args.draft and not record["checkout"]:
+                raise Busy("Bind the claim to its worktree before recording a draft")
+        check_interactive_prs([raw, *children], claims.checkout, args.draft if args.command == "renew" else None)
         if checkout:
             previous = marker.read_text().split()[1:] if marker.exists() else []
             children = sorted(set(previous + numbers) - {issue})
@@ -439,6 +463,8 @@ if __name__ == "__main__":
             command.add_argument("--take-over", action="store_true", help="replace a confirmed abandoned claim after 24 hours")
         if name in ("renew", "release"):
             command.add_argument("token")
+        if name == "renew":
+            command.add_argument("--draft", metavar="URL", help="record this worktree's newly published linked draft")
     try:
         args = parser.parse_args()
         if args.command == "resume-legacy":

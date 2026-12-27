@@ -121,8 +121,14 @@ def matches(row, issue, main, external=False):
     # For ownership checks also recognise CLI namespaces and detached worktrees.
     # Only reuse worktrees named according to our original convention.
     if external:
-        for leaf in (names[0].rsplit("/", 1)[-1], Path(row["path"]).name):
-            names.extend((leaf, leaf.removeprefix("issue-"), leaf.removeprefix("worktree-")))
+        # A repo name or a release year on the main checkout is not an issue id.
+        branch = names[0]
+        if row["path"] != main:
+            names.extend((branch.rsplit("/", 1)[-1], Path(row["path"]).name))
+        elif branch.startswith(("codex/", "claude/")):
+            names.append(branch.rsplit("/", 1)[-1])
+        for leaf in names.copy():
+            names.extend((leaf.removeprefix("issue-"), leaf.removeprefix("worktree-")))
     elif Path(row["path"]).parent == standard_root(main):
         names.append(Path(row["path"]).name)
     return any(n == issue or n.startswith(f"{issue}-") for n in names)

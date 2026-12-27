@@ -597,6 +597,43 @@ class OneTicket(Ralph):
 
 
 class Loop(Ralph):
+    def test_interactive_draft_is_bound_to_the_claimed_checkout(self):
+        token = self.claim("claim", "1")
+        self.git("worktree", "add", "-b", "1-the-spec", str(self.work), "main")
+        self.claim("renew", "1", token, cwd=self.work)
+        db = self.github
+        url = "https://github.com/o/r/pull/42"
+        db["pr"] = {"url": url, "headRefName": "1-the-spec", "baseRefName": "main", "isDraft": True,
+                    "headRefOid": self.git("rev-parse", "HEAD", cwd=self.work), "isCrossRepository": True}
+        db["issues"]["1"]["closing"] = db["issues"]["2"]["closing"] = [url]
+        path = self.fake / "github.json"
+        path.write_text(json.dumps(db))
+        self.assertIn(url, self.claim("renew", "1", token, cwd=self.work, code=1))
+        self.assertIn("draft", self.claim("renew", "1", token, "--draft", url, cwd=self.work, code=1))
+        db["pr"]["isCrossRepository"] = False
+        path.write_text(json.dumps(db))
+        self.claim("renew", "1", token, "--draft", url, cwd=self.work)
+        self.git("commit", "--allow-empty", "-m", "Follow-up", cwd=self.work)
+        self.claim("renew", "1", token, cwd=self.work)
+        self.claim("release", "1", token)
+        again = self.claim("claim", "1", "--resume")
+        db["issues"]["3"]["closing"] = ["https://github.com/o/r/pull/43"]
+        path.write_text(json.dumps(db))
+        self.assertIn("pull/43", self.claim("renew", "1", again, cwd=self.work, code=1))
+        db["issues"]["3"]["closing"] = []
+        db["pr"]["isDraft"] = False
+        path.write_text(json.dumps(db))
+        self.assertIn(url, self.claim("renew", "1", again, cwd=self.work, code=1))
+
+    def test_main_checkout_name_and_release_number_do_not_claim_issues(self):
+        self.repo = self.repo.rename(self.tmp / "3-tier-app")
+        self.git("checkout", "-qb", "release/2024")
+        self.issues({"3": {"title": "Third"}, "2024": {"title": "Another"}})
+        for issue in ("3", "2024"):
+            self.claim("release", issue, self.claim("claim", issue))
+        self.git("checkout", "-qb", "codex/issue-3-ticket")
+        self.assertIn("worktree", self.claim("claim", "3", code=1))
+
     def test_remote_only_base(self):
         self.git("branch", "release", "main", cwd=self.tmp / "origin")
         self.assertEqual(self.git("branch", "-a", "--list", "*release"), "")
