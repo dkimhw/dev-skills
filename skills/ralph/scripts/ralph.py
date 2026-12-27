@@ -72,9 +72,9 @@ def outage(error):
         return True
     if not isinstance(error, (RemoteError, TrackerError)):
         return False  # Local setup and check output can contain the very same words.
-    return bool(re.search(
+    return cross_review.out_of_usage(error) or bool(re.search(
         r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|API error|returned error)\s*[:=]?\s*(?:408|429|5\d\d)\b|"
-        r"rate[ _-]?limit|usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|too many requests|overloaded|temporarily unavailable|"
+        r"rate[ _-]?limit|too many requests|overloaded|temporarily unavailable|"
         r"service unavailable|bad gateway|gateway timeout|error connecting|could not (?:resolve (?:host|hostname|proxy)|connect)|"
         r"failed to (?:connect|reach)|can(?:not|'t) reach the API|connection (?:failed|reset|refused|timed out|closed)|"
         r"i/o timeout|unexpected EOF|no route to host|the remote end hung up unexpectedly|"
@@ -241,6 +241,7 @@ class Ralph:
         self.load()
         self.iterations, self.handed, self.coming, self.tried = 0, set(), [], set()
         self.deadline = float("inf")
+        self.spent = set()  # CLIs found to be out of usage
         self.lock = ()  # the open lock file, which everything that works in the worktree holds too
 
     # The factory changes these five. See skills/factory/scripts/build.py.
@@ -263,7 +264,7 @@ class Ralph:
     def load(self):
         path = self.folder / "state.json"
         self.state = json.loads(path.read_text()) if path.exists() else {
-            "tickets": {}, "current": None, "model": None, "finish": {}}
+            "tickets": {}, "current": None, "model": None, "author": None, "finish": {}}
 
     def save(self):
         temporary = self.folder / "state.tmp"
@@ -377,16 +378,58 @@ class Ralph:
         good, why = sandbox_check.check("checks")
         if not good:
             raise Stop(f"the sandbox for running checks does not work: {why}. See setup")
-        reasons = []
+        reasons, spent = [], []
         for cli in wanted:
             good, why = sandbox_check.check(cli)
             if good:
+                if spent and not self.may_switch_to(cli):
+                    break
                 self.builder = cli
+                for out in spent:
+                    self.switched(out, cli)
                 for reason in reasons:
                     say(f"Not using {reason}")
                 return
             reasons.append(f"{cli}: {why}")
+            if cross_review.out_of_usage(why):
+                spent.append(cli)
         raise RemoteError("no working sandbox to build in. " + "; ".join(reasons) + ". See setup")
+
+    def may_switch_to(self, cli):
+        """Moving to another provider because of a usage limit sends it the code, so the repo has to have agreed."""
+        if cross_review.agreed(git("show", f"{self.base}:docs/agents/reviewers.md", cwd=self.root, check=False)):
+            return True
+        say(f"Not going on with {cli}: docs/agents/reviewers.md on {self.base} does not agree to a second provider")
+        return False
+
+    def switched(self, out, to):
+        self.spent.add(out)
+        text = f"{out} reached its usage limit, so {to} carried on."
+        say(text)
+        if text not in self.state.setdefault("switched", []):
+            self.state["switched"].append(text)
+
+    def fall_back(self, reason):
+        """Carry on with the other CLI if this one is out of usage. False if that is not the trouble, or it cannot be done."""
+        other = "codex" if self.builder == "claude" else "claude"
+        if self.args.builder or other in self.spent or not cross_review.out_of_usage(reason) or not self.may_switch_to(other):
+            return False
+        if not cross_review.logged_in(other):
+            say(f"Not going on with {other}: it is not installed or not logged in")
+            return False
+        if not self.args.dangerously_skip_sandbox:
+            good, why = sandbox_check.check(other)
+            if not good:
+                say(f"Not going on with {other}: {why}")
+                return False
+        self.switched(self.builder, other)
+        self.builder = other
+        return True
+
+    @property
+    def model(self):
+        """The model asked for by name, which belongs to the CLI the run started with."""
+        return None if self.spent else self.args.model
 
     # --- the worktree ---------------------------------------------------------
 
@@ -539,7 +582,7 @@ class Ralph:
 
     def run_builder(self, prompt, log, schema, valid, place, readable):
         readable = [*self.readable, *readable]
-        model = self.args.model or ("opus" if self.builder == "claude" else None)
+        model = self.model or ("opus" if self.builder == "claude" else None)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left(), "hold": self.lock}
         choice = ["--model", model] if model else []
         env = containment.clean_env(self.builder)
@@ -578,7 +621,7 @@ class Ralph:
         if code or not used or not valid(outcome):
             self.problem = cross_review.last_line(out if code == 0 or not err.strip() else err)
             return None
-        self.state["model"] = used
+        self.state["model"], self.state["author"] = used, self.builder
         return outcome
 
     def code_review(self, item, ledger):
@@ -612,7 +655,7 @@ class Ralph:
             later = self.later(item)
             full = {n: "\n\n".join([common, intro, p, worth, *([later] if later else [])]) + cross_review.access(True) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
-            reviewer = (self.builder, self.args.model or ("opus" if self.builder == "claude" else None), "code-review", "")
+            reviewer = (self.builder, self.model or ("opus" if self.builder == "claude" else None), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
             with cross_review.ThreadPoolExecutor() as pool:
                 try:
@@ -622,6 +665,8 @@ class Ralph:
                     raise
         for result in results:
             if result["status"] != "reviewed":
+                if self.fall_back(result["reason"]):
+                    return self.code_review(item, ledger)
                 raise RemoteError(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
         return results
 
@@ -753,6 +798,10 @@ class Ralph:
                 raise
             if outcome is None:  # the CLI's fault, not the ticket's
                 current["attempts"] -= 1
+                if self.fall_back(self.problem):
+                    self.iterations -= 1
+                    broken = 0
+                    continue
                 broken += 1
                 if broken == 2:
                     raise RemoteError(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
@@ -1213,7 +1262,7 @@ class Ralph:
             spec.flush()
             while (number := review["next"]) and number <= cross_review.MAX_ROUNDS:
                 say(f"Cross-review, round {number}")
-                command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.builder, "--author-model",
+                command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.state.get("author") or self.builder, "--author-model",
                            self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
                 report = call(*command, *excluded)
                 if "the limit is" in report.get("error", "") and lockfiles and not excluded:
@@ -1260,7 +1309,7 @@ class Ralph:
         known = {f"M{n}": f for n, f in enumerate(minor, 1)}
         prompt = (PROMPTS / "notes.md").read_text() + cross_review.fenced("The notes, oldest first", "\n\n---\n\n".join(notes) or "None.")
         prompt += cross_review.fenced("The findings", "\n".join(f"{i}: {f['location']}: {f['problem']}" for i, f in known.items()) or "None.")
-        model, cross_review.TIMEOUT = self.args.model or ("opus" if self.builder == "claude" else None), REVIEW_SECONDS
+        model, cross_review.TIMEOUT = self.model or ("opus" if self.builder == "claude" else None), REVIEW_SECONDS
         try:
             with tempfile.TemporaryDirectory(prefix="ralph-notes-") as tmp:
                 copy = cross_review.copy_tracked(self.work, tmp)
@@ -1493,6 +1542,7 @@ class Ralph:
                   "the checks and a review by two fresh agents using the same CLI."]
         if any(not merge["built"] for merge in self.state.get("merges", [])):
             lines[-1] = lines[-1].replace("Every commit by ralph", "Except for merges without conflicts, every commit by ralph")
+        lines += [f"- {text}" for text in self.state.get("switched", [])]
         if foreign := self.commits()[1]:
             lines.append(f"- Not made by ralph, so without those reviews: {', '.join(foreign)}")
         if review.get("model"):

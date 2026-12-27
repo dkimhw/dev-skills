@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
-from build import PROMPTS, SKILLS, TEXT, Build, ask, checkout, choice, many, shape  # noqa: E402
+from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
@@ -394,7 +394,7 @@ class Factory:
         return self.builder
 
     def ask(self, prompt, schema, folder, good=lambda answer: True):
-        return ask(self.builder.builder, self.args.model, prompt, schema, folder, good)
+        return self.builder.consult(prompt, schema, folder, good)
 
     def draft(self, why=""):
         """Write a spec and tickets, have them cross-reviewed, and post them for approval."""
@@ -474,13 +474,13 @@ class Factory:
             except ValueError:
                 return {"error": cross_review.last_line(result.stderr)}
 
-        who = None
+        who, author = None, self.builder.builder
         for number in range(1, cross_review.MAX_ROUNDS + 1):
             say(f"  Cross-review of the draft, round {number}")
             with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
                 file.write(draft_body(draft))
                 file.flush()
-                report = call("spec", "--spec", file.name, "--author", self.builder.builder, "--author-model", model,
+                report = call("spec", "--spec", file.name, "--author", author, "--author-model", model,
                               *(["--restart"] if number == 1 else []))
             results = report.get("results", [{"status": "not run", "reason": report.get("error")}])
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
@@ -499,10 +499,11 @@ class Factory:
             if not serious or number == cross_review.MAX_ROUNDS:
                 break
             say(f"  Settling {len(serious)} finding(s)")
-            answer, _ = self.ask(prompt + "\n\n" + (PROMPTS / "settle.md").read_text() +
+            answer, model = self.ask(prompt + "\n\n" + (PROMPTS / "settle.md").read_text() +
                                  f"\nThe draft is {size(draft)} words long now.\n" + cross_review.fenced(
                 "The current draft", json.dumps({k: draft[k] for k in ("spec", "tickets", "questions")}, indent=2)) + cross_review.fenced(
                 "The findings", build.ralph.describe(serious)), DRAFT, copy, lambda d: in_order(d) and d["change_needed"])
+            author = self.builder.builder  # who wrote this version
             draft, disputes = answer, {d["id"].strip(): d["evidence"].strip() for d in answer["disputes"] if d["evidence"].strip()}
             for finding in serious:
                 evidence = disputes.get(finding["id"])

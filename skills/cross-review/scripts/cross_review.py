@@ -85,6 +85,12 @@ def family(model, cli):
     return model
 
 
+def out_of_usage(reason):
+    """A plan or quota that is used up, which waiting a moment will not change. Not a passing rate limit."""
+    return bool(re.search(r"usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|out of (?:extra )?usage|quota exceeded|insufficient_quota",
+                          str(reason), re.I))
+
+
 def agreed(config):
     """Only the setting itself counts: one line of its own, not commented out, and not contradicted."""
     visible = re.sub(r"<!--.*?(-->|\Z)|^(```|~~~).*?(^\2|\Z)", "", config or "", flags=re.S | re.M)
@@ -104,6 +110,11 @@ def choose(author, author_model, config, base_config):
         why = f"{other} is not installed or not logged in"
     else:
         return other, None, "cross-provider", "second provider agreed to and available"
+    return own_provider(author, author_model, config, why)
+
+
+def own_provider(author, author_model, config, why):
+    """Another model of the provider that did the work."""
     fallback = None
     for written, reviewer in re.findall(r"^\|([^|\n]+)\|\s*`([^`]+)`\s*\|", config, re.M):
         if author not in written.lower():
@@ -423,23 +434,40 @@ def one_round(args, subject, spec, root, path):
     # A spec is reviewed against no base, so only the default branch can say yes.
     base = args.base if args.command == "diff" else default_branch()
     names = ["diff"] if args.command == "diff" else SPEC_REVIEWS
+    config_text = config.read_text() if config.exists() else ""
     try:
-        reviewer = choose(args.author, args.author_model, config.read_text() if config.exists() else "",
+        reviewer = choose(args.author, args.author_model, config_text,
                           git("show", f"{base}:docs/agents/reviewers.md", check=False) if base else "")
     except NotRun as error:
         reason = str(error)
         return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}
-    can_read = reviewer[0] == "claude" or codex_can_read()
-    if not can_read:
-        notes.append("Codex could not read the repository because its sandbox does not work on this machine")
-
     common = (PROMPTS / "common.md").read_text()
-    prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access(can_read) + settled_text(ledger) + material for n in names]
-    with tempfile.TemporaryDirectory(prefix="cross-review-") as folder, ThreadPoolExecutor() as pool:
-        copy = copy_tracked(root, folder)
-        results = list(pool.map(
-            lambda n, p: {"review": n, "status": "not run", "reason": "it needs to read the repository, and could not"}
-            if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy), names, prompts))
+
+    def ask_all(reviewer, names):
+        can_read = reviewer[0] == "claude" or codex_can_read()
+        if not can_read:
+            notes.append("Codex could not read the repository because its sandbox does not work on this machine")
+        prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access(can_read) + settled_text(ledger) + material for n in names]
+        with tempfile.TemporaryDirectory(prefix="cross-review-") as folder, ThreadPoolExecutor() as pool:
+            copy = copy_tracked(root, folder)
+            return list(pool.map(
+                lambda n, p: {"review": n, "status": "not run", "reason": "it needs to read the repository, and could not"}
+                if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy), names, prompts))
+
+    results = ask_all(reviewer, names)
+    spent = [r["review"] for r in results if r["status"] != "reviewed" and out_of_usage(r["reason"])]
+    if spent and reviewer[2] == "cross-provider":
+        why = f"{reviewer[0]} has reached its usage limit"
+        try:
+            instead = own_provider(args.author, args.author_model, config_text, why)
+        except NotRun:  # no other model is named: a fresh reviewer still beats none
+            instead = (args.author, None, "same-provider", why)
+        # If that fails too, what is reported is why the review that was meant to run did not.
+        again = {r["review"]: r for r in ask_all(instead, spent) if r["status"] == "reviewed"}
+        if again:
+            reviewer = instead
+            results = [again.get(r["review"], r) for r in results]
+            notes.append(f"cross-provider review is off for this run ({why}), so {args.author} reviewed: {', '.join(again)}")
     done = [r for r in results if r["status"] == "reviewed"]
     if done:  # a round in which nobody answered does not count
         with locked(path):
