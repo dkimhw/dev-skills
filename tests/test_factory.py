@@ -165,6 +165,9 @@ elif verb == ["issue", "edit"]:
     if "--remove-label" in args:
         i["labels"] = [l for l in i["labels"] if l not in option("--remove-label").split(",")]
 elif verb == ["issue", "comment"]:
+    if (fake / "clock-after-comment").exists():
+        (fake / "clock").write_text((fake / "clock-after-comment").read_text())
+        (fake / "clock-after-comment").unlink()
     n = db["comments"] = db.get("comments", 0) + 1
     issues[args[2]].setdefault("comments", []).append({"databaseId": n, "body": sys.stdin.read(), "createdAt": now(), "lastEditedAt": None, "author": who("me")})
     if "# Draft " in issues[args[2]]["comments"][-1]["body"] and (fake / "after-draft").exists():
@@ -673,6 +676,84 @@ class Daily(Factory):
         self.triaged(("c1", "answer"), build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "WHICH?"}}])
         output = self.daily(code=2)
         self.assertLess(output.index("Rework: 1 comment"), output.index("Merge the base into https://github.com/me/r/pull/70"))
+
+    def clock(self, time):
+        (self.fake / "clock").write_text(time)
+        self.env["DEV_FACTORY_CLOCK"] = str(self.fake / "clock")
+
+    def scheduled(self, **more):
+        return subprocess.Popen([sys.executable, str(SCRIPT), "daily", "run", "--scheduled", "--builder", "codex"], cwd=self.repo,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **more)
+
+    def night(self, time, code=0):
+        self.clock(time)
+        running = self.scheduled()
+        output = running.communicate(timeout=120)[0]
+        self.assertEqual(running.returncode, code, output)
+        return output
+
+    def test_nothing_new_starts_from_five(self):
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "no"}}])
+        (self.fake / "clock-after-comment").write_text("05:00")
+        self.night("00:20", code=1)
+        self.assertEqual(len(self.calls("preflight")), 1)
+        self.assertIn("**Stopped early:** it is past 05:00", self.report()[1][-1])
+
+    def test_a_run_that_wakes_after_five_only_reports_and_after_six_does_nothing(self):
+        self.issues({"1": self.labelled()})
+        self.night("05:30", code=1)
+        self.assertEqual(self.calls("preflight"), [])
+        self.assertEqual(len(self.report()[1]), 1)
+        self.night("06:00")
+        self.assertEqual(len(self.report()[1]), 1)
+
+    def test_the_times_come_from_the_base_branch(self):
+        self.config(commit=True, daily={"stop_new": "01:00", "stop": "02:00"})
+        self.issues({"1": self.labelled()})
+        self.night("01:30", code=1)
+        self.assertIn("past 01:00", self.report()[1][-1])
+
+    def test_everything_stops_at_six_and_the_next_night_takes_it_up_first(self):
+        self.issues({"1": {**self.labelled(created="2025-01"), "labels": []}, "3": self.labelled(title="Second", created="2025-02")})
+        self.plan(build=[{"do": "hang"}])
+        self.clock("00:20")
+        running = self.scheduled()
+        end = time.monotonic() + 60
+        while not self.calls("build") and time.monotonic() < end:
+            time.sleep(0.05)
+        self.clock("06:00")
+        output = running.communicate(timeout=60)[0]
+        self.assertEqual(running.returncode, 1, output)
+        self.assertIn("it reached 06:00", self.report()[1][-1])
+        self.assertEqual(subprocess.run(["pgrep", "-f", str(self.tools / "codex")], capture_output=True).returncode, 1)
+        self.add_label("1", AGENT_LABEL)
+        self.plan()
+        output = self.night("00:20")
+        self.assertLess(output.index("#3 Second"), output.index("#1 Add sums"))
+        self.assertEqual(len(self.calls("preflight")), 1)  # only the one not asked before
+
+    def test_a_stop_during_the_checks_costs_no_attempt(self):
+        self.config([f"if test -f hang.py; then touch {self.fake}/checking; sleep 60; fi"], commit=True)
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"hang.py": "x"}}])
+        self.clock("00:20")
+        running = self.scheduled()
+        end = time.monotonic() + 60
+        while not (self.fake / "checking").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.clock("06:00")
+        output = running.communicate(timeout=60)[0]
+        self.assertEqual(running.returncode, 1, output)
+        self.assertEqual(json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())["current"]["attempts"], 0)
+
+    def test_no_comment_pass_or_merge_starts_from_five(self):
+        self.commented(self.words("ROUND THE SUMS"), mergeable="CONFLICTING")
+        self.clock("00:20")
+        self.config(commit=True, daily={"stop_new": "00:16"})
+        self.night("00:20", code=1)
+        self.assertEqual(self.calls("triage") + self.calls("build"), [])
+        self.assertEqual(self.replies(), [])
 
     def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
         self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})

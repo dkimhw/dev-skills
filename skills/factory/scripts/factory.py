@@ -857,6 +857,7 @@ def main():
         p = commands.add_parser(name)
         if name == "daily":
             p.add_argument("action", choices=["run"])
+            p.add_argument("--scheduled", action="store_true", help="keep to the daily hours, as the scheduler's run does")
             p.set_defaults(issues=[], take_over=False)
         else:
             p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")

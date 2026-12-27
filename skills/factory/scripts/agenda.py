@@ -1,25 +1,48 @@
-"""What a daily run may take on: its settings, the order of the queue, and the room left under its caps."""
+"""What a daily run may take on: its settings and hours, the order of the queue, and the room left under its caps."""
 import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
 
 from ralph import CONFIG, Stop, git
 
 CAPS = {"review_cap": 3, "draft_cap": 2}
+TIMES = {"start": "00:15", "stop_new": "05:00", "stop": "06:00"}  # local, in this order, within one day
 
 
 def settings(root, base):
-    """The repo's caps, from the base branch, so that a run cannot change its own rules."""
+    """The repo's caps and times, from the base branch, so that a run cannot change its own rules."""
     text = git("show", f"{base}:{CONFIG}", cwd=root, check=False) or "{}"
     try:
         given = json.loads(text).get("daily", {})
         if not isinstance(given, dict):
             raise TypeError
-        found = {**CAPS, **{name: given[name] for name in CAPS if name in given}}
+        found = {**CAPS, **TIMES, **{name: given[name] for name in {**CAPS, **TIMES} if name in given}}
     except (ValueError, AttributeError, TypeError):
         raise Stop(f"{CONFIG} is unreadable on {base}")
-    for name, value in found.items():
-        if type(value) is not int or value < 0:
+    for name in CAPS:
+        if type(found[name]) is not int or found[name] < 0:
             raise Stop(f"`daily.{name}` in {CONFIG} on {base} must be a whole number of 0 or more")
+    for name in TIMES:
+        if not (isinstance(found[name], str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", found[name])):
+            raise Stop(f"`daily.{name}` in {CONFIG} on {base} must be a time such as \"05:00\"")
+    if not found["start"] < found["stop_new"] < found["stop"]:
+        raise Stop(f"`daily` in {CONFIG} on {base} needs start before stop_new before stop, within one day")
     return found
+
+
+def now():
+    """This machine's time. DEV_FACTORY_CLOCK names a file holding HH:MM instead, for tests."""
+    time = datetime.now()
+    if path := os.environ.get("DEV_FACTORY_CLOCK"):
+        return at(Path(path).read_text().strip(), time)
+    return time
+
+
+def at(hhmm, day):
+    hour, minute = hhmm.split(":")
+    return day.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
 
 
 def ordered(numbers, rows, bug, repo):

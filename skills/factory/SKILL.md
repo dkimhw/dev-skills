@@ -61,6 +61,8 @@ When a provider reaches its usage limit, a run goes on with the other one, as `r
 python3 <this skill's folder>/scripts/factory.py daily run
 ```
 
+With `--scheduled`, as the scheduler runs it, it keeps to the daily hours: no new issue or pull request is started from 05:00, everything stops at 06:00, and the next run takes that up first. Started from 06:00 it does nothing. Without it, a run has no time limit.
+
 One unattended pass over the labelled issues, one at a time: bugs first, then those that block the most open issues, then the oldest. Nothing schedules it yet. Start it only when the user asks, as with `run`.
 
 It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Next** has what the next run would take if nothing is reviewed first. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
@@ -69,10 +71,10 @@ Comments on the factory's own pull requests come first, whatever the caps say. T
 
 After the comments, each of those pull requests that conflicts with its base gets the base merged in and the checks run again, under the same rules. Nothing is force-pushed.
 
-New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps, shown here with their defaults:
+New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps and the local times, shown here with their defaults:
 
 ```json
-"daily": {"review_cap": 3, "draft_cap": 2}
+"daily": {"review_cap": 3, "draft_cap": 2, "start": "00:15", "stop_new": "05:00", "stop": "06:00"}
 ```
 
 A pull request counts as the factory's only if it opened it since this was added. It takes the same `--builder`, `--model` and `--base` as `run`.

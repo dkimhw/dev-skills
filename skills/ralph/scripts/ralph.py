@@ -836,7 +836,8 @@ class Ralph:
             install_first = not failure and self.to_install(item) is not None
             if not install_first:
                 say("  Running the checks")
-                failure = failure or self.run_checks()
+                with self.refunded(current):
+                    failure = failure or self.run_checks()
             self.drop_unstaged()
             if failure:
                 failed("The checks failed.", failure)
@@ -867,12 +868,23 @@ class Ralph:
                     finding.update(state="unresolved", note=f"still open after {allowed} attempts")
             if install_first:
                 say("  Installing, and running the checks")
-                failure = self.install_for(item) or self.run_checks()
+                with self.refunded(current):
+                    failure = self.install_for(item) or self.run_checks()
                 self.drop_unstaged()
                 if failure:
                     failed("The checks failed.", failure)
                     continue
             return True
+
+    @staticmethod
+    @contextlib.contextmanager
+    def refunded(current):
+        """An attempt that is interrupted here is not used up, since nothing was learned about it."""
+        try:
+            yield
+        except KeyboardInterrupt:
+            current["attempts"] -= 1
+            raise
 
     def record_run(self, current, log, began):
         """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""

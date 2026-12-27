@@ -1,9 +1,12 @@
 """One unattended pass over the labelled issues, summed up in a comment on the repo's report issue."""
+import contextlib
 import fcntl
 import functools
 import json
 import os
 import re
+import signal
+import threading
 import time
 
 import agenda
@@ -26,9 +29,24 @@ class Daily:
         self.factory, self.trouble, self.public = factory, trouble, public
         self.reports = factory.folder / "reports"
         self.reports.mkdir(exist_ok=True)
+        self.hours = None  # (when no new work starts, when everything stops), for a scheduled run
+        self.out_of_time = False
 
     def run(self):
         """Exit codes are the factory's. Whatever happens, the run is reported."""
+        if self.factory.args.scheduled:
+            # So that the hours are the base branch's as it is now. A failure shows up again in the run, which reports it.
+            git("fetch", "--quiet", "origin", cwd=self.factory.root, check=False, timeout=self.factory.remote_timeout)
+            try:
+                found = agenda.settings(self.factory.root, self.base())
+            except Stop:
+                found = agenda.TIMES  # the run itself says what is wrong
+            today = agenda.now()
+            self.hours = agenda.at(found["stop_new"], today), agenda.at(found["stop"], today)
+            self.said_hours = found["stop_new"], found["stop"]
+            if today >= self.hours[1]:
+                say(f"It is past {found['stop']}, so tonight's run is left out")
+                return 0
         identity = f"{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**9:09}-{os.getpid()}"
         with open(self.factory.folder / "lock", "w") as lock:
             try:
@@ -41,10 +59,14 @@ class Daily:
                 # So that a run that is killed is still reported, by the next one.
                 self.save(f"{identity}.unfinished", RUN_MARK.format(identity) + "\n**Failed:** it was killed before it could report.\n")
                 try:
-                    outcome, why = self.work()
+                    with self.alarm():
+                        outcome, why = self.work()
                 except KeyboardInterrupt:
-                    self.report(identity, "Stopped early", "it was interrupted")
-                    raise
+                    cross_review.stop_all()
+                    if not self.out_of_time:
+                        self.report(identity, "Stopped early", "it was interrupted")
+                        raise
+                    outcome, why = "Stopped early", f"it reached {self.said_hours[1]}; the next run goes on with what was left"
                 except Exception as error:  # an unforeseen failure is reported like any other
                     say(f"  Stopped: {error}")
                     outcome, why = "Stopped early" if outage(error) else "Failed", str(error) or type(error).__name__
@@ -52,6 +74,34 @@ class Daily:
         if held and outcome == "Finished" and needs is not None:
             return 2 if needs else 0
         return 1
+
+    @contextlib.contextmanager
+    def alarm(self):
+        """Interrupt the work, as a person would, when the time to stop comes."""
+        if not self.hours:
+            yield
+            return
+        done, main = threading.Event(), threading.get_ident()
+
+        def watch():
+            while not done.wait(POLL):
+                if agenda.now() >= self.hours[1]:
+                    self.out_of_time = True
+                    signal.pthread_kill(main, signal.SIGTERM)
+                    return
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            yield
+        finally:
+            done.set()
+            watcher.join()
+
+    def too_late(self):
+        """How the run ends if nothing new may start any more, or None."""
+        if self.hours and agenda.now() >= self.hours[0]:
+            return "Stopped early", f"it is past {self.said_hours[0]}, so nothing new was started"
+        return None
 
     def take_over_unfinished(self):
         """Only the holder of the repo lock writes these, so any that are there when it is taken are from dead runs."""
@@ -68,6 +118,8 @@ class Daily:
     def work(self):
         """Returns how the run ended, and why."""
         factory = self.factory
+        if late := self.too_late():
+            return late
         if git("remote", "get-url", "origin", cwd=factory.root, check=False) is None:
             return "Failed", "there is no GitHub repository to work from"
         git("worktree", "prune", cwd=factory.root)
@@ -84,6 +136,8 @@ class Daily:
                 queue, factory.room = self.queue(), self.room()
             if (number := next((n for n in queue if n not in taken), None)) is None:
                 return "Finished", ""
+            if late := self.too_late():
+                return late
             taken.add(number)
             factory.stopped = factory.step = None
             code = factory.work_on(number)
@@ -157,6 +211,8 @@ class Daily:
         """Before anything new. Returns how the run ends if it ends here."""
         factory = self.factory
         for number, request, comments in self.commented():
+            if late := self.too_late():
+                return late
             factory.stopped = None
             if factory.work_on(number, (request, comments)) != 1:
                 self.last = None
@@ -171,6 +227,8 @@ class Daily:
         for number, request in self.conflicting():  # asked again, since a comment pass may have merged one
             if request["url"] in self.factory.held or request["url"] in self.failed:
                 continue
+            if late := self.too_late():
+                return late
             self.factory.stopped = None
             if self.factory.work_on(number, (request, [])) != 1:
                 self.last = None
@@ -190,7 +248,10 @@ class Daily:
                                             "number,body,labels,createdAt,blockedBy,parent"))
 
     def queue(self):
-        return agenda.ordered(self.factory.candidates(), self.open_issues(), self.factory.name("bug"), self.tracker().repo)
+        """What an earlier run left unfinished, in the order it was left, and then the rest in order."""
+        found = agenda.ordered(self.factory.candidates(), self.open_issues(), self.factory.name("bug"), self.tracker().repo)
+        left = {n: (self.factory.folder / f"{n}.running").stat().st_mtime for n in found if self.factory.worker_status(n) == "stopped"}
+        return sorted(found, key=lambda n: (n not in left, left.get(n, 0)))
 
     def room(self):
         """Count what waits for the user."""
