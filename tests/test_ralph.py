@@ -110,6 +110,8 @@ if verb == ["api", "graphql"]:
                 pr.update(db["pr"])
         if "includeClosedPrs: true" in " ".join(args):
             prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in ticket.get("merged", [])]
+        if "mergeCommit" in " ".join(args):
+            prs.extend(ticket.get("merged_prs", []))
         reopened = [{"createdAt": ticket["reopened"]}] if ticket.get("reopened") and "REOPENED_EVENT" in " ".join(args) else []
         return {"number": int(n), "title": ticket["title"], "reopens": {"nodes": reopened},
                 "url": f"https://github.com/o/r/issues/{n}", "state": ticket.get("state", "OPEN"),
@@ -265,6 +267,16 @@ class Ralph(unittest.TestCase):
     @property
     def work(self):
         return self.tmp / "repo-worktrees/1-the-spec"
+
+    def squash_partial(self, work):
+        pr = self.github["pr"]
+        branch = self.git("branch", "--show-current", cwd=work)
+        head = self.git("rev-parse", "HEAD", cwd=work)
+        self.git("merge", "--squash", branch)
+        self.git("commit", "-qm", "Partial implementation")
+        self.git("push", "origin", "main")
+        return {"number": pr["number"], "url": pr["url"], "state": "MERGED", "headRefName": branch,
+                "headRefOid": head, "baseRefName": "main", "mergeCommit": {"oid": self.git("rev-parse", "HEAD")}}
 
     def subjects(self):
         return self.git("log", "--reverse", "--format=%s", "main..HEAD", cwd=self.work).splitlines()
@@ -597,6 +609,26 @@ class OneTicket(Ralph):
 
 
 class Loop(Ralph):
+    def test_claim_in_linked_worktree_of_bare_repo(self):
+        bare, linked = self.tmp / "bare.git", self.tmp / "linked"
+        self.git("clone", "--bare", str(self.repo), str(bare))
+        self.git("worktree", "add", "-b", "linked", str(linked), "main", cwd=bare)
+        token = self.claim("claim", "2", cwd=linked)
+        self.claim("renew", "2", token, cwd=linked)
+        self.claim("release", "2", token, cwd=linked)
+
+    def test_partial_merge_after_worktree_removal(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "labels": ["ready-for-human"]}})
+        self.ralph(code=2)
+        merged = self.squash_partial(self.work)
+        self.git("worktree", "remove", str(self.work))
+        self.issues({"2": {"title": "First", "state": "CLOSED", "merged_prs": [merged]}, "3": {"title": "Second"}})
+        self.ralph()
+        self.assertEqual(self.subjects(), ["Second (#3)"])
+        self.assertIn("Closes #3", self.github["pr"]["body"])
+        self.assertNotIn("Closes #2", self.github["pr"]["body"])
+        self.assertEqual(self.git("rev-parse", merged["headRefName"]), merged["headRefOid"])
+
     def test_interactive_draft_is_bound_to_the_claimed_checkout(self):
         token = self.claim("claim", "1")
         self.git("worktree", "add", "-b", "1-the-spec", str(self.work), "main")

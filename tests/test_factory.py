@@ -59,6 +59,8 @@ def link(n):
     prs = [{"url": url, "state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefName": "elsewhere"} for url in issues[str(n)].get("closing", [])]
     if "includeClosedPrs: true" in " ".join(args):
         prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in issues[str(n)].get("merged", [])]
+    if "mergeCommit" in " ".join(args):
+        prs.extend(issues[str(n)].get("merged_prs", []))
     for pr in prs:
         if pr["url"] == db.get("pr", {}).get("url"):
             pr.update(db["pr"], headRefName=db["pr"]["head"])
@@ -230,6 +232,28 @@ class Factory(test_ralph.Ralph):
 
 
 class Ownership(Factory):
+    def test_remaining_work_after_squash_merge(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
+                     "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})
+        self.factory("1", code=2)
+        merged = self.squash_partial(self.folder())
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1, "state": "CLOSED"},
+                     "3": {"title": "Second", "parent": 1}})
+        for change in ({"url": "https://github.com/me/r/pull/999"}, {"headRefOid": "0"*40}, {"baseRefName": "other"}):
+            self.change("2", lambda issue, _: issue.update(merged_prs=[{**merged, **change}]))
+            self.assertIn("#2 is closed", self.factory("1", command="status"))
+        self.change("2", lambda issue, _: issue.update(merged_prs=[merged]))
+        self.assertIn("Add sums: build", self.factory("1", command="status"))
+        edits = self.folder() / "unfinished.txt"
+        edits.write_text("keep this")
+        self.assertIn("unfinished work", self.factory("1", code=2))
+        self.assertEqual(edits.read_text(), "keep this")
+        edits.unlink()
+        self.factory("1")
+        self.assertEqual(self.commits(), ["Second (#3)"])
+        self.assertNotEqual(self.github["pr"]["head"], merged["headRefName"])
+        self.assertNotIn("Closes #2", self.github["pr"]["body"])
+
     def test_an_interactive_claim_blocks_an_automatic_handover(self):
         self.issues({"1": self.labelled(edits=[["2026-01-02", "stranger"]])})
         self.claim("claim", "1")

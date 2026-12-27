@@ -67,7 +67,7 @@ class GitHub:
         fragment ownership on Issue {
           number title url state
           reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
-          closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName mergedAt headRefOid isCrossRepository } }
+          closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { number state url isDraft baseRefName headRefName mergeCommit { oid } mergedAt headRefOid isCrossRepository } }
         }"""
         answer = json.loads(self.gh("api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", f"number={number}",
                                     "-f", f"query={query}"))

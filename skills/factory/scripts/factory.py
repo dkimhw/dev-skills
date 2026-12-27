@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
-from issue_claim import Busy, Claims, check_built, check_prs, children_of, recover_draft  # noqa: E402
+from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft  # noqa: E402
 from ralph import HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
@@ -178,7 +178,8 @@ class Factory:
         numbers = [str(raw["number"]) for raw in issues]
         state = self.folder.parent / "dev-ralph" / self.number / "state.json"
         try:
-            own = recover_draft(state.parent, self.tracker, json.loads(state.read_text()) if state.exists() else {})
+            saved = json.loads(state.read_text()) if state.exists() else {}
+            own = recover_draft(state.parent, self.tracker, saved)
         except (ValueError, AttributeError):
             raise Busy(f"Check the damaged Ralph state for #{self.number}")
         # A scheduler probe releases immediately. A worker holds through publication.
@@ -191,9 +192,11 @@ class Factory:
             if self.args.base:
                 ensure_claim_base(owner, read_only=self.args.command == "status", timeout=REMOTE_TIMEOUT)
             built = owner.check_worktrees(self.number)
-            branch = owner.draft_branch(self.issue) if own else None
+            branch = owner.draft_branch(self.issue, saved.get("after_pr")) if own else None
             for raw in issues:
                 check_prs(raw, own, owner.base, branch)
+            if owner.checkout and merged_partial(built, children, own, branch, owner.checkout["head"], owner.base):
+                return  # Ralph starts the remaining tickets on a new branch from the updated base.
             check_built(built, [{"id": str(t["number"]), "closed": t["state"] == "CLOSED"}
                                 for t in children or [self.issue]])
 

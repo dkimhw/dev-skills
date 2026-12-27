@@ -30,7 +30,7 @@ for folder in ("cross-review/scripts", "setup/scripts"):
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
-from issue_claim import (Busy, Claims, check_built, check_prs, children_of, open_issue, own_pr, owner_file,  # noqa: E402
+from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
                          recover_draft, save_draft, spec_slug)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
@@ -343,7 +343,7 @@ class Ralph:
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
-        slug = spec_slug(spec["title"])
+        slug = spec_slug(spec["title"], self.state.get("after_pr"))
         options = []
         if self.tracker.kind == "github":
             self.claims.base = self.base
@@ -362,18 +362,20 @@ class Ralph:
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
                        "published as part of this. Merge them first, or rename that branch and its worktree")
+        continued = False
         if self.tracker.kind == "github":
             if self.claims.checkout:
                 self.claims.check_worktrees(self.id)
                 if not self.claims.checkout or self.claims.checkout["path"] != str(self.work):
                     raise Busy(f"#{self.id} changed worktrees during setup")
+            continued = self.continue_partial()
             owner_file(self.work).write_text(f"{self.id} {self.branch}")
         self.clear_placeholders()  # left behind if a run was killed
         self.guard()
         current = self.state["current"]
         merging = ((current or {}).get("item") or {}).get("merge")
         if not merging:  # that installs for itself, and a builder may first have to make that possible
-            self.set_up()
+            self.set_up(again=continued)
         half = self.unfinished_merges()
         if half and (half != [self.head()] or not merging):
             raise Stop(f"{self.branch} holds an unfinished merge that ralph cannot go on with, because its record is lost or something was "
@@ -390,6 +392,32 @@ class Ralph:
             self.drop_unstaged()
             if failure:
                 raise Stop(f"the checks already fail, before any change.\n{failure}")
+
+    def continue_partial(self):
+        """Keep a squash-merged branch intact and start the remaining work from its base."""
+        own = own_pr(self.state)
+        if not own or not (built := self.done()):
+            return False
+        raw = open_issue(self.tracker, self.id)
+        merged = merged_partial(built, children_of(self.tracker, raw), own, self.branch, self.head(), self.base)
+        if not merged:
+            return False
+        self.guard()
+        if self.state["current"] or self.dirty():
+            raise Busy(f"Review unfinished work on {self.branch} before continuing after {own}")
+        if self.base.startswith("origin/"):
+            self.fetch(self.base.removeprefix("origin/"), check=True)
+        if git("merge-base", "--is-ancestor", merged["mergeCommit"]["oid"], self.base, cwd=self.work, check=False) is None:
+            raise Busy(f"{own} is not yet in {self.base}")
+        self.read_config()  # the updated base may have changed setup or the checks
+        branch = f"{self.id}-{spec_slug(self.spec_title, merged['number'])}"
+        git("checkout", "--no-overwrite-ignore", "--no-track", "-b", branch, self.base, cwd=self.work)
+        self.branch = branch
+        self.state["after_pr"] = merged["number"]
+        self.state["finish"] = {}
+        self.save()
+        say(f"{own} was merged. Continuing on {branch} from {self.base}")
+        return True
 
     def set_up(self, again=False):
         """Run the base branch's setup command, contained, because it may run code from this branch."""
@@ -1657,7 +1685,7 @@ class Ralph:
             self.claims.reserve(t["id"] for t in selected)
             self.claims.check_worktrees(self.id)
             raw = open_issue(self.tracker, self.id)
-            branch = self.claims.draft_branch(raw) if own else None
+            branch = self.claims.draft_branch(raw, self.state.get("after_pr")) if own else None
             check_prs(raw, own, self.claims.base, branch)
             children = children_of(self.tracker, raw)
             live = {str(t["number"]): t for t in children or [raw]}

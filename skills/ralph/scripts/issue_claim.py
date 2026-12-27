@@ -31,8 +31,9 @@ def number(value):
     return str(int(str(value).lstrip("#")))
 
 
-def spec_slug(title):
-    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "spec"
+def spec_slug(title, after=None):
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "spec"
+    return f"{slug}-after-{after}" if after else slug
 
 
 def check_prs(raw, own=None, base=None, branch=None):
@@ -94,6 +95,27 @@ def recover_draft(folder, tracker, state):
                 and pr["baseRefName"] == record["base"] and pr["headRefOid"] == record["head"]
                 and record["marker"] in pr["body"]):
             return pr["url"]
+
+
+def merged_partial(built, children, own, branch, head, base):
+    """Only our exact merged tip can account for all closed work on this branch."""
+    if not own or not built or not any(t["state"] == "OPEN" for t in children):
+        return None
+    covered, merged = set(), None
+    for ticket in children:
+        issue = str(ticket["number"])
+        if issue not in built:
+            continue
+        refs = ticket["closedByPullRequestsReferences"]
+        if ticket["state"] != "CLOSED" or refs["totalCount"] != len(refs["nodes"]):
+            return None
+        for pr in refs["nodes"]:
+            if (pr["url"] == own and pr["state"] == "MERGED" and pr.get("headRefOid") == head
+                    and pr["headRefName"] == branch and pr["baseRefName"] == base.removeprefix("origin/")
+                    and pr.get("mergeCommit")):
+                covered.add(issue)
+                merged = pr
+    return merged if covered == built else None
 
 
 def check_built(built, tickets):
@@ -193,6 +215,8 @@ class Claims(contextlib.ExitStack):
             self.checkout = None
             others = []
             for row in rows:
+                if row == rows[0] and not row["head"]:  # bare repo, no main checkout
+                    continue
                 if row != rows[0]:
                     self.check_unfinished(row, spec)
                 for issue in self.handles:
@@ -262,11 +286,11 @@ class Claims(contextlib.ExitStack):
         return set(worktree.git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)",
                                 *heads, "--not", base, "--", cwd=self.root).split())
 
-    def draft_branch(self, spec):
+    def draft_branch(self, spec, after=None):
         if self.checkout:
             return self.checkout["branch"]
         # Worktree cleanup leaves branches behind. Only accept the exact branch prepare() will reuse.
-        name = f"{spec['number']}-{spec_slug(spec['title'])}"
+        name = f"{spec['number']}-{spec_slug(spec['title'], after)}"
         head = worktree.git("rev-parse", "--verify", "-q", f"refs/heads/{name}", cwd=self.root, check=False)
         tickets = {str(t["number"]) for t in spec["subIssues"]["nodes"] or [spec]}
         if head and self.committed([head], self.base) & tickets:

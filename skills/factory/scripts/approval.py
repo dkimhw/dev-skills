@@ -22,10 +22,10 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String
     number title body url state createdAt author { login } parent { number }
     labels(first: 100) { nodes { name } }
     reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
-    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName mergedAt } }
+    closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { number state url isDraft baseRefName headRefName mergeCommit { oid } mergedAt headRefOid } }
     subIssues(first: 100) { totalCount nodes { number url state
       reopens: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { createdAt } } }
-      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { state url isDraft baseRefName headRefName mergedAt } }
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { totalCount nodes { number state url isDraft baseRefName headRefName mergeCommit { oid } mergedAt headRefOid } }
     } }
     blockedBy(first: 100) { totalCount nodes { number url state } }
     userContentEdits(first: 100) { nodes { editedAt editor { login } } }
