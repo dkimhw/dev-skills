@@ -74,6 +74,10 @@ class Repo(unittest.TestCase):
 
 
 class Create(Repo):
+    def test_fresh_ignores_the_year_of_a_release_branch(self):
+        self.git("checkout", "-qb", "release/2024")
+        self.assertEqual(self.ok("create", "2024", "login", "--fresh"), str(self.root / "2024-login"))
+
     def test_creates_in_the_standard_place(self):
         path = self.ok("create", "42", "login")
         self.assertEqual(path, str(self.root / "42-login"))

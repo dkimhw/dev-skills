@@ -56,7 +56,18 @@ def now():
     return f"2026-01-01T00:{db['clock'] // 60:02}:{db['clock'] % 60:02}Z"
 
 def link(n):
-    return {"number": int(n), "url": f"https://github.com/me/r/issues/{n}", "state": issues[str(n)].get("state", "OPEN")}
+    prs = [{"url": url, "state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefName": "elsewhere"} for url in issues[str(n)].get("closing", [])]
+    if "includeClosedPrs: true" in " ".join(args):
+        prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in issues[str(n)].get("merged", [])]
+    if "mergeCommit" in " ".join(args):
+        prs.extend(issues[str(n)].get("merged_prs", []))
+    for pr in prs:
+        if pr["url"] == db.get("pr", {}).get("url"):
+            pr.update(db["pr"], headRefName=db["pr"]["head"])
+    reopened = issues[str(n)].get("reopened") if "REOPENED_EVENT" in " ".join(args) else None
+    return {"reopens": {"nodes": [{"createdAt": reopened}] if reopened else []},
+            "number": int(n), "url": issues[str(n)].get("url", f"https://github.com/me/r/issues/{n}"), "state": issues[str(n)].get("state", "OPEN"),
+            "closedByPullRequestsReferences": {"totalCount": len(prs) + issues[str(n)].get("incomplete", 0), "nodes": prs}}
 
 def links(numbers):
     return {"totalCount": len(numbers), "nodes": [link(n) for n in numbers[:100]]}
@@ -218,6 +229,272 @@ class Factory(test_ralph.Ralph):
 
     def commits(self):
         return self.git("log", "--reverse", "--format=%s", "origin/main..HEAD", cwd=self.folder()).splitlines()
+
+
+class Ownership(Factory):
+    def test_orphan_worktree_only_blocks_its_own_issue(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        orphan = self.tmp / "pages"
+        self.git("worktree", "add", "--detach", str(orphan), "main")
+        self.git("checkout", "--orphan", "2-docs", cwd=orphan)
+        status = self.factory(command="status")
+        self.assertIn("#1 Add sums: build", status)
+        self.assertIn("#2 has a separate worktree", status)
+        self.assertIn("worktree", self.claim("claim", "2", "--resume", code=1))
+        token = self.claim("claim", "1")
+        self.claim("renew", "1", token)
+        self.claim("release", "1", token)
+        self.factory("1")
+        self.assertIn("Closes #1", self.github["pr"]["body"])
+
+    def test_remaining_work_after_squash_merge(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
+                     "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})
+        self.factory("1", code=2)
+        merged = self.squash_partial(self.folder())
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1, "state": "CLOSED"},
+                     "3": {"title": "Second", "parent": 1}})
+        for change in ({"url": "https://github.com/me/r/pull/999"}, {"headRefOid": "0"*40}, {"baseRefName": "other"}):
+            self.change("2", lambda issue, _: issue.update(merged_prs=[{**merged, **change}]))
+            self.assertIn("#2 is closed", self.factory("1", command="status"))
+        self.change("2", lambda issue, _: issue.update(merged_prs=[merged]))
+        self.assertIn("Add sums: build", self.factory("1", command="status"))
+        edits = self.folder() / "unfinished.txt"
+        edits.write_text("keep this")
+        self.assertIn("unfinished work", self.factory("1", code=2))
+        self.assertEqual(edits.read_text(), "keep this")
+        edits.unlink()
+        self.factory("1")
+        self.assertEqual(self.commits(), ["Second (#3)"])
+        self.assertNotEqual(self.github["pr"]["head"], merged["headRefName"])
+        self.assertNotIn("Closes #2", self.github["pr"]["body"])
+
+    def test_an_interactive_claim_blocks_an_automatic_handover(self):
+        self.issues({"1": self.labelled(edits=[["2026-01-02", "stranger"]])})
+        self.claim("claim", "1")
+        self.assertIn("claimed", self.factory("1"))
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertEqual(self.said(), "")
+
+    def test_bad_ralph_state_only_blocks_its_own_issue(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        folder = self.repo / ".git/dev-ralph/1"
+        folder.mkdir(parents=True)
+        (folder / "state.json").write_text("{")
+        status = self.factory(command="status")
+        self.assertIn("#1 Add sums: waiting", status)
+        self.assertIn("#2 Add sums: build", status)
+
+    def test_parent_claim_covers_its_open_children_and_rechecks_on_renewal(self):
+        self.issues({"306": self.labelled(), "312": self.labelled(parent=306), "313": self.labelled(parent=306)})
+        child = self.claim("claim", "312")
+        self.assertIn("#312 is claimed", self.claim("claim", "306", code=1))
+        self.claim("release", "312", child)
+        parent = self.claim("claim", "306")
+        self.assertIn("claimed", self.claim("status", "313"))
+        self.assertIn("claimed", self.claim("claim", "312", code=1))
+        self.claim("renew", "306", parent)
+        self.change("312", lambda i, _: i.update(closing=["https://github.com/me/r/pull/42"]))
+        self.assertIn("pull/42", self.claim("renew", "306", parent, code=1))
+        self.change("312", lambda i, _: i.update(state="CLOSED"))
+        self.assertIn("changed", self.claim("renew", "306", parent, code=1))
+        self.claim("release", "306", parent)
+        self.assertIn("free", self.claim("status", "313"))
+
+    def test_unfetched_base_status_is_read_only_and_run_can_fetch_it(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        self.git("branch", "release", "main", cwd=self.tmp / "origin")
+        self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        status = self.factory("--base", "release", command="status")
+        self.assertIn("#1 Add sums: waiting", status)
+        self.assertIn("#2 Add sums: waiting", status)
+        self.assertEqual(self.git("branch", "-a", "--list", "*release"), "")
+        self.factory("1", "--base", "release")
+        self.assertEqual(self.github["pr"]["baseRefName"], "release")
+
+    def test_resuming_on_a_custom_base_ignores_tickets_already_on_that_base(self):
+        self.git("checkout", "-qb", "release")
+        self.git("commit", "--allow-empty", "-m", "Released work\n\nRalph-Ticket: 9")
+        self.git("push", "-q", "origin", "release")
+        self.git("checkout", "-q", "main")
+        self.issues({"1": self.labelled()})
+        self.factory("1", "--base", "release")
+        self.add_label("1", AGENT_LABEL)
+        self.change("1", lambda i, db: i.update(closing=[db["pr"]["url"]]))
+        self.git("branch", "-f", "release", "main")
+        self.assertIn("Add sums: build", self.factory("1", "--base", "release", command="status"))
+        self.git("branch", "-D", "release")
+        self.assertIn("Build:", self.factory("1", "--base", "release"))
+
+    def test_status_does_not_create_claims_and_partial_pr_data_only_blocks_one_issue(self):
+        self.issues({"1": self.labelled(incomplete=True), "2": self.labelled()})
+        status = self.factory(command="status")
+        self.assertIn("#1 Add sums: waiting", status)
+        self.assertIn("#2 Add sums: build", status)
+        self.assertFalse((self.repo / ".git/dev-claims").exists())
+
+    def test_human_branch_based_on_a_ralph_commit_is_not_adopted(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(parent=1)})
+        self.git("commit", "--allow-empty", "-m", "Earlier work\n\nRalph-Ticket: 2")
+        self.git("worktree", "add", "-b", "1-human", str(self.tmp / "repo-worktrees/1-human"), "HEAD")
+        self.assertIn("#1 has a separate worktree", self.factory("1", command="status"))
+
+    def test_prefixed_branches_and_detached_worktrees_count(self):
+        self.issues({n: self.labelled() for n in "12345"})
+        self.git("worktree", "add", "-b", "codex/issue-4-ticket", str(self.tmp / "c"), "main")
+        self.git("worktree", "add", "-b", "claude/worktree-5-ticket", str(self.tmp / "d"), "main")
+        self.git("worktree", "add", "-b", "codex/1-ticket", str(self.tmp / "a"), "main")
+        self.git("worktree", "add", "-b", "claude/2-ticket", str(self.tmp / "b"), "main")
+        self.git("worktree", "add", "--detach", str(self.tmp / "issue-3-ticket"), "main")
+        status = self.factory(command="status")
+        for n in "12345":
+            self.assertIn(f"#{n} has a separate worktree", status)
+
+    def test_merged_pr_blocks_a_still_open_ticket(self):
+        self.issues({"312": self.labelled(merged=["https://github.com/me/r/pull/412"])})
+        self.assertIn("pull/412", self.factory("312", command="status"))
+        self.change("312", lambda issue, _: issue.update(reopened="2026-01-03T00:00:00Z"))
+        self.assertIn("Add sums: build", self.factory("312", command="status"))
+
+    def test_interactive_claim_checks_existing_work_and_rechecks_before_commit(self):
+        self.issues({"312": self.labelled()})
+        self.git("worktree", "add", "-b", "312-housekeeping", str(self.tmp / "other"), "main")
+        self.assertIn("worktree", self.claim("claim", "312", code=1))
+        token = self.claim("claim", "312", "--resume")
+        self.change("312", lambda issue, _: issue.update(state="CLOSED"))
+        self.assertIn("closed", self.claim("renew", "312", token, code=1))
+        self.claim("release", "312", token)
+        self.assertIn("free", self.claim("status", "312"))
+
+    def test_closed_abandoned_parent_can_release_its_children(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(parent=1)})
+        self.claim("claim", "1")
+        self.assertIn("stale", self.claim("release-stale", "1", code=1))
+        self.change("1", lambda issue, _: issue.update(state="CLOSED"))
+        self.assertIn("claimed", self.claim("claim", "2", code=1))
+        self.claim_at_offset("1", "release-stale", offset=90000)
+        self.assertIn("free", self.claim("status", "2"))
+
+    def test_external_child_does_not_claim_a_local_ticket(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(parent=1, url="https://github.com/other/r/issues/2")})
+        self.assertIn("another repository", self.claim("claim", "1", code=1))
+        self.assertIn("another repository", self.factory("1", command="status"))
+        self.assertIn("free", self.claim("status", "2"))
+
+    def test_renewal_refuses_a_replacement_worktree(self):
+        self.issues({"1": self.labelled()})
+        token = self.claim("claim", "1")
+        path = self.tmp / "other"
+        self.git("worktree", "add", "-b", "1-mine", str(path), "main")
+        self.claim("renew", "1", token, cwd=path)
+        self.git("worktree", "remove", str(path))
+        self.git("worktree", "add", str(path), "1-mine")
+        self.assertIn("worktree", self.claim("renew", "1", token, cwd=path, code=1))
+
+    def test_an_interactive_parent_worktree_protects_children_after_release(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(parent=1)})
+        token = self.claim("claim", "1")
+        path = self.tmp / "repo-worktrees/1-mine"
+        self.git("worktree", "add", "-b", "1-mine", str(path), "main")
+        self.claim("renew", "1", token, cwd=path)
+        self.git("commit", "--allow-empty", "-m", "Build the spec (#1)", cwd=path)
+        self.claim("release", "1", token)
+        self.assertIn("worktree", self.claim("claim", "2", code=1))
+        self.git("worktree", "remove", str(path))
+        self.claim("claim", "2")
+
+    def test_a_checkout_cannot_be_resumed_by_a_second_issue(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        path = self.tmp / "repo-worktrees/1-mine"
+        self.git("worktree", "add", "-b", "1-mine", str(path), "main")
+        self.claim("claim", "1", "--resume")
+        self.git("checkout", "-qb", "2-theirs", cwd=path)
+        self.assertIn("worktree", self.claim("claim", "2", "--resume", code=1))
+
+    def test_bad_reservation_does_not_block_unrelated_claims(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(parent=1), "3": self.labelled()})
+        self.claim("claim", "1")
+        (self.repo / ".git/dev-claims/1.json").write_text("{")
+        self.assertIn("damaged", self.claim("claim", "2", code=1))
+        (self.repo / ".git/dev-claims/2.parent").write_text("")
+        self.assertIn("damaged", self.claim("claim", "2", code=1))
+        token = self.claim("claim", "3")
+        self.claim("release", "3", token)
+
+    def claim_at_offset(self, issue, verb="claim", offset=-90000):
+        # Run a command at a different time, without changing the machine clock.
+        script = test_ralph.ROOT / "skills/ralph/scripts/issue_claim.py"
+        command = (f"import sys,time,runpy; now=time.time(); time.time=lambda:now+({offset}); "
+                   "sys.argv.pop(0); sys.path.insert(0,sys.argv[0].rsplit('/',1)[0]); "
+                   "runpy.run_path(sys.argv[0],run_name='__main__')")
+        return subprocess.check_output([sys.executable, "-c", command, str(script), verb, issue],
+                                       cwd=self.repo, env=self.env, text=True).strip()
+
+    def test_old_interactive_claim_needs_explicit_recovery_and_fences_old_owner(self):
+        self.issues({"1": self.labelled()})
+        old = self.claim_at_offset("1")
+        self.assertIn("stale", self.factory("1", "--take-over"))
+        self.assertIn("stale", self.claim("claim", "1", code=1))
+        new = self.claim("claim", "1", "--take-over")
+        self.assertIn("not claimed", self.claim("release", "1", old, code=1))
+        self.claim("release", "1", new)
+
+    def test_ticket_closed_during_review_prevents_publish_even_on_retry(self):
+        self.issues({"306": self.labelled(), "312": self.labelled(parent=306)})
+        # Someone else landed the ticket while this branch was being reviewed.
+        for name in ("claude", "codex"):
+            tool = self.tools / name
+            tool.write_text(tool.read_text().replace('if role in DEFAULTS:', """
+if role == 'cross':
+    path = fake / 'github.json'
+    data = json.loads(path.read_text())
+    data['issues']['312']['state'] = 'CLOSED'
+    path.write_text(json.dumps(data))
+if role in DEFAULTS:"""))
+        self.assertIn("#312 is closed", self.factory("306", code=2))
+        self.assertIn("stopped", self.said("306"))
+        self.assertNotIn(HUMAN, self.github["issues"]["306"]["labels"])
+        self.factory("306")
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertNotIn("pr", self.github)
+        self.assertEqual(self.git("branch", "--list", "306-*", cwd=self.tmp / "origin"), "")
+
+    def test_existing_draft_on_another_branch_blocks_automatic_and_manual_work(self):
+        url = "https://github.com/me/r/pull/411"
+        self.issues({"394": self.labelled(closing=[url]), "395": self.labelled(),
+                     "396": self.labelled(parent=395, closing=[url])})
+        status = self.factory(command="status")
+        self.assertIn(f"#394 Add sums: waiting (#394 already has {url})", status)
+        self.assertIn(f"#395 Add sums: waiting (#396 already has {url})", status)
+        self.assertIn(url, self.factory("394"))
+        self.assertIn(url, self.claim("claim", "394", code=1))
+        self.assertFalse(self.calls("preflight"))
+        self.assertEqual(self.said("394"), "")
+
+    def test_child_worktree_prevents_parent_dispatch_even_before_first_commit(self):
+        self.issues({"306": self.labelled(), "312": self.labelled(parent=306), "3121": self.labelled()})
+        self.git("worktree", "add", "-b", "312-housekeeping", str(self.tmp / "other-session"), "main")
+        status = self.factory(command="status")
+        self.assertIn("#306 Add sums: waiting", status)
+        self.assertIn("#312 has a separate worktree", self.factory("306"))
+        self.assertIn("#3121 Add sums: build", status)
+        self.assertFalse(self.calls("build"))
+
+    def test_interactive_child_reservation_is_shared_across_worktrees(self):
+        self.issues({"306": self.labelled(), "312": self.labelled(parent=306), "322": self.labelled()})
+        self.git("worktree", "add", "-b", "other", str(self.tmp / "other"), "main")
+        token = self.claim("claim", "312", cwd=self.tmp / "other")
+        # Builders have read access to the shared Git directory.
+        self.assertFalse(any(token.encode() in p.read_bytes() for p in (self.repo / ".git").rglob("*") if p.is_file()))
+        self.assertIn("claimed", self.claim("claim", "312", code=1))
+        self.assertIn("claimed", self.claim("release", "312", "wrong", code=1))
+        status = self.factory(command="status")
+        self.assertIn("#306 Add sums: waiting", status)
+        self.assertIn("#312", self.factory("306"))
+        self.assertIn("#322 Add sums: build", status)
+        self.assertFalse(self.calls("build"))
+        self.claim("release", "312", token)
+        self.assertIn("#306 Add sums: build", self.factory(command="status"))
 
 
 class UsageLimit(Factory):
@@ -875,9 +1152,22 @@ class Bugs(Factory):
         for text in ("## The bug", "WHY IT BREAKS", "before the fix", "After it"):
             self.assertIn(text, body)
 
+    def test_closing_a_built_feature_stops_refreshing_the_draft(self):
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}})
+        self.plan(preflight=[{}], accept=[{"answer": {"results": [
+            {"id": f"S{n}", "result": "not_run", "evidence": "e"} for n in (1, 2)]}}])
+        self.factory(code=2)
+        before = self.github["pr"]
+        self.change("2", lambda issue, _: issue.update(state="CLOSED"))
+        self.drop_label("1", HUMAN)
+        self.assertIn("#2 is closed", self.factory())
+        self.assertEqual(self.github["pr"], before)
+
     def test_scenarios_of_a_feature_that_was_dropped_do_not_count(self):
-        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}, "3": {"title": "Two", "parent": 1, "labels": ["bug"]}})
-        self.plan(preflight=[{}], build=[{}, {"write": {"app.py": "fixed"}}],
+        # Dropping unbuilt work is safe. A ticket already on this branch requires review.
+        self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1, "labels": [HUMAN]},
+                     "3": {"title": "Two", "parent": 1, "labels": ["bug"]}})
+        self.plan(preflight=[{}], build=[{"write": {"app.py": "fixed"}}],
                   accept=[{"answer": {"results": [{"id": f"S{n}", "result": "not_run", "evidence": "e"} for n in (1, 2)]}}])
         self.factory(code=2)
         self.assertIn("Not tried in acceptance", self.github["pr"]["body"])
@@ -1028,6 +1318,34 @@ class Bugs(Factory):
 
 
 class Watch(Factory):
+    def test_worker_ownership_conflict_backs_off_without_blocking_others(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
+                     "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})
+        self.factory("1", code=2)
+        merged = self.squash_partial(self.folder())
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1, "state": "CLOSED", "merged_prs": [merged]},
+                     "3": {"title": "Second", "parent": 1}, "4": self.labelled(SPEC)})
+        (self.folder() / "unfinished.txt").write_text("leave this alone")
+        self.start_watch("1", "4", "--interval", "120")
+        self.until(lambda: "retry in 120s" in self.output.read_text() or self.output.read_text().count("Review unfinished work") > 1)
+        self.assertIn("#1 stopped, retry in 120s", self.output.read_text())
+        self.until(lambda: APPROVAL in self.github["issues"]["4"]["labels"])
+        self.assertEqual(self.output.read_text().count("Review unfinished work"), 1)
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_child_worktree_appearing_after_dispatch_stops_before_builder(self):
+        self.issues({"306": self.labelled(), "312": self.labelled(parent=306)})
+        self.plan(scenarios=[{"do": "hang", "seconds": 2}])
+        self.start_watch("306")
+        self.until(lambda: self.calls("scenarios"))
+        self.assertIn("claimed", self.claim("claim", "312", "--take-over", code=1))
+        self.git("worktree", "add", "-b", "312-other", str(self.tmp / "other"), "main")
+        self.until(lambda: "#312 has a separate worktree" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        self.assertFalse(self.calls("build"))
+        self.assertNotIn("pr", self.github)
+        self.assertIn("free", self.claim("status", "312"))
+
     def start_watch(self, *options):
         self.output = self.tmp / "watch.log"
         with self.output.open("w") as log:

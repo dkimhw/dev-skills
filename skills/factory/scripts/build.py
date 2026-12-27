@@ -126,7 +126,9 @@ class Build(Ralph):
 
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
-        self.as_built(self.tracker.tickets())
+        tickets = self.tracker.tickets()
+        self.reserve_tickets(tickets)
+        self.as_built(tickets)
 
     def as_built(self, tickets):
         for ticket in tickets:

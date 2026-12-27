@@ -16,6 +16,7 @@ python3 <this skill's folder>/scripts/worktree.py create <issue> <slug>
 It prints the path. Work there from then on: use that path as the working directory for every command and file edit.
 
 - `<issue>` is the issue number, or the ticket's id for local trackers. An existing worktree for that issue is reused, whatever its slug.
+- After a new interactive issue claim, pass `--fresh` to refuse reuse if another worktree appeared. Stop on a conflict.
 - `<slug>` is two to four words from the title, such as `login-timeout`.
 - It starts from the remote's default branch. Pass `--base <ref>` to build on something else, such as a spec's branch.
 - If setup fails, the worktree is kept and the command exits with an error. Show the error, fix the cause, and run `create` again. Do not start building in a worktree whose setup failed.

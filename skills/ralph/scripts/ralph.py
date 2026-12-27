@@ -8,9 +8,11 @@ This script owns git and GitHub. Agents only edit files. Exit codes: 0 every tic
 needs a person, 2 finished with something for a person, 1 stopped early, 130 interrupted.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -28,6 +30,8 @@ for folder in ("cross-review/scripts", "setup/scripts"):
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
+from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
+                         recover_draft, save_draft, spec_slug)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
@@ -115,6 +119,20 @@ def git(*args, cwd, check=True, raw=False, timeout=None):
             raise failure(f"git {args[0]} failed: {result.stderr.strip()}")
         return None
     return result.stdout if raw else result.stdout.strip()
+
+
+def ensure_claim_base(claims, read_only=False, timeout=None):
+    """History checks precede builder configuration, including in single-branch clones."""
+    base = claims.base
+    if git("rev-parse", "--verify", "-q", f"{base}^{{commit}}", cwd=claims.root, check=False):
+        return
+    name = base.removeprefix("origin/")
+    if read_only:
+        raise Busy(f"Fetch origin/{name} before checking ownership on this base")
+    git("check-ref-format", f"refs/heads/{name}", cwd=claims.root)
+    git("fetch", "--quiet", "origin", f"+refs/heads/{name}:refs/remotes/origin/{name}",
+        cwd=claims.root, timeout=timeout)
+    claims.base = f"origin/{name}"
 
 
 def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=()):
@@ -251,6 +269,8 @@ class Ralph:
 
     def confirm_approval(self):
         """Raise if this may no longer be published."""
+        if self.tracker.kind == "github":
+            self.reserve_tickets(self.tracker.tickets())
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
@@ -276,6 +296,10 @@ class Ralph:
     def configure(self):
         """Everything that needs no worktree: the base branch, its config, and a builder whose sandbox works."""
         self.base = self.args.base or cross_review.default_branch()
+        if self.args.base and not self.base.startswith("origin/") and git(
+                "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.base}", cwd=self.root, check=False):
+            if git("rev-parse", "--verify", "-q", f"refs/heads/{self.base}", cwd=self.root, check=False) is None:
+                self.base = f"origin/{self.base}"
         if not self.base or git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}", cwd=self.root, check=False) is None:
             raise Stop("cannot find the branch to build on; name it with --base")
         self.base = git("rev-parse", "--abbrev-ref", self.base, cwd=self.root) or self.base  # origin/HEAD -> origin/main
@@ -319,8 +343,14 @@ class Ralph:
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
-        slug = re.sub(r"[^a-z0-9]+", "-", spec["title"].lower()).strip("-")[:40].strip("-") or "spec"
-        made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug,
+        slug = spec_slug(spec["title"], self.state.get("after_pr"))
+        options = []
+        if self.tracker.kind == "github":
+            self.claims.base = self.base
+            self.claims.check_worktrees(self.id)
+            if not self.claims.checkout:
+                options.append("--fresh")
+        made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug, *options,
                                "--no-setup", "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
         if made.returncode:
             raise Stop("the worktree could not be made")
@@ -332,12 +362,20 @@ class Ralph:
         if foreign and not ours:
             raise Stop(f"{self.branch} already has {len(foreign)} commit(s) that ralph did not make, and they would be "
                        "published as part of this. Merge them first, or rename that branch and its worktree")
+        continued = False
+        if self.tracker.kind == "github":
+            if self.claims.checkout:
+                self.claims.check_worktrees(self.id)
+                if not self.claims.checkout or self.claims.checkout["path"] != str(self.work):
+                    raise Busy(f"#{self.id} changed worktrees during setup")
+            continued = self.continue_partial()
+            owner_file(self.work).write_text(f"{self.id} {self.branch}")
         self.clear_placeholders()  # left behind if a run was killed
         self.guard()
         current = self.state["current"]
         merging = ((current or {}).get("item") or {}).get("merge")
         if not merging:  # that installs for itself, and a builder may first have to make that possible
-            self.set_up()
+            self.set_up(again=continued)
         half = self.unfinished_merges()
         if half and (half != [self.head()] or not merging):
             raise Stop(f"{self.branch} holds an unfinished merge that ralph cannot go on with, because its record is lost or something was "
@@ -354,6 +392,33 @@ class Ralph:
             self.drop_unstaged()
             if failure:
                 raise Stop(f"the checks already fail, before any change.\n{failure}")
+
+    def continue_partial(self):
+        """Keep a squash-merged branch intact and start the remaining work from its base."""
+        own = own_pr(self.state)
+        if not own or not (built := self.done()):
+            return False
+        raw = open_issue(self.tracker, self.id)
+        merged = merged_partial(built, children_of(self.tracker, raw), own, self.branch, self.head(), self.base)
+        if not merged:
+            return False
+        self.guard()
+        if self.state["current"] or self.dirty():
+            raise Busy(f"Review unfinished work on {self.branch} before continuing after {own}")
+        if self.base.startswith("origin/"):
+            self.fetch(self.base.removeprefix("origin/"), check=True)
+        if git("merge-base", "--is-ancestor", merged["mergeCommit"]["oid"], self.base, cwd=self.work, check=False) is None:
+            raise Busy(f"{own} is not yet in {self.base}")
+        self.read_config()  # the updated base may have changed setup or the checks
+        branch = f"{self.id}-{spec_slug(self.spec_title, merged['number'])}"
+        git("checkout", "--no-overwrite-ignore", "--no-track", "-b", branch, self.base, cwd=self.work)
+        self.branch = branch
+        self.state["after_pr"] = merged["number"]
+        self.state.pop("merges", None)
+        self.state["finish"] = {}
+        self.save()
+        say(f"{own} was merged. Continuing on {branch} from {self.base}")
+        return True
 
     def set_up(self, again=False):
         """Run the base branch's setup command, contained, because it may run code from this branch."""
@@ -891,15 +956,27 @@ class Ralph:
     def close_current(self):
         self.state["current"] = None
         self.save()
+        (self.folder / "building").unlink(missing_ok=True)
 
     def deliver(self):
         """Tell the tracker about a handover. Kept until that works, so a failure is repeated on the next run."""
         if waiting := self.state.get("handover"):
+            if self.tracker.kind == "github" and waiting["ticket"] not in self.claims.handles:
+                if any(t["id"] == waiting["ticket"] and not t["closed"] for t in self.tracker.tickets()):
+                    raise Busy(f"Retry the pending handover for #{waiting['ticket']} before changing tickets")
+                say(f"Skipping obsolete handover for #{waiting['ticket']}")
+                self.state["handover"] = None
+                self.save()
+                return
             self.tracker.hand_over(waiting["ticket"], waiting["text"])
             self.state["handover"] = None
             self.save()
 
     def do_ticket(self, ticket, limit):
+        if self.tracker.kind == "github":
+            self.claims.check_worktrees(self.id)
+            check_prs(open_issue(self.tracker, ticket["id"]), own_pr(self.state), self.base, self.branch)
+            (self.folder / "building").write_text(ticket["id"])
         say(f"{self.tracker.ref(ticket['id'])} {ticket['title']}")
         try:
             self.build(ticket, limit)
@@ -1162,6 +1239,7 @@ class Ralph:
 
     def sort_out(self, tickets):
         """Return (tickets that can be built now, tickets that cannot, with the reason)."""
+        self.reserve_tickets(tickets)
         done, ready, waiting = self.done(), [], []
         for ticket in tickets:
             if ticket["closed"] or ticket["id"] in done:
@@ -1378,14 +1456,17 @@ class Ralph:
             raise RemoteError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
         return result.stdout
 
-    def open_pull_request(self):
+    def open_pull_request(self, pushed=False):
         """This branch's pull request as a list of none or one. Stops if a person has taken it over."""
         target = self.base.removeprefix("origin/")
         found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "open", "--json",
                                    "number,body,url,isDraft,baseRefName"))
+        outcome = "The branch was pushed but the PR was left alone" if pushed else "Nothing was pushed"
         if found and (len(found) > 1 or not found[0]["isDraft"] or found[0]["baseRefName"] != target):
-            raise Stop(f"{found[0]['url']} is not a draft into {target}, so someone is using it. Nothing was pushed. "
+            raise Stop(f"{found[0]['url']} is not a draft into {target}, so someone is using it. {outcome}. "
                        "Turn it back into a draft, or push the branch yourself")
+        if found and self.tracker.kind == "github" and found[0]["url"] != own_pr(self.state):
+            raise Busy(f"{found[0]['url']} is not this run's draft. {outcome}")
         return found
 
     def publish(self, tickets, waiting):
@@ -1393,6 +1474,12 @@ class Ralph:
         self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
+        self.confirm_approval()  # a competing PR can merge during the push
+        if self.tracker.kind == "github":
+            current = self.open_pull_request(pushed=True)
+            if found and not current:
+                raise Busy("The draft closed during the push")
+            found = current
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
@@ -1402,10 +1489,17 @@ class Ralph:
             self.gh("pr", "edit", str(found[0]["number"]), "--body-file", "-", text=body)
             number, url = found[0]["number"], found[0]["url"]
         else:
+            if self.tracker.kind == "github":
+                marker = f"<!-- ralph:draft:{secrets.token_hex(16)} -->"
+                save_draft(self.folder, {"branch": self.branch, "base": target, "head": self.head(), "marker": marker})
+                text += f"\n{marker}"
             url = self.gh("pr", "create", "--draft", "--base", target, "--head", self.branch,
                           "--title", plain(self.spec_title), "--body-file", "-", text=text).strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[1])
+        if self.tracker.kind == "github":
+            save_draft(self.folder, {"url": url})
         self.state["finish"]["url"] = url
+        self.state["pull_request"] = url  # finish is reset for another round of work
         self.save()
         say(f"Draft pull request: {url}")
         return number
@@ -1584,13 +1678,43 @@ class Ralph:
                 "Each was written when that part was finished, so later parts may have changed it.", ""]), *notes]
         return "\n".join(lines)
 
-    def run_alone(self):
+    def reserve_tickets(self, tickets):
+        if self.tracker.kind == "github":
+            wanted = (self.args.ticket or "").lstrip("#")
+            own = own_pr(self.state)
+            selected = [t for t in tickets if not t["closed"] and (not wanted or wanted == t["id"])]
+            self.claims.reserve(t["id"] for t in selected)
+            self.claims.check_worktrees(self.id)
+            raw = open_issue(self.tracker, self.id)
+            branch = self.claims.draft_branch(raw, self.state.get("after_pr")) if own else None
+            check_prs(raw, own, self.claims.base, branch)
+            children = children_of(self.tracker, raw)
+            live = {str(t["number"]): t for t in children or [raw]}
+            if hasattr(self, "work"):
+                check_built(self.done(), tickets)
+            for ticket in selected:
+                issue = ticket["id"]
+                if issue not in live or live[issue]["state"] != "OPEN":
+                    raise Busy(f"#{issue} closed or left this spec while checking ownership")
+                check_prs(live[issue], own, self.claims.base, branch)
+            self.lock = (self.lock[0], *self.claims.handles.values())
+
+    def run_alone(self, claims=None):
         """`run`, unless another process is working on this spec."""
-        with containment.only_one(self.folder / "lock") as lock:
+        owner = contextlib.nullcontext(claims) if claims is not None else Claims(self.root, self.args.base)
+        with containment.only_one(self.folder / "lock") as lock, owner as self.claims:
             if lock is None:
                 raise Stop("another run is working on this spec, or what a killed run started has not stopped yet")
             self.lock = (lock,)
             self.load()  # again, now that no other run can change it
+            if self.tracker.kind == "github":
+                self.claims.reserve([self.id])
+                if self.args.base:
+                    ensure_claim_base(self.claims, timeout=self.remote_timeout)
+                if url := recover_draft(self.folder, self.tracker, self.state):
+                    self.state["pull_request"] = url
+                    save_draft(self.folder, {"url": url})
+                self.reserve_tickets(self.tracker.tickets())
             try:
                 return self.run()
             finally:
@@ -1641,7 +1765,7 @@ def main():
         if args.command == "status":
             return ralph.show()
         code = ralph.run_alone()
-    except (Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
+    except (Busy, Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
         print("ralph: interrupted. Run the same command to continue", file=sys.stderr)
