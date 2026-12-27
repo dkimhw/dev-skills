@@ -1090,6 +1090,9 @@ class Daily(Factory):
     def test_a_comment_resolved_during_the_change_is_not_pushed(self):
         self.during_the_change(lambda g: g["prs"][0].update(comments=[]))
         self.assertEqual(self.replies(), [])
+        finish = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())["finish"]
+        self.assertEqual(finish["head"], self.git("rev-parse", "1-add-sums", cwd=self.tmp / "origin"))
+        self.assertEqual([f for f in finish.get("fixes", []) if "review comments" in f["title"]], [])
 
     def test_rework_writes_no_new_scenarios(self):
         self.commented(self.words("ROUND THE SUMS"))
@@ -1108,6 +1111,19 @@ class Daily(Factory):
         report = self.report()[1][-1]
         self.assertNotIn("act on", self.section(report, "Next"))
         self.assertIn("no longer a draft", self.section(report, "Review"))
+
+    def test_a_pass_over_an_unfinished_build_keeps_why_it_stopped(self):
+        self.commented(self.words("WHY?"))
+        path = self.repo / ".git/dev-factory/1.json"
+        state = json.loads(path.read_text())
+        del state["done"]
+        path.write_text(json.dumps({**state, "building": True, "paused": {"reason": "BROKE"}}))
+        self.change("1", lambda issue, _: issue.update(blockers=[9]))
+        self.issues({**self.github["issues"], "9": {"title": "Blocker"}}, prs=self.github["prs"])
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(json.loads(path.read_text())["paused"], {"reason": "BROKE"})
 
     def conflicting(self, **request):
         """Build an issue, then move the base so that its pull request conflicts."""

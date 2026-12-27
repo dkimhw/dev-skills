@@ -434,7 +434,8 @@ class Factory(Rework):
             fcntl.flock(file, fcntl.LOCK_EX)
             code = self.process(number, upkeep)
             # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
-            unfinished = self.args.command == "daily" and self.blocked and (resumed or self.state.get("building"))
+            building = self.state.get("building")
+            unfinished = self.args.command == "daily" and (self.blocked and (resumed or building) or upkeep and resumed and building)
             if code != 1 and not unfinished:
                 marker.unlink()
             return code
@@ -489,7 +490,7 @@ class Factory(Rework):
             retry = self.args.command in UNATTENDED and outage(error)
             return self.pause(str(error) or type(error).__name__, retry)
         waited = self.args.command == "daily" and self.step == "wait"  # which says nothing about an earlier failure
-        if code != 1 and not waited and self.state.get("paused"):
+        if code != 1 and not waited and not (upkeep and self.state.get("building")) and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code

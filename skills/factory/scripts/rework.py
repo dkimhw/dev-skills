@@ -233,7 +233,9 @@ class Rework:
                 branch = f"{stem}-{count}"
             git("branch", branch, "HEAD", cwd=ralph.work)
             git("reset", "-q", "--hard", batch["before"], cwd=ralph.work)
-        for key in ("settled", "after", "before"):
+            ralph.state["finish"] = batch["finish"]
+            ralph.save()
+        for key in ("settled", "after", "before", "finish"):
             batch.pop(key, None)
         self.save()
 
@@ -299,6 +301,7 @@ class Rework:
             return
         current = ralph.state["current"]
         before = batch.setdefault("before", ralph.head())
+        batch.setdefault("finish", json.loads(json.dumps(ralph.state["finish"])))  # to go back to, if the change is dropped
         self.save()
         ralph.state["finish"]["ciRounds"] = 0  # each batch has its own attempts
         if current:  # this batch's own fix, interrupted
