@@ -9,7 +9,7 @@ import time
 import agenda
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
-from ralph import Stop, cross_review, git, outage, plain, sandbox_check, say
+from ralph import PATIENCE, POLL, Stop, cross_review, git, outage, plain, sandbox_check, say
 from rework import said
 from tracker import HUMAN
 
@@ -75,7 +75,8 @@ class Daily:
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
         agenda.settings(factory.root, self.base())  # a bad setting fails the run before it does anything
         self.last = None  # why the last thing that failed did
-        if outcome := self.answer_comments():
+        self.failed = set()  # pull requests whose comments could not be acted on this time
+        if outcome := self.answer_comments() or self.merge_conflicts():
             return outcome
         taken, changed = set(), True
         while True:
@@ -107,18 +108,36 @@ class Daily:
 
     # --- comments on pull requests ------------------------------------------------------
 
-    def commented(self):
-        """Each factory pull request with comments to act on: (issue number, request, comments), the longest waiting first."""
+    def built(self):
+        """The factory's open pull requests that it knows the issue of, oldest first: (issue number, request)."""
         factory = self.factory
         issues = {}
         for path in factory.folder.glob("*.json"):
             factory.load(path.stem)
             if url := factory.state.get("url"):
                 issues[url] = path.stem
+        return [(issues[request["url"]], request) for request in self.requests() if request["url"] in issues]
+
+    def conflicting(self):
+        """Those to merge the base into, including any whose merge an earlier run did not get to the end of."""
+        for _ in range(PATIENCE):  # GitHub works this out only when asked, such as after the base has moved
+            built = self.built()
+            if all(request.get("mergeable") != "UNKNOWN" for _, request in built):
+                break
+            time.sleep(POLL)
         found = []
-        for request in self.requests():
-            if not (number := issues.get(request["url"])):
-                continue
+        for number, request in built:
+            self.factory.load(number)
+            unfinished = self.factory.state.get("merging") == request["url"]
+            if (unfinished or request.get("mergeable") == "CONFLICTING") and not self.factory.state.get("rework"):
+                found.append((number, request))
+        return found
+
+    def commented(self):
+        """Each factory pull request with comments to act on: (issue number, request, comments), the longest waiting first."""
+        factory = self.factory
+        found = []
+        for number, request in self.built():
             factory.load(number)
             try:
                 tracker = self.tracker()
@@ -140,6 +159,20 @@ class Daily:
         for number, request, comments in self.commented():
             factory.stopped = None
             if factory.work_on(number, (request, comments)) != 1:
+                self.last = None
+                continue
+            self.failed.add(request["url"])  # the merge step would only meet the same trouble
+            if outcome := self.ends_run(number):
+                return outcome
+        return None
+
+    def merge_conflicts(self):
+        """After the comments, whatever room there is. Returns how the run ends if it ends here."""
+        for number, request in self.conflicting():  # asked again, since a comment pass may have merged one
+            if request["url"] in self.factory.held or request["url"] in self.failed:
+                continue
+            self.factory.stopped = None
+            if self.factory.work_on(number, (request, [])) != 1:
                 self.last = None
             elif outcome := self.ends_run(number):
                 return outcome
@@ -189,7 +222,7 @@ class Daily:
         """The factory's own open pull requests, oldest first."""
         tracker = self.tracker()
         found = json.loads(tracker.gh("pr", "list", "--state", "open", "--author", "@me", "--limit", "200", "--json",
-                                      "number,title,url,body,author,additions,deletions,isDraft,baseRefName"))
+                                      "number,title,url,body,author,additions,deletions,isDraft,baseRefName,mergeable"))
         return [request for request in sorted(found, key=lambda r: r["number"])
                 if PR_MARK in request["body"] and login(request["author"]) == tracker.approver]
 
@@ -254,6 +287,8 @@ class Daily:
                          + (f", {tickets}" if tickets else "") + taken)
             if held := self.factory.held.get(request["url"]):
                 lines.append(f"  Not touched: {plain(self.public(held))}")
+            elif request.get("mergeable") == "CONFLICTING":
+                lines.append("  Conflicts with its base")
             elif request["url"] in waiting:
                 lines.append(f"  {waiting[request['url']]} comment(s) not acted on yet")
             check = re.search(r"^## Needs you\n+(.*?)(?=^## |<!-- ralph:end|\Z)", body, re.M | re.S)
@@ -272,6 +307,7 @@ class Daily:
         lines, numbers = [], set()
         lines += [f"- {request['url']}: act on {len(comments)} comment(s)" for _, request, comments in self.commented()
                   if request["url"] not in factory.held]
+        lines += [f"- {request['url']}: merge the base into it" for _, request in self.conflicting() if request["url"] not in factory.held]
         for number in queue:
             try:
                 factory.look(number)

@@ -178,7 +178,11 @@ elif verb == ["issue", "comment"]:
         sys.exit("HTTP 502")
     print(f"{link(args[2])['url']}#issuecomment-{n}")
 elif verb == ["pr", "list"]:
-    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p}
+    for p in db.get("prs", []):
+        if p.get("unknown"):  # GitHub has not worked it out yet
+            p["unknown"] -= 1
+    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
+                            **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
                            for p in db.get("prs", []) if "--head" not in args or p["head"] == option("--head")])))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
@@ -571,6 +575,104 @@ class Daily(Factory):
                 self.assertIn(why, self.section(self.report()[1][-1], "Review"))
             self.doCleanups()
             self.setUp()
+
+    def conflicting(self, **request):
+        """Build an issue, then move the base so that its pull request conflicts."""
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"shared.py": "ours\n"}}])
+        self.daily()
+        self.other_work({"shared.py": "theirs\n"})
+        github = self.github
+        github["prs"][0].update(mergeable="CONFLICTING", **request)
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan(build=[{"write": {"shared.py": "both\n"}}])
+
+    def other_work(self, files):
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "origin"), str(other)], check=True, env=self.env)
+        for name, text in files.items():
+            (other / name).write_text(text)
+        self.git("add", "-A", cwd=other)
+        self.git("commit", "-qm", "Other work", cwd=other)
+        self.git("push", "-q", cwd=other)
+
+    def test_a_conflicting_pull_request_gets_the_base_merged_in_even_at_a_full_cap(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.conflicting()
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "both")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P", "1-add-sums", cwd=self.tmp / "origin").split()), 2)
+        self.assertEqual(self.pushed()[-len(before):], before)  # nothing was rewritten
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+
+    def test_a_conflicting_pull_request_that_was_taken_over_is_left_alone(self):
+        self.conflicting(isDraft=False)
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("no longer a draft", self.section(self.report()[1][-1], "Review"))
+
+    def test_a_merge_that_cannot_be_settled_is_handed_over(self):
+        self.conflicting()
+        self.plan(build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "WHICH SIDE?"}}])
+        before = self.pushed()
+        self.daily(code=2)
+        self.assertEqual(self.pushed(), before)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("conflicts with its base", self.said())
+
+    def test_a_merge_waits_for_github_to_know_of_the_conflict(self):
+        self.conflicting(unknown=3)
+        self.daily()
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+
+    def test_a_merge_interrupted_after_the_push_is_finished_by_the_next_run(self):
+        self.conflicting()
+        (self.fake / "fail-once").write_text("pr edit")
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["mergeable"] = "MERGEABLE"
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+        self.daily()
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+        self.assertEqual(self.calls("build"), [])
+
+    def test_a_merge_runs_the_checks_and_needs_approval(self):
+        self.conflicting()
+        self.drop_label("1", AGENT_LABEL)
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.add_label("1", AGENT_LABEL)
+        self.config(["! grep -q both shared.py"], commit=False)
+        self.git("fetch", "-q", "origin")
+        self.git("reset", "-q", "--keep", "origin/main")
+        self.config(["! grep -q both shared.py"], commit=True)
+        self.plan(build=[{"write": {"shared.py": "both\n"}}, {"write": {"shared.py": "settled\n"}}])
+        self.daily()
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "settled")
+
+    def test_comments_come_first_then_merges_oldest_first_and_a_failure_does_not_stop_them(self):
+        self.issues({"1": self.labelled(created="2025-01"), "3": self.labelled(title="Second", created="2025-02")})
+        self.plan(build=[{"write": {"shared.py": "one\n"}}, {"write": {"shared.py": "two\n"}}])
+        self.daily()
+        self.other_work({"shared.py": "theirs\n"})
+        github = self.github
+        for request in github["prs"]:
+            request["mergeable"] = "CONFLICTING"
+        github["prs"][1].update(comments=[self.words("WHY?")], reviews=[], threads=[])
+        github["prs"][1]["mergeable"] = "MERGEABLE"
+        github["prs"].append({**github["prs"][1], "number": 90, "url": "https://github.com/me/r/pull/90", "comments": []})
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.triaged(("c1", "answer"), build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "WHICH?"}}])
+        output = self.daily(code=2)
+        self.assertLess(output.index("Rework: 1 comment"), output.index("Merge the base into https://github.com/me/r/pull/70"))
 
     def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
         self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})

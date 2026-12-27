@@ -354,16 +354,16 @@ class Factory(Rework):
                     return 1
             return worst
 
-    def work_on(self, number, comments=None):
+    def work_on(self, number, upkeep=None):
         marker = self.folder / f"{number}.running"
         with marker.open("w") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
-            code = self.process(number, comments)
+            code = self.process(number, upkeep)
             if code != 1:
                 marker.unlink()
             return code
 
-    def process(self, number, comments=None):
+    def process(self, number, upkeep=None):
         """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
         try:
             try:
@@ -372,15 +372,15 @@ class Factory(Rework):
                 say(f"#{number}: skipped, because {error}")
                 return 2
             say(f"#{number} {plain(self.issue['title'])}")
-            if comments:  # a pull request and what was said on it, which comes before what the issue's labels ask for
-                request, found = comments
+            if upkeep:  # a pull request and what was said on it, which comes before what the issue's labels ask for
+                request, found = upkeep
                 if why := self.no_rework(request):
                     self.held[request["url"]] = why
                     say(f"  Not touched: {why}")
                     return 0
                 self.step = "rework"
-                say(f"  Rework: {len(found)} comment(s) on {request['url']}")
-                code = self.rework(request, found)
+                say(f"  Rework: {len(found)} comment(s) on {request['url']}" if found else f"  Merge the base into {request['url']}")
+                code = self.rework(request, found) if found else self.merge(request)
             else:
                 step, why = self.next_step()
                 self.step = step

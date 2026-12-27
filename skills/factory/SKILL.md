@@ -67,6 +67,8 @@ It adds one comment to the repo's report issue, which it makes on the first run;
 
 Comments on the factory's own pull requests come first, whatever the caps say. Top-level, review and inline comments from people with write access are each handled once and answered: with what changed, with why nothing did, or with a question, which **Answer** then lists. Bots and resolved threads are ignored. Changes pass the checks, the review of each commit and CI, but not the acceptance scenarios or the cross-review again, and the pull request says so. A pull request whose approval is gone, that is no longer a draft, or that has commits the factory did not make is left alone and listed.
 
+After the comments, each of those pull requests that conflicts with its base gets the base merged in and the checks run again, under the same rules. Nothing is force-pushed.
+
 New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps, shown here with their defaults:
 
 ```json

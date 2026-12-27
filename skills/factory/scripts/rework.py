@@ -1,4 +1,5 @@
-"""Act on the comments people with write access leave on the factory's pull requests, and answer them."""
+"""Upkeep of the factory's open pull requests: answering review comments, and merging the base in when they conflict."""
+import contextlib
 import hashlib
 import json
 
@@ -89,25 +90,60 @@ class Rework:
             return f"it goes into {request['baseRefName']}, not {base}"
         return None
 
-    def rework(self, request, comments):
-        """One pass over the comments. Interrupted, it goes on where it was, and repeats no push and no reply."""
+    @contextlib.contextmanager
+    def upkeep(self, request):
+        """Ralph on this pull request's branch, or None if it is not the factory's to change; `held` then says why."""
         ralph = self.ralph()
         with ralph.alone():
             try:
                 ralph.prepare()
+                why = self.taken_over(ralph, request)
             except HandOver as error:  # what was built is no longer what is approved
-                self.held[request["url"]] = str(error).splitlines()[0]
+                why = str(error).splitlines()[0]
+            if why:
+                self.held[request["url"]] = why
+            yield None if why else ralph
+
+    def merge(self, request):
+        """Merge the base into a pull request that conflicts with it, check it, and push. Nothing is forced."""
+        with self.upkeep(request) as ralph:
+            if not ralph:
+                return 0
+            unfinished = self.state.get("merging") == request["url"]
+            self.state["merging"] = request["url"]  # until it is pushed and CI has answered
+            self.save()
+            try:
+                self.finish_leftover(ralph, request["url"], None)
+                if not unfinished:
+                    ralph.state["finish"]["ciRounds"] = 0
+                if ralph.update() == "stuck":
+                    raise HandOver(f"{request['url']} conflicts with its base, and that could not be settled. "
+                                   f"{ralph.state['finish']['stuck']['why']}")
+            except HandOver:
+                self.state["merging"] = None
+                self.save()
+                raise
+            broken = None
+            if unfinished or ralph.head() != git("rev-parse", f"origin/{ralph.branch}", cwd=ralph.work):
+                broken = self.push_and_follow(ralph)
+            self.state["merging"] = None
+            self.save()
+            if broken:
+                raise HandOver(f"The base was merged into {request['url']}, but CI is {broken}.")
+        return 0
+
+    def rework(self, request, comments):
+        """One pass over the comments. Interrupted, it goes on where it was, and repeats no push and no reply."""
+        with self.upkeep(request) as ralph:
+            if not ralph:
                 return 0
             batch = self.state.get("rework")
             if not batch or batch["url"] != request["url"]:
                 batch = {"url": request["url"], "number": self.state.get("batches", 0) + 1, "comments": comments}
-            if why := self.taken_over(ralph, request):
-                self.held[request["url"]] = why
-                return 0
             self.state["rework"] = batch
             self.save()
             try:
-                self.finish_leftover(ralph, batch)
+                self.finish_leftover(ralph, batch["url"], self.fix_title(batch))
                 if "triage" not in batch:
                     batch["triage"], batch["answered"] = self.triage(request, batch["comments"])
                     self.save()
@@ -147,13 +183,13 @@ class Rework:
             return "its build is not finished"
         return None
 
-    def finish_leftover(self, ralph, batch):
-        """A fix that an earlier run left unfinished, such as one for CI, is finished before the comments are."""
+    def finish_leftover(self, ralph, url, own):
+        """A fix that an earlier run left unfinished, such as one for CI, comes first, unless it is the one titled `own`."""
         current = ralph.state["current"]
-        if current and current["item"]["title"] != self.fix_title(batch):
+        if current and current["item"]["title"] != own:
             _, reason = ralph.do_fix(current["item"])
             if reason:
-                raise HandOver(f"An unfinished fix on {batch['url']} could not be completed. {reason}")
+                raise HandOver(f"An unfinished fix on {url} could not be completed. {reason}")
 
     @staticmethod
     def fix_title(batch):
@@ -208,6 +244,10 @@ class Rework:
         if batch.get("after") in (None, batch.get("before")):
             return None
         ralph.state["reworked"] = batch["number"]
+        return self.push_and_follow(ralph)
+
+    def push_and_follow(self, ralph):
+        """Push, bring the description and CI up to date, and return how CI is broken, or None."""
         tickets = ralph.tracker.tickets()
         waiting = ralph.sort_out(tickets)[1]
         number = ralph.publish(tickets, waiting)
