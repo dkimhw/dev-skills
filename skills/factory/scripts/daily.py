@@ -13,6 +13,7 @@ import agenda
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
 from ralph import PATIENCE, POLL, Stop, cross_review, git, outage, plain, sandbox_check, say
+from schedule import Schedule
 from rework import said
 from tracker import HUMAN
 
@@ -31,6 +32,7 @@ class Daily:
         self.reports.mkdir(exist_ok=True)
         self.hours = None  # (when no new work starts, when everything stops), for a scheduled run
         self.out_of_time = False
+        self.missed = None  # a sentence on the nights the scheduler did not get to run
 
     def run(self):
         """Exit codes are the factory's. Whatever happens, the run is reported."""
@@ -47,6 +49,7 @@ class Daily:
             if today >= self.hours[1]:
                 say(f"It is past {found['stop']}, so tonight's run is left out")
                 return 0
+            self.missed = Schedule(self.factory, self.base).tonight()
         identity = f"{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**9:09}-{os.getpid()}"
         with open(self.factory.folder / "lock", "w") as lock:
             try:
@@ -57,7 +60,8 @@ class Daily:
                 held = True
                 self.take_over_unfinished()
                 # So that a run that is killed is still reported, by the next one.
-                self.save(f"{identity}.unfinished", RUN_MARK.format(identity) + "\n**Failed:** it was killed before it could report.\n")
+                self.save(f"{identity}.unfinished", RUN_MARK.format(identity) + "\n**Failed:** it was killed before it could report.\n"
+                          + (f"\n{self.missed}\n" if self.missed else ""))
                 try:
                     with self.alarm():
                         outcome, why = self.work()
@@ -324,7 +328,7 @@ class Daily:
         except self.trouble:
             sections["Rest"] = [UNREAD]
         first = f"**{outcome}:** {why}" if why else f"**{outcome}.**"
-        head = [RUN_MARK.format(identity), first, ""]
+        head = [RUN_MARK.format(identity), first, "", *([self.missed, ""] if self.missed else [])]
         room, left = MAX_REPORT - len("\n".join(head)), len(SECTIONS)
         # The shortest first, so that what it does not use goes to the longer ones.
         for name in sorted(SECTIONS, key=lambda n: len("\n".join(sections[n]))):

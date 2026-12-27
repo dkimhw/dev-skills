@@ -33,10 +33,11 @@ def settings(root, base):
 
 
 def now():
-    """This machine's time. DEV_FACTORY_CLOCK names a file holding HH:MM instead, for tests."""
+    """This machine's time. DEV_FACTORY_CLOCK names a file holding HH:MM, or a date and HH:MM, instead, for tests."""
     time = datetime.now()
     if path := os.environ.get("DEV_FACTORY_CLOCK"):
-        return at(Path(path).read_text().strip(), time)
+        *day, hhmm = Path(path).read_text().split()
+        return at(hhmm, datetime.fromisoformat(day[0]) if day else time)
     return time
 
 

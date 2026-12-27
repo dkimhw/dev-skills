@@ -4,7 +4,8 @@
   run     make one pass over the labelled issues, or over the ones named
   watch   keep polling GitHub until interrupted
   status  show what a pass would do, and change nothing
-  daily   `daily run` makes one unattended pass and reports it on the repo's report issue
+  daily   `daily run` makes one unattended pass and reports it on the repo's report issue;
+          `daily on`, `off` and `status` schedule that for each night
 
 `ready-for-spec` gets a spec and tickets drafted, which then wait for approval. `ready-for-agent` gets
 built. Only a person adds those two labels. Exit codes: 0 nothing needs a person, 2 something does,
@@ -32,6 +33,7 @@ import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from daily import Daily  # noqa: E402
+from schedule import Schedule  # noqa: E402
 from rework import Rework  # noqa: E402
 from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
@@ -856,7 +858,7 @@ def main():
     for name in ("run", "watch", "status", "daily"):
         p = commands.add_parser(name)
         if name == "daily":
-            p.add_argument("action", choices=["run"])
+            p.add_argument("action", choices=["run", "on", "off", "status"])
             p.add_argument("--scheduled", action="store_true", help="keep to the daily hours, as the scheduler's run does")
             p.set_defaults(issues=[], take_over=False)
         else:
@@ -885,7 +887,8 @@ def main():
         if args.command == "status":
             code = factory.show()
         elif args.command == "daily":
-            code = Daily(factory, TROUBLE, public).run()
+            daily = Daily(factory, TROUBLE, public)
+            code = daily.run() if args.action == "run" else getattr(Schedule(factory, daily.base), args.action)()
         else:
             code = factory.run()
     except TROUBLE as error:

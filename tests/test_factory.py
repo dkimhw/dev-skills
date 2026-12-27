@@ -213,6 +213,18 @@ temporary.write_text(json.dumps(db))
 temporary.replace(path)
 '''
 
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+fake = Path(sys.argv[0]).resolve().parent.parent / "fake"
+with open(fake / "systemctl-log", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if "show" in sys.argv and "--property=ActiveState" in sys.argv:
+    print("activating" if (fake / "running").exists() else "inactive")
+elif "show" in sys.argv:
+    print("" if (fake / "running").exists() else "TOMORROW")
+'''
+
 SPEC, APPROVAL, AGENT_LABEL, HUMAN = "ready-for-spec", "needs-approval", "ready-for-agent", "ready-for-human"
 
 
@@ -754,6 +766,70 @@ class Daily(Factory):
         self.night("00:20", code=1)
         self.assertEqual(self.calls("triage") + self.calls("build"), [])
         self.assertEqual(self.replies(), [])
+
+    def scheduler(self, linger="yes"):
+        (self.tools / "systemctl").write_text(SYSTEMCTL)
+        (self.tools / "loginctl").write_text(f"#!/bin/sh\necho {linger}\n")
+        for name in ("systemctl", "loginctl"):
+            (self.tools / name).chmod(0o755)
+
+    def switch(self, action, code=0):
+        result = subprocess.run([sys.executable, str(SCRIPT), "daily", action], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def units(self, kind):
+        return list((self.tmp / "home/.config/systemd/user").glob(f"dev-factory-repo-*.{kind}"))
+
+    def test_turning_it_on_schedules_a_run_and_off_leaves_a_running_one(self):
+        self.scheduler()
+        self.assertIn("is off", self.switch("status"))
+        self.config(commit=True, daily={"start": "01:30"})
+        output = self.switch("on")
+        self.assertIn("Next start: TOMORROW", output)
+        self.assertNotIn("logged in", output)
+        [timer], [service] = self.units("timer"), self.units("service")
+        self.assertIn("OnCalendar=*-*-* 01:30:00\nPersistent=true", timer.read_text())
+        self.assertIn('"daily" "run" "--scheduled"', service.read_text())
+        self.assertIn(f"WorkingDirectory={self.repo}\n", service.read_text())
+        self.assertNotIn("gh-secret", service.read_text())
+        if shutil.which("systemd-analyze"):
+            subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(timer)], check=True, capture_output=True)
+        (self.fake / "running").touch()
+        self.assertIn("a run is going now", self.switch("status"))
+        self.switch("off")
+        self.assertEqual(self.units("timer") + self.units("service"), [])
+        stopped = [call for call in self.lines("systemctl-log") if {"disable", "stop", "kill", "restart"} & set(call)]
+        self.assertTrue(any("disable" in call for call in stopped))
+        self.assertTrue(all(call[-1].endswith(".timer") for call in stopped), stopped)
+        (self.fake / "running").unlink()
+        self.assertIn("is off", self.switch("status"))
+
+    def test_it_says_what_is_needed_to_run_while_logged_out(self):
+        self.scheduler(linger="no")
+        self.assertIn("loginctl enable-linger", self.switch("on"))
+
+    def test_a_setting_that_makes_no_sense_is_refused_by_on(self):
+        self.scheduler()
+        self.config(commit=True, daily={"start": "07:00"})
+        self.assertIn("start before stop_new", self.switch("on", code=1))
+        self.assertEqual(self.units("timer"), [])
+
+    def test_the_next_report_names_the_nights_that_were_missed(self):
+        self.scheduler()
+        self.issues({"1": {"title": "Later idea"}})
+        self.clock("2026-03-01 12:00")
+        self.switch("on")
+        self.clock("2026-03-03 12:00")
+        self.switch("on")  # again, to change a setting: the count goes on
+        self.assertEqual(len([call for call in self.lines("systemctl-log") if "restart" in call]), 2)
+        self.night("2026-03-04 00:20")
+        self.assertIn("No run on 2026-03-02, 2026-03-03.", self.report()[1][-1])
+        self.night("2026-03-05 00:20")
+        self.assertNotIn("No run on", self.report()[1][-1])
+        self.night("2026-03-06 07:00")  # too late, so that night is missed too
+        self.night("2026-03-07 00:20")
+        self.assertIn("No run on 2026-03-06.", self.report()[1][-1])
 
     def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
         self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})

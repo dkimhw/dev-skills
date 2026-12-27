@@ -57,13 +57,25 @@ When a provider reaches its usage limit, a run goes on with the other one, as `r
 
 ## The daily run
 
+To have it run every night, as a systemd user timer on this machine:
+
+```sh
+python3 <this skill's folder>/scripts/factory.py daily on
+python3 <this skill's folder>/scripts/factory.py daily status
+python3 <this skill's folder>/scripts/factory.py daily off
+```
+
+**Only the user turns it on**: run `daily on` only when they have just asked for it, having told them what a run does and that it spends plan or API credit each night. It starts at 00:15 unless set otherwise, and a machine that was asleep then starts when it wakes. `daily on` also takes `--builder`, `--model` and `--base`. Run it again after changing the start time, or after updating this plugin, since the timer keeps the path of this script. `daily off` leaves a run that is going. If `status` says it runs only while logged in, pass that on. The next report names any nights that were missed.
+
+To make one pass now:
+
 ```sh
 python3 <this skill's folder>/scripts/factory.py daily run
 ```
 
 With `--scheduled`, as the scheduler runs it, it keeps to the daily hours: no new issue or pull request is started from 05:00, everything stops at 06:00, and the next run takes that up first. Started from 06:00 it does nothing. Without it, a run has no time limit.
 
-One unattended pass over the labelled issues, one at a time: bugs first, then those that block the most open issues, then the oldest. Nothing schedules it yet. Start it only when the user asks, as with `run`.
+One unattended pass over the labelled issues, one at a time: bugs first, then those that block the most open issues, then the oldest. Start it only when the user asks, as with `run`.
 
 It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Next** has what the next run would take if nothing is reviewed first. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
 
