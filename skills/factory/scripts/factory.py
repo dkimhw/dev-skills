@@ -32,6 +32,7 @@ import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from daily import Daily  # noqa: E402
+from rework import Rework  # noqa: E402
 from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
@@ -58,7 +59,7 @@ def in_order(draft):
         for n, t in enumerate(draft["tickets"], 1))
 
 
-class Factory:
+class Factory(Rework):
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
@@ -69,6 +70,7 @@ class Factory:
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
+        self.held = {}  # pull requests that rework was not allowed to touch, and why
         self.room = None  # the daily run's caps, which `run` and `watch` do not have
         self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
 
@@ -352,16 +354,16 @@ class Factory:
                     return 1
             return worst
 
-    def work_on(self, number):
+    def work_on(self, number, comments=None):
         marker = self.folder / f"{number}.running"
         with marker.open("w") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
-            code = self.process(number)
+            code = self.process(number, comments)
             if code != 1:
                 marker.unlink()
             return code
 
-    def process(self, number):
+    def process(self, number, comments=None):
         """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
         try:
             try:
@@ -370,11 +372,21 @@ class Factory:
                 say(f"#{number}: skipped, because {error}")
                 return 2
             say(f"#{number} {plain(self.issue['title'])}")
-            step, why = self.next_step()
-            self.step = step
-            say(f"  {step.capitalize()}: {why}")
-            code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
-                    "build": self.build}[step]()
+            if comments:  # a pull request and what was said on it, which comes before what the issue's labels ask for
+                request, found = comments
+                if why := self.no_rework(request):
+                    self.held[request["url"]] = why
+                    say(f"  Not touched: {why}")
+                    return 0
+                self.step = "rework"
+                say(f"  Rework: {len(found)} comment(s) on {request['url']}")
+                code = self.rework(request, found)
+            else:
+                step, why = self.next_step()
+                self.step = step
+                say(f"  {step.capitalize()}: {why}")
+                code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel,
+                        "publish": self.publish, "build": self.build}[step]()
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
             if self.state.get("comment"):

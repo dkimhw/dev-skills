@@ -14,11 +14,12 @@ from tests.test_ralph import finding
 SCRIPT = test_ralph.ROOT / "skills/factory/scripts/factory.py"
 
 # Each agent is told apart by the answer it is asked for.
-AGENT = test_ralph.AGENT.replace("with open(fake / \"log\"", '''roles = {"send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
+AGENT = test_ralph.AGENT.replace("with open(fake / \"log\"", '''roles = {"action": "triage", "send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
 asked = next((r for mark, r in roles.items() if f'"{mark}"' in schema), "confirm" if "supposed to reproduce" in prompt else None)
 role = asked or role
 with open(fake / "log"''', 1)
 AGENT = AGENT.replace('''if role == "build":''', '''DEFAULTS = {
+    "triage": {"comments": [], "answered": []},
     "preflight": {"kind": "feature", "route": "build", "reason": "small"},
     "draft": {"change_needed": True, "spec": "## Problem\\n\\nTHE SPEC", "questions": [], "notes": "", "disputes": [], "tickets": [
         {"title": "One", "body": "DO ONE", "blocked_by": []}, {"title": "Two", "body": "DO TWO", "blocked_by": [1]}]},
@@ -70,10 +71,39 @@ def page(comments):
     return {"nodes": comments[start:end], "pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)}}
 
 verb = args[:2]
+def only(rows):
+    return [{k: v for k, v in row.items() if k in option("--json").split(",")} for row in rows]
+def person(c):
+    name = c.get("by", "me")
+    return {"databaseId": c["databaseId"], "body": c["body"], "createdAt": c.get("at", "2026-02-01T00:00:00Z"),
+            "state": c.get("state", "COMMENTED"), "author": {"login": name, "__typename": c.get("type", "User")}}
+def listed(items, make=person):
+    return {"pageInfo": {"hasNextPage": False}, "nodes": [make(c) for c in items]}
 if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".join(args):
     (fake / "fail-once").unlink()
     sys.exit("HTTP 502")
-if verb == ["api", "graphql"]:
+if verb == ["api", "graphql"] and any("reviewThreads" in a for a in args):
+    n = int(next(a for a in args if a.startswith("number=")).split("=")[1])
+    p = next(p for p in db["prs"] if p["number"] == n)
+    print(json.dumps({"data": {"repository": {"pullRequest": {
+        "comments": listed(p.get("comments", [])), "reviews": listed(p.get("reviews", [])),
+        "reviewThreads": listed(p.get("threads", []), lambda t: {"isResolved": t.get("resolved", False), "path": t["path"], "line": 1,
+                                                                "comments": listed(t["comments"])})}}}}))
+elif args[0] == "api" and args[1].endswith("/replies"):
+    n, root = int(args[1].split("/")[4]), int(args[1].split("/")[6])
+    p = next(p for p in db["prs"] if p["number"] == n)
+    thread = next(t for t in p["threads"] if t["comments"][0]["databaseId"] == root)
+    thread["comments"].append({"databaseId": 900 + len(thread["comments"]), "body": sys.stdin.read()})
+elif verb == ["pr", "comment"]:
+    p = next(p for p in db["prs"] if str(p["number"]) == args[2])
+    p.setdefault("comments", []).append({"databaseId": 800 + len(p.get("comments", [])), "body": sys.stdin.read()})
+    if (fake / "lose-reply").exists():
+        (fake / "lose-reply").unlink()
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(db))
+        temporary.replace(path)
+        sys.exit("HTTP 502")
+elif verb == ["api", "graphql"]:
     n = next((a for a in args if a.startswith("number=")), None)
     if n is None:
         print(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
@@ -109,9 +139,9 @@ elif verb == ["issue", "list"]:
     found = [(n, i) for n, i in issues.items() if i.get("state", "OPEN") == "OPEN"
              and ("--label" not in args or option("--label") in i.get("labels", []))
              and ("--author" not in args or i.get("author", "me") == db.get("viewer", "me"))]
-    print(json.dumps([{"number": int(n), "title": i["title"], "body": i.get("body", "body"), "createdAt": i.get("created", "2025"),
-                       "parent": link(i["parent"]) if i.get("parent") else None, "blockedBy": links(i.get("blockers", [])),
-                       "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))]))
+    print(json.dumps(only([{"number": int(n), "title": i["title"], "body": i.get("body", "body"), "createdAt": i.get("created", "2025"),
+                            "parent": link(i["parent"]) if i.get("parent") else None, "blockedBy": links(i.get("blockers", [])),
+                            "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))])))
 elif verb == ["issue", "view"]:
     print(json.dumps({"comments": [{"body": c["body"]} for c in issues[args[2]].get("comments", [])]}))
 elif verb == ["issue", "create"]:
@@ -148,8 +178,8 @@ elif verb == ["issue", "comment"]:
         sys.exit("HTTP 502")
     print(f"{link(args[2])['url']}#issuecomment-{n}")
 elif verb == ["pr", "list"]:
-    print(json.dumps([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p}
-                      for p in db.get("prs", []) if "--head" not in args or p["head"] == option("--head")]))
+    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p}
+                           for p in db.get("prs", []) if "--head" not in args or p["head"] == option("--head")])))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -187,7 +217,7 @@ class Factory(test_ralph.Ralph):
         self.plan()
 
     def plan(self, **steps):
-        roles = ("build", "review", "cross", "preflight", "draft", "reproduce", "scenarios", "accept", "confirm")
+        roles = ("triage", "build", "review", "cross", "preflight", "draft", "reproduce", "scenarios", "accept", "confirm")
         (self.fake / "plan.json").write_text(json.dumps({r: steps.get(r, []) for r in roles}))
         (self.fake / "log").unlink(missing_ok=True)
 
@@ -392,6 +422,155 @@ class Daily(Factory):
         self.daily()
         self.assertEqual(self.calls("draft"), [])
         self.assertIn("drafts already wait", self.section(self.report()[1][0], "Rest"))
+
+    def commented(self, *comments, reviews=(), threads=(), **request):
+        """Build an issue, then have these written on its pull request."""
+        self.issues({"1": self.labelled()})
+        self.daily()
+        github = self.github
+        github["prs"][0].update(comments=list(comments), reviews=list(reviews), threads=list(threads), **request)
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+
+    def triaged(self, *actions, build=({"write": {"asked.py": "x"}},), **more):
+        answer = [{"id": i, "action": a, "reply": f"REPLY TO {i}"} for i, a in actions]
+        self.plan(triage=[{"answer": {"comments": answer, "answered": []}}], build=list(build), **more)
+
+    def words(self, text, n=1, by="me", **more):
+        return {"databaseId": n, "body": text, "by": by, **more}
+
+    def replies(self, kind="comments"):
+        return [c["body"] for c in self.github["prs"][0].get(kind, []) if "<!-- dev-factory:reply" in c["body"]]
+
+    def pushed(self):
+        return self.git("log", "--format=%s", "main..1-add-sums", cwd=self.tmp / "origin").splitlines()
+
+    def test_a_comment_is_acted_on_once_and_answered(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"))
+        self.daily()
+        self.assertEqual(self.pushed()[0], "Address review comments, batch 1")
+        [reply] = self.replies()
+        self.assertIn("> ROUND THE SUMS", reply)
+        self.assertRegex(reply, r"Changed in [0-9a-f]{9}\. REPLY TO c1")
+        self.assertIn("came after the acceptance scenarios and the cross-review", self.github["prs"][0]["body"])
+        self.assertIn("ROUND THE SUMS", self.calls("build")[0]["prompt"])
+        self.assertEqual(self.calls("accept") + self.calls("cross"), [])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("triage") + self.calls("build"), [])
+        self.assertEqual(len(self.replies()), 1)
+
+    def test_answers_and_questions_change_nothing(self):
+        thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
+        self.commented(self.words("ALSO ADD DIVISION", 2), threads=[thread])
+        before = self.pushed()
+        self.triaged(("c2", "question"), ("t7", "answer"))
+        self.daily(code=2)
+        self.assertEqual(self.pushed(), before)
+        self.assertIn("REPLY TO c2", self.replies()[0])
+        self.assertIn("REPLY TO t7", self.github["prs"][0]["threads"][0]["comments"][1]["body"])
+        self.assertIn("REPLY TO c2", self.section(self.report()[1][-1], "Answer"))
+
+    def test_only_comments_that_count_are_read(self):
+        self.commented(self.words("FROM A BOT", 1, type="Bot"), self.words("FROM A STRANGER", 2, by="stranger"),
+                       self.words("<!-- dev-factory:reply c9 -->\nours", 3), reviews=[self.words("", 4), self.words("DRAFT", 5, state="PENDING")],
+                       threads=[{"path": "a.py", "resolved": True, "comments": [self.words("SETTLED", 6)]},
+                                {"path": "a.py", "comments": [self.words("HALF WRITTEN", 8, state="PENDING")]}])
+        self.daily()
+        self.assertEqual(self.calls("triage"), [])
+
+    def test_a_pull_request_that_may_not_be_touched_is_only_listed(self):
+        cases = {"no longer a draft": lambda: None,
+                 "is not labelled": lambda: self.drop_label("1", AGENT_LABEL),
+                 "did not make": self.push_by_hand}
+        for why, change in cases.items():
+            with self.subTest(why):
+                self.commented(self.words("ROUND THE SUMS"), **({"isDraft": False} if why == "no longer a draft" else {}))
+                change()
+                before = self.pushed()
+                self.daily()
+                self.assertEqual(self.pushed(), before)
+                self.assertEqual(self.replies() + self.calls("triage"), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
+            self.doCleanups()
+            self.setUp()
+
+    def push_by_hand(self):
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "1-add-sums", str(self.tmp / "origin"), str(other)], check=True, env=self.env)
+        (other / "mine.txt").write_text("mine")
+        self.git("add", "-A", cwd=other)
+        self.git("commit", "-qm", "by hand", cwd=other)
+        self.git("push", "-q", cwd=other)
+
+    def test_an_interrupted_pass_repeats_no_push_and_no_reply(self):
+        self.commented(self.words("ROUND THE SUMS"), self.words("WHY?", 2))
+        self.triaged(("c1", "change"), ("c2", "answer"))
+        (self.fake / "fail-once").write_text("pr comment 70")
+        self.daily(code=1)
+        self.assertEqual(self.replies(), [])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build") + self.calls("triage"), [])
+        self.assertEqual(len(self.replies()), 2)
+        self.assertEqual(self.pushed().count("Address review comments, batch 1"), 1)
+
+    def test_a_reply_that_arrived_is_not_sent_again(self):
+        self.commented(self.words("WHY?"), self.words("AND THIS?", 2))
+        self.triaged(("c1", "answer"), ("c2", "answer"))
+        (self.fake / "lose-reply").touch()
+        self.daily(code=1)
+        self.daily()
+        self.assertEqual(len(self.replies()), 2)
+
+    def test_a_comment_deleted_before_its_answer_holds_nothing_up(self):
+        thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
+        self.commented(self.words("WHY?"), threads=[thread])
+        self.triaged(("c1", "answer"), ("t7", "answer"))
+        (self.fake / "fail-once").write_text("pr comment 70")
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["threads"] = []
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.daily()
+        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(self.section(self.report()[1][-1], "Next").strip(), "Nothing.")
+
+    def test_a_mark_someone_else_wrote_counts_for_nothing(self):
+        self.commented(self.words("WHY?"), self.words("<!-- dev-factory:reply c1 -->", 2, by="stranger"))
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertEqual(len([r for r in self.replies() if "REPLY TO c1" in r]), 1)
+
+    def test_triage_sees_the_approved_work(self):
+        self.commented(self.words("WHY?"))
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertIn("PLEASE ADD", self.calls("triage")[0]["prompt"])
+
+    def test_broken_ci_is_handed_over_after_the_comments_are_answered(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x"}}, {}])
+        self.change("1", lambda _, github: github.update(ci=["fail"] * 9))
+        self.daily(code=2)
+        self.assertEqual(len(self.replies()), 1)
+        self.plan()
+        self.daily(code=2)
+        self.assertEqual(self.calls("triage"), [])
+
+    def test_a_changed_spec_or_a_waiting_issue_is_left_alone(self):
+        cases = {"was changed after it was built": lambda i, _: i.update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]),
+                 "waits for you": lambda i, _: i["labels"].append(HUMAN)}
+        for why, change in cases.items():
+            with self.subTest(why):
+                self.commented(self.words("ROUND THE SUMS"))
+                self.change("1", change)
+                self.daily()
+                self.assertEqual(self.replies() + self.calls("triage"), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
+            self.doCleanups()
+            self.setUp()
 
     def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
         self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})

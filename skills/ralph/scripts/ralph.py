@@ -8,6 +8,7 @@ This script owns git and GitHub. Agents only edit files. Exit codes: 0 every tic
 needs a person, 2 finished with something for a person, 1 stopped early, 130 interrupted.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -1594,13 +1595,19 @@ class Ralph:
 
     def run_alone(self):
         """`run`, unless another process is working on this spec."""
+        with self.alone():
+            return self.run()
+
+    @contextlib.contextmanager
+    def alone(self):
+        """Work on this spec with no other process doing so, and keep what was learned."""
         with containment.only_one(self.folder / "lock") as lock:
             if lock is None:
                 raise Stop("another run is working on this spec, or what a killed run started has not stopped yet")
             self.lock = (lock,)
             self.load()  # again, now that no other run can change it
             try:
-                return self.run()
+                yield
             finally:
                 self.save()
 

@@ -10,6 +10,7 @@ import agenda
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
 from ralph import Stop, cross_review, git, outage, plain, sandbox_check, say
+from rework import said
 from tracker import HUMAN
 
 REPORT_MARK = "<!-- dev-factory:report -->"
@@ -73,7 +74,10 @@ class Daily:
         git("fetch", "--quiet", "origin", cwd=factory.root, timeout=factory.remote_timeout)
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
         agenda.settings(factory.root, self.base())  # a bad setting fails the run before it does anything
-        last, taken, changed = None, set(), True
+        self.last = None  # why the last thing that failed did
+        if outcome := self.answer_comments():
+            return outcome
+        taken, changed = set(), True
         while True:
             if changed:  # the queue and what there is room for are read again after each issue
                 queue, factory.room = self.queue(), self.room()
@@ -83,18 +87,63 @@ class Daily:
             factory.stopped = factory.step = None
             code = factory.work_on(number)
             changed = factory.step != "wait"
-            if code != 1:
-                if changed:  # an issue with nothing to do says nothing about the trouble
-                    last = None
+            if code == 1:
+                if outcome := self.ends_run(number):
+                    return outcome
+            elif changed:  # an issue with nothing to do says nothing about the trouble
+                self.last = None
+
+    def ends_run(self, number):
+        """After something stopped outside the issue: how the run ends, or None to go on."""
+        kind, reason = self.factory.stopped
+        if kind == "outage":
+            return "Stopped early", f"#{number}: {reason}"
+        if kind == "handed over":
+            return None
+        if reason == self.last:
+            return "Failed", f"two in a row stopped for the same reason: {reason}"
+        self.last = reason
+        return None
+
+    # --- comments on pull requests ------------------------------------------------------
+
+    def commented(self):
+        """Each factory pull request with comments to act on: (issue number, request, comments), the longest waiting first."""
+        factory = self.factory
+        issues = {}
+        for path in factory.folder.glob("*.json"):
+            factory.load(path.stem)
+            if url := factory.state.get("url"):
+                issues[url] = path.stem
+        found = []
+        for request in self.requests():
+            if not (number := issues.get(request["url"])):
                 continue
-            kind, reason = factory.stopped
-            if kind == "outage":
-                return "Stopped early", f"#{number}: {reason}"
-            if kind == "handed over":
+            factory.load(number)
+            try:
+                tracker = self.tracker()
+                comments, _ = said(tracker, request["number"])
+            except self.trouble as error:
+                if outage(error):
+                    raise
+                factory.held[request["url"]] = f"its comments could not be read: {error}"
                 continue
-            if reason == last:
-                return "Failed", f"two issues in a row stopped for the same reason: {reason}"
-            last = reason
+            batch = factory.state.get("rework")
+            comments = batch["comments"] if batch else [c for c in comments if c["id"] not in factory.state.get("handled", [])]
+            if comments:
+                found.append((number, request, comments))
+        return sorted(found, key=lambda row: row[2][0]["at"])
+
+    def answer_comments(self):
+        """Before anything new. Returns how the run ends if it ends here."""
+        factory = self.factory
+        for number, request, comments in self.commented():
+            factory.stopped = None
+            if factory.work_on(number, (request, comments)) != 1:
+                self.last = None
+            elif outcome := self.ends_run(number):
+                return outcome
+        return None
 
     # --- what there is to do ------------------------------------------------------------
 
@@ -140,7 +189,7 @@ class Daily:
         """The factory's own open pull requests, oldest first."""
         tracker = self.tracker()
         found = json.loads(tracker.gh("pr", "list", "--state", "open", "--author", "@me", "--limit", "200", "--json",
-                                      "number,title,url,body,author,additions,deletions,isDraft"))
+                                      "number,title,url,body,author,additions,deletions,isDraft,baseRefName"))
         return [request for request in sorted(found, key=lambda r: r["number"])
                 if PR_MARK in request["body"] and login(request["author"]) == tracker.approver]
 
@@ -194,6 +243,7 @@ class Daily:
     def review(self):
         """A line or more for each of the factory's pull requests, and the numbers of the issues they close."""
         lines, covered = [], set()
+        waiting = {request["url"]: len(comments) for _, request, comments in self.commented()}
         for request in self.requests():
             body = request["body"].replace("\r\n", "\n")
             closed = [int(n) for n in re.findall(r"\bCloses #(\d+)", body)]
@@ -202,6 +252,10 @@ class Daily:
             taken = "" if request["isDraft"] else ", no longer a draft"
             lines.append(f"- {request['url']} {plain(request['title'])}: {request['additions'] + request['deletions']} changed lines"
                          + (f", {tickets}" if tickets else "") + taken)
+            if held := self.factory.held.get(request["url"]):
+                lines.append(f"  Not touched: {plain(self.public(held))}")
+            elif request["url"] in waiting:
+                lines.append(f"  {waiting[request['url']]} comment(s) not acted on yet")
             check = re.search(r"^## Needs you\n+(.*?)(?=^## |<!-- ralph:end|\Z)", body, re.M | re.S)
             if check and check[1].strip() != "Nothing.":
                 lines += [f"  {line}" for line in check[1].strip().splitlines()]
@@ -216,6 +270,8 @@ class Daily:
         queue, room = self.queue(), self.room()
         factory.room = room
         lines, numbers = [], set()
+        lines += [f"- {request['url']}: act on {len(comments)} comment(s)" for _, request, comments in self.commented()
+                  if request["url"] not in factory.held]
         for number in queue:
             try:
                 factory.look(number)
@@ -265,6 +321,12 @@ class Daily:
                 except (Missing, *self.trouble) as error:
                     lines.append(f"- #{number}: could not be read. {plain(self.public(str(error)))[:300]}")
                 numbers.add(number)
+        urls = {request["url"] for request in self.requests()}
+        for path in sorted(factory.folder.glob("*.json")):
+            factory.load(path.stem)
+            for asked in factory.state.get("asked", []):
+                if asked["url"] in urls:
+                    lines.append(f"- {asked['url']}: {plain(asked['question'])}")
         return numbers, lines
 
     def waits_for_approval(self):

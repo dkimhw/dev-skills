@@ -146,6 +146,9 @@ class Build(Ralph):
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
+        approved = hashlib.sha256(self.spec.encode()).hexdigest()
+        if not self.done():
+            self.state["spec_text"] = approved  # so that rework can tell whether it is still what was built
         self.as_built(tickets)
         self.tickets = tickets
         if not self.write_scenarios():
@@ -506,6 +509,9 @@ class Build(Ralph):
 
     def more_sections(self):
         lines, state = [], self.state["finish"].get("acceptance")
+        if self.state.get("reworked"):
+            lines += ["", "## Review comments", "", "Commits for review comments came after the acceptance scenarios and the "
+                      "cross-review, so neither covered them."]
         if state and state["results"]:
             lines += ["", "## Acceptance", "", f"{self.tally()}. They were written from the approved text before the build, by an agent "
                       "that built nothing, and the builder was told only which behaviour failed.", ""]

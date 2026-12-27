@@ -65,6 +65,8 @@ One unattended pass over the labelled issues, one at a time: bugs first, then th
 
 It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Next** has what the next run would take if nothing is reviewed first. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
 
+Comments on the factory's own pull requests come first, whatever the caps say. Top-level, review and inline comments from people with write access are each handled once and answered: with what changed, with why nothing did, or with a question, which **Answer** then lists. Bots and resolved threads are ignored. Changes pass the checks, the review of each commit and CI, but not the acceptance scenarios or the cross-review again, and the pull request says so. A pull request whose approval is gone, that is no longer a draft, or that has commits the factory did not make is left alone and listed.
+
 New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps, shown here with their defaults:
 
 ```json
