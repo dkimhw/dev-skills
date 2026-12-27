@@ -23,7 +23,7 @@ RUN_MARK = "<!-- dev-factory:run {} -->"
 SECTIONS = ("Review", "Answer", "Next", "Rest")
 MAX_REPORT = 60000
 UNREAD = "Could not be read."
-UNCOVERED = r"came after|did not cover|were not tried|without those reviews"  # how a description says what was not checked
+UNCOVERED = r"came after|did not cover|were not tried|without those reviews|not run:"  # how a description says what was not checked
 RALPH_STOPPED = "Ralph stopped on this ticket."  # how ralph starts its hand-over comment
 
 
@@ -140,14 +140,24 @@ class Daily:
         agenda.settings(factory.root, self.base())  # a bad setting fails the run before it does anything
         self.last = None  # why the last thing that failed did
         self.failed = set()  # pull requests whose comments could not be acted on this time
-        self.merged = set()  # once each: GitHub can take a while to see that a conflict is gone
-        self.passes = 0
+        self.merged = set()
+        self.passed = {}  # the comments each pull request has had a pass for
         taken, changed = set(), True
         while True:
-            before = self.passes
-            if outcome := self.answer_comments() or self.merge_conflicts():
-                return outcome
-            if changed or self.passes != before:  # the queue and what there is room for are read again after each issue
+            if found := self.upkeep():
+                if late := self.too_late():
+                    return late
+                number, request, comments = found
+                factory.stopped = None
+                if factory.work_on(number, (request, comments)) != 1:
+                    self.last = None
+                else:
+                    self.failed.add(request["url"])  # a merge would only meet the same trouble
+                    if outcome := self.ends_run(number):
+                        return outcome
+                changed = True
+                continue
+            if changed:  # the queue and what there is room for are read again after each issue
                 queue, factory.room = self.queue(), self.room()
             if (number := next((n for n in queue if n not in taken), None)) is None:
                 return "Finished", ""
@@ -222,38 +232,22 @@ class Daily:
                 found.append((number, request, comments))
         return sorted(found, key=lambda row: row[2][0]["at"])
 
-    def answer_comments(self):
-        """Before anything new. Returns how the run ends if it ends here."""
-        factory = self.factory
-        for number, request, comments in self.commented():
-            if request["url"] in factory.held or request["url"] in self.failed:
-                continue
-            if late := self.too_late():
-                return late
-            self.passes += 1
-            factory.stopped = None
-            if factory.work_on(number, (request, comments)) != 1:
-                self.last = None
-                continue
-            self.failed.add(request["url"])  # the merge step would only meet the same trouble
-            if outcome := self.ends_run(number):
-                return outcome
-        return None
+    def upkeep(self):
+        """The pull request pass that comes before any issue: (issue number, request, comments), or None.
 
-    def merge_conflicts(self):
-        """After the comments, whatever room there is. Returns how the run ends if it ends here."""
+        Comments come before conflicts, and no comments means a merge. A pull request gets another pass in the same run only for
+        comments that the last one did not have.
+        """
+        held = self.factory.held
+        for number, request, comments in self.commented():
+            ids = {c["id"] for c in comments}
+            if request["url"] not in held and request["url"] not in self.failed and not ids <= self.passed.get(request["url"], set()):
+                self.passed.setdefault(request["url"], set()).update(ids)
+                return number, request, comments
         for number, request in self.conflicting():  # asked again, since a comment pass may have merged one
-            if request["url"] in self.factory.held or request["url"] in self.failed | self.merged:
-                continue
-            if late := self.too_late():
-                return late
-            self.merged.add(request["url"])
-            self.passes += 1
-            self.factory.stopped = None
-            if self.factory.work_on(number, (request, [])) != 1:
-                self.last = None
-            elif outcome := self.ends_run(number):
-                return outcome
+            if request["url"] not in held and request["url"] not in self.failed | self.merged:
+                self.merged.add(request["url"])  # once: GitHub can take a while to see that a conflict is gone
+                return number, request, []
         return None
 
     # --- what there is to do ------------------------------------------------------------
@@ -344,7 +338,9 @@ class Daily:
 
     def report(self, identity, outcome, why):
         """Save it, then post every saved one. Returns whether something needs a person, or None if it could not be posted."""
+        self.factory.reading = True
         text, needs = self.write(identity, outcome, why)
+        self.factory.reading = False
         self.save(f"{identity}.md", text)
         (self.reports / f"{identity}.unfinished").unlink(missing_ok=True)
         try:
@@ -454,9 +450,10 @@ class Daily:
             if new:
                 room.drafts.add(int(number))
             elif step != "draft":
-                if room.build_held(int(number), factory.state.get("url")):
+                url = factory.state.get("url") or factory.draft_url(number)
+                if room.build_held(int(number), url):
                     will += ", and leave the build until there is room"
-                elif factory.state.get("url") not in room.requests:
+                elif url not in room.requests:
                     room.building.add(int(number))
             if paused := (factory.state.get("paused") or {}).get("reason"):
                 will += f". It stopped last time: {plain(self.public(paused))}"
@@ -478,13 +475,25 @@ class Daily:
                             continue  # a person labelled it, so nobody is waiting for an answer
                         lines.append(f"{title}: {said}")
                     elif self.waits_for_approval():
-                        lines.append(f"{title}: a draft spec waits for your approval")
-                        for question in factory.state["draft"].get("questions", []):
-                            lines.append(f"  - {plain(question['question'])} Recommended: {plain(question['recommendation'])}")
+                        lines += self.draft_lines(number)
                     else:
                         continue
                 except (Missing, *self.trouble) as error:
                     lines.append(f"- #{number}: could not be read. {plain(self.public(str(error)))[:300]}")
+                numbers.add(number)
+        for row in self.open_issues():
+            number = row["number"]
+            factory.load(str(number))
+            draft = factory.state.get("draft")
+            if number in numbers or not draft or draft.get("published") or factory.name(HUMAN) in {l["name"] for l in row["labels"]}:
+                continue
+            try:
+                factory.look(number)
+                if self.waits_for_approval():
+                    lines += self.draft_lines(number)
+                    numbers.add(number)
+            except (Missing, *self.trouble) as error:
+                lines.append(f"- #{number}: could not be read. {plain(self.public(str(error)))[:300]}")
                 numbers.add(number)
         urls = {request["url"] for request in self.requests()}
         for path in sorted(factory.folder.glob("*.json")):
@@ -493,6 +502,11 @@ class Daily:
                 if asked["url"] in urls:
                     lines.append(f"- {asked['url']}: {plain(asked['question'])}")
         return numbers, lines
+
+    def draft_lines(self, number):
+        factory = self.factory
+        return [f"- #{number} {plain(factory.issue['title'])}: a draft spec waits for your approval",
+                *(f"  - {plain(q['question'])} Recommended: {plain(q['recommendation'])}" for q in factory.state["draft"].get("questions", []))]
 
     def waits_for_approval(self):
         """A posted draft with no newer approval."""
@@ -564,8 +578,9 @@ class Daily:
                 path.unlink()
 
     def report_issue(self, tracker):
-        found = json.loads(tracker.gh("issue", "list", "--state", "open", "--author", "@me", "--limit", "1000", "--json", "number,body"))
-        if numbers := [row["number"] for row in found if REPORT_MARK in row["body"]]:
+        found = self.every(1000, "issue", "list", "--state", "open", "--json", "number,body,author")
+        # Anyone can write the mark, so it counts only from someone who can write to the repo.
+        if numbers := [row["number"] for row in found if REPORT_MARK in row["body"] and tracker.can_write(login(row["author"]))]:
             return str(min(numbers))
         url = tracker.gh("issue", "create", "--title", "Factory: daily report", "--body-file", "-",
                          text=f"{REPORT_MARK}\nEach daily run of the factory adds a comment here. Close this issue to start a new one.")

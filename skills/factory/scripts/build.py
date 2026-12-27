@@ -15,7 +15,8 @@ sys.path.insert(0, str(SKILLS / "ralph/scripts"))
 import ralph  # noqa: E402  (first: it adds the folders the next two are in)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
-from approval import Approved  # noqa: E402
+from approval import Approved, Withdrawn  # noqa: E402
+from tracker import HUMAN  # noqa: E402
 from ralph import UNATTENDED, HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
 
 PROMPTS = SKILLS / "factory/prompts"
@@ -132,6 +133,8 @@ class Build(Ralph):
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
         tickets = self.tracker.tickets()
+        if self.holds_spec and HUMAN in self.tracker.fetch(self.tracker.id)["labels"]:
+            raise Withdrawn("its issue waits for you")
         self.reserve_tickets(tickets)
         self.as_built(tickets)
         if self.holds_spec and self.spec_changed():

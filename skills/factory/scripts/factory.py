@@ -76,6 +76,7 @@ class Factory(Rework):
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
         self.held = {}  # pull requests that rework was not allowed to touch, and why
         self.busy = {}  # issues this process stopped on because someone else has them, and why
+        self.reading = False  # whether only a report is being written, which fetches nothing
         self.blocked = False  # whether the issue just worked on is someone else's for now
         self.room = None  # the daily run's caps, which `run` and `watch` do not have
         self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
@@ -203,7 +204,7 @@ class Factory(Rework):
             else:
                 owner.reserve(numbers)
             if self.args.base:
-                ensure_claim_base(owner, read_only=self.args.command == "status", timeout=REMOTE_TIMEOUT)
+                ensure_claim_base(owner, read_only=self.args.command == "status" or self.reading, timeout=REMOTE_TIMEOUT)
             built = owner.check_worktrees(self.number)
             branch = owner.draft_branch(self.issue, saved.get("after_pr")) if own else None
             for raw in issues:
@@ -268,8 +269,8 @@ class Factory(Rework):
         """Why the daily run does not resume this build, or None: its open draft does not carry the factory's mark."""
         if self.args.command != "daily" or not (url := self.draft_url(self.number)):
             return None
-        rows = json.loads(self.gh("pr", "list", "--state", "open", "--limit", "1000", "--json", "url,body"))
-        if any(row["url"] == url and PR_MARK not in row["body"] for row in rows):
+        found = json.loads(self.gh("pr", "view", url, "--json", "state,body"))
+        if found["state"] == "OPEN" and PR_MARK not in found["body"]:
             return f"its draft {url} does not carry the factory's mark, so the daily run does not resume it"
         return None
 
@@ -475,7 +476,9 @@ class Factory(Rework):
             return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
-            if self.state.get("comment"):
+            if upkeep:
+                self.held[upkeep[0]["url"]] = str(error)
+            elif self.state.get("comment"):
                 self.progress(f"stopped, because {plain(str(error))}. The work so far is kept.")
             return 0
         except (Untrusted, HandOver) as error:

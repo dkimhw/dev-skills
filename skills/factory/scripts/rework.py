@@ -7,7 +7,7 @@ import cross_review
 from approval import AGENT, Untrusted, Withdrawn, login, visible
 from build import PROMPTS, TEXT, checkout, choice, many, shape
 from ralph import HandOver, git, plain, say
-from tracker import HUMAN, TrackerError
+from tracker import HUMAN
 
 OWN = "<!-- dev-factory:"  # how everything the factory writes on a pull request begins
 REPLY_MARK = OWN + "reply {} -->"
@@ -16,8 +16,22 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $c: String, $r:
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     comments(first: 100, after: $c) { pageInfo { hasNextPage endCursor } nodes { databaseId body createdAt author { login __typename } } }
     reviews(first: 100, after: $r) { pageInfo { hasNextPage endCursor } nodes { databaseId body state createdAt author { login __typename } } }
-    reviewThreads(first: 100, after: $t) { pageInfo { hasNextPage endCursor } nodes { isResolved path line
-      comments(first: 100) { pageInfo { hasNextPage } nodes { databaseId body state createdAt author { login __typename } } } } } } } }"""
+    reviewThreads(first: 100, after: $t) { pageInfo { hasNextPage endCursor } nodes { id isResolved path line
+      comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { databaseId body state createdAt author { login __typename } } } } } } } }"""
+
+
+MORE = """query($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread {
+  comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { databaseId body state createdAt author { login __typename } } } } } }"""
+
+
+def rest_of(tracker, thread):
+    """Read a thread of more than 100 comments to its end."""
+    inside = thread["comments"]
+    while inside["pageInfo"]["hasNextPage"]:
+        page = json.loads(tracker.gh("api", "graphql", "-F", f"id={thread['id']}", "-f", f"after={inside['pageInfo']['endCursor']}",
+                                     "-f", f"query={MORE}"))["data"]["node"]["comments"]
+        inside = {"pageInfo": page["pageInfo"], "nodes": inside["nodes"] + page["nodes"]}
+    thread["comments"] = inside
 
 
 def pages(tracker, number):
@@ -42,6 +56,8 @@ def pages(tracker, number):
 def said(tracker, number):
     """What people with write access wrote on a pull request, oldest first, and everything the factory wrote there."""
     comments, reviews, threads = pages(tracker, number)
+    for thread in threads:
+        rest_of(tracker, thread)
     for thread in threads:  # a review not yet submitted is shown to its author, whose login this is
         thread["comments"]["nodes"] = [c for c in thread["comments"]["nodes"] if c["state"] != "PENDING"]
     threads = [thread for thread in threads if thread["comments"]["nodes"]]
@@ -49,8 +65,6 @@ def said(tracker, number):
     rows += [(f"r{c['databaseId']}", c, "", None) for c in reviews if c["state"] != "PENDING"]
     for thread in threads:
         inside = thread["comments"]
-        if inside["pageInfo"]["hasNextPage"]:
-            raise TrackerError(f"a thread on pull request {number} has more comments than can be read")
         where = f"{thread['path']}:{thread['line']}" if thread["line"] else thread["path"]
         rows += [(f"t{c['databaseId']}", c, where, inside["nodes"][0]["databaseId"]) for c in inside["nodes"]]
     resolved = {f"t{c['databaseId']}" for thread in threads if thread["isResolved"] for c in thread["comments"]["nodes"]}
@@ -139,7 +153,7 @@ class Rework:
             if not ralph:
                 return 0
             batch = self.state.get("rework")
-            if batch and batch["url"] == request["url"] and "settled" not in batch:
+            if batch and batch["url"] == request["url"]:
                 self.drop_withdrawn(ralph, request, batch)
                 if not batch["comments"]:
                     self.state["rework"] = None
@@ -179,8 +193,10 @@ class Rework:
             return "it is no longer open"
         if why := self.no_rework({**request, **now}):
             return why
-        if ralph.spec_changed():
-            return "the spec was changed after it was built; put the change in a new issue"
+        try:
+            ralph.confirm_approval()  # the labels, the spec and every built ticket, as before a push
+        except (HandOver, Untrusted, Withdrawn) as error:
+            return str(error).splitlines()[0]
         ralph.fetch(ralph.branch, check=True)
         if git("merge-base", "--is-ancestor", f"origin/{ralph.branch}", "HEAD", cwd=ralph.work, check=False) is None:
             return "it has commits that the factory did not make"
@@ -188,6 +204,10 @@ class Rework:
 
     def drop_withdrawn(self, ralph, request, batch):
         """Comments resolved, deleted or no longer trusted since an interrupted pass read them are not acted on."""
+        after = batch.get("after")
+        if after and after != batch["before"] and git(
+                "merge-base", "--is-ancestor", after, f"origin/{ralph.branch}", cwd=ralph.work, check=False) is not None:
+            return  # it is on GitHub already, so what is left is to say so
         there = {c["id"] for c in said(self.tracker, request["number"])[0]}
         kept = [c for c in batch["comments"] if c["id"] in there]
         if len(kept) == len(batch["comments"]):
@@ -197,6 +217,11 @@ class Rework:
         if current and current["item"]["title"] == self.fix_title(batch):  # it was working from all of them
             ralph.set_aside(current["item"]["id"])
             ralph.close_current()
+        if "before" in batch and ralph.head() != batch["before"]:  # not pushed: keep it aside, and do what is left anew
+            git("branch", "-f", f"ralph-unfinished/review-{self.number}-{batch['number']}", "HEAD", cwd=ralph.work)
+            git("reset", "-q", "--hard", batch["before"], cwd=ralph.work)
+        for key in ("settled", "after", "before"):
+            batch.pop(key, None)
         self.save()
 
     def close_batch(self, request, batch):
