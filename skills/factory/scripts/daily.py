@@ -190,10 +190,10 @@ class Daily:
     def built(self):
         """The factory's open pull requests that it knows the issue of, oldest first: (issue number, request)."""
         factory = self.factory
-        issues = {}
+        issues, tracker = {}, self.tracker()
         for path in factory.folder.glob("*.json"):
             factory.load(path.stem)
-            if url := factory.state.get("url"):
+            if url := factory.state.get("url") or factory.draft_url(path.stem, tracker):
                 issues[url] = path.stem
         return [(issues[request["url"]], request) for request in self.requests() if request["url"] in issues]
 
@@ -386,7 +386,10 @@ class Daily:
     def review(self):
         """A line or more for each of the factory's pull requests, and the numbers of the issues they close."""
         lines, covered = [], set()
-        waiting = {request["url"]: len(comments) for _, request, comments in self.commented()}
+        commented = self.commented()
+        waiting = {request["url"]: len(comments) for _, request, comments in commented}
+        refused = {request["url"]: self.refusal(number, request) for number, request in
+                   [(n, r) for n, r, _ in commented] + [(n, r) for n, r in self.conflicting()]}
         for request in self.requests():
             body = request["body"].replace("\r\n", "\n")
             closed = [int(n) for n in re.findall(r"\bCloses #(\d+)", body)]
@@ -395,7 +398,7 @@ class Daily:
             taken = "" if request["isDraft"] else ", no longer a draft"
             lines.append(f"- {request['url']} {plain(request['title'])}: {request['additions'] + request['deletions']} changed lines"
                          + (f", {tickets}" if tickets else "") + taken)
-            if held := self.factory.held.get(request["url"]):
+            if held := self.factory.held.get(request["url"]) or refused.get(request["url"]):
                 lines.append(f"  Not touched: {plain(self.public(held))}")
             elif request.get("mergeable") == "CONFLICTING":
                 lines.append("  Conflicts with its base")
@@ -408,6 +411,16 @@ class Daily:
             if self.moved(request, closed):
                 lines.append("  It has commits pushed since the factory last wrote its description, so that says nothing about them")
         return lines, covered
+
+    def refusal(self, number, request):
+        """Why nothing may be done to this pull request, or None."""
+        if held := self.factory.held.get(request["url"]):
+            return held
+        try:
+            self.factory.look(number)
+            return self.factory.no_rework(request)
+        except (Missing, *self.trouble) as error:
+            return str(error)
 
     def moved(self, request, closed):
         """Whether the head is no longer the one the factory finished."""
@@ -429,9 +442,9 @@ class Daily:
         queue, room = self.queue(), self.room()
         factory.room = room
         lines, numbers = [], set()
-        lines += [f"- {request['url']}: act on {len(comments)} comment(s)" for _, request, comments in self.commented()
-                  if request["url"] not in factory.held]
-        lines += [f"- {request['url']}: merge the base into it" for _, request in self.conflicting() if request["url"] not in factory.held]
+        lines += [f"- {request['url']}: act on {len(comments)} comment(s)" for number, request, comments in self.commented()
+                  if not self.refusal(number, request)]
+        lines += [f"- {request['url']}: merge the base into it" for number, request in self.conflicting() if not self.refusal(number, request)]
         for number in queue:
             if number in factory.busy:
                 continue  # Rest says who has it
@@ -511,8 +524,11 @@ class Daily:
     def waits_for_approval(self):
         """A posted draft with no newer approval."""
         draft = self.factory.state.get("draft") or {}
-        if draft.get("published") or "posted" not in draft:
+        if draft.get("published"):
             return False
+        if "posted" not in draft:
+            sent = f"{MARK}\n{draft.get('pending')}"
+            return "comment" in draft or any(c["body"].replace("\r\n", "\n") == sent for c in self.factory.issue["comments"]["nodes"])
         try:
             return self.factory.approved(AGENT) <= draft["posted"]
         except (Withdrawn, *self.trouble):

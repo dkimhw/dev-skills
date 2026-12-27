@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from tests import test_ralph
 from tests.test_ralph import finding
@@ -208,7 +209,8 @@ elif verb == ["pr", "list"]:
             p["unknown"] -= 1
     print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
                             **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
-                           for p in db.get("prs", []) if "--head" not in args or p["head"] == option("--head")])))
+                           for p in db.get("prs", []) if p.get("state", "OPEN") == "OPEN"
+                           and ("--head" not in args or p["head"] == option("--head"))])))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -221,9 +223,9 @@ elif verb == ["pr", "edit"]:
     db["pr"] = next(p for p in db["prs"] if str(p["number"]) == args[2])
     db["pr"]["body"] = sys.stdin.read()
     db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
-elif verb == ["pr", "view"] and option("--json") == "state,body":
+elif verb == ["pr", "view"] and option("--json").startswith("state,"):
     p = next(p for p in db.get("prs", []) if p["url"] == args[2])
-    print(json.dumps({"state": p.get("state", "OPEN"), "body": p["body"]}))
+    print(json.dumps(only([{**p, "state": p.get("state", "OPEN")}])[0]))
 elif verb == ["pr", "view"]:
     if (fake / "no-ci-answer").exists():
         sys.exit("Post https://api.github.com/graphql: dial tcp: i/o timeout")
@@ -1073,6 +1075,39 @@ class Daily(Factory):
         self.drop_label("1", APPROVAL)
         self.daily(code=2)
         self.assertIn("waits for your approval", self.section(self.report()[1][-1], "Answer"))
+
+    def during_the_change(self, change):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x", **self.meanwhile(change)}}])
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+
+    def test_a_pull_request_closed_during_the_change_is_not_replaced(self):
+        self.during_the_change(lambda g: g["prs"][0].update(state="CLOSED"))
+        self.assertEqual(len(self.github["prs"]), 1)
+
+    def test_a_comment_resolved_during_the_change_is_not_pushed(self):
+        self.during_the_change(lambda g: g["prs"][0].update(comments=[]))
+        self.assertEqual(self.replies(), [])
+
+    def test_rework_writes_no_new_scenarios(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        for found in Path(self.env["HOME"]).glob(".local/state/dev-factory/*/1/scenarios.json"):
+            found.unlink()
+        self.triaged(("c1", "change"))
+        self.daily()
+        self.assertEqual(self.calls("scenarios"), [])
+
+    def test_a_skipped_run_promises_no_pass_that_would_be_refused(self):
+        self.commented(self.words("WHY?"), isDraft=False)
+        folder = self.repo / ".git/dev-factory"
+        with (folder / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        report = self.report()[1][-1]
+        self.assertNotIn("act on", self.section(report, "Next"))
+        self.assertIn("no longer a draft", self.section(report, "Review"))
 
     def conflicting(self, **request):
         """Build an issue, then move the base so that its pull request conflicts."""

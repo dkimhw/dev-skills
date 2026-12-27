@@ -256,12 +256,12 @@ class Factory(Rework):
             return "wait", reason
         return "build", "it is approved"
 
-    def draft_url(self, number):
+    def draft_url(self, number, tracker=None):
         """The pull request ralph opened for this issue, which the factory's own state learns of only when ralph returns."""
         folder = self.folder.parent / "dev-ralph" / str(number)
         try:
             saved = json.loads((folder / "state.json").read_text()) if (folder / "state.json").exists() else {}
-            return recover_draft(folder, self.tracker, saved)
+            return recover_draft(folder, tracker or self.tracker, saved)
         except (ValueError, AttributeError):
             return None  # the check of who owns the issue says so
 

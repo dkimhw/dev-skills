@@ -140,6 +140,12 @@ class Build(Ralph):
         if self.holds_spec and self.spec_changed():
             raise HandOver("The spec was changed after it was built, so nothing is pushed. Put the change in a new issue.")
 
+    def open_pull_request(self, pushed=False):
+        found = super().open_pull_request(pushed)
+        if self.holds_spec and not found:
+            raise Withdrawn("its pull request was closed")  # or publishing would open another
+        return found
+
     holds_spec = False  # set while a finished pull request is reworked: then the spec must still be what was built
 
     def spec_changed(self):
@@ -168,7 +174,7 @@ class Build(Ralph):
             self.state["spec_text"] = approved  # so that rework can tell whether it is still what was built
         self.as_built(tickets)
         self.tickets = tickets
-        if not self.write_scenarios():
+        if not self.holds_spec and not self.write_scenarios():
             (self.private / "scenarios.json").unlink(missing_ok=True)
 
     def sort_out(self, tickets):

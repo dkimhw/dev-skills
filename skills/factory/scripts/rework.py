@@ -110,8 +110,8 @@ class Rework:
         ralph = self.ralph()
         with ralph.alone():
             try:
-                ralph.prepare()
                 ralph.holds_spec = True
+                ralph.prepare()
                 why = self.taken_over(ralph, request)
             except HandOver as error:  # what was built is no longer what is approved
                 why = str(error).splitlines()[0]
@@ -168,11 +168,20 @@ class Rework:
                 if "triage" not in batch:
                     batch["triage"], batch["answered"] = self.triage(request, batch["comments"])
                     self.save()
-                self.change_code(ralph, batch)
+                while True:  # it ends, because each new round has fewer comments
+                    self.change_code(ralph, batch)
+                    count = len(batch["comments"])
+                    self.drop_withdrawn(ralph, request, batch)  # the builder takes long enough for one to be resolved
+                    if len(batch["comments"]) == count:
+                        break
             except HandOver:
                 self.state["rework"] = None  # nothing was pushed, so the next pass starts over with all there is to read
                 self.save()
                 raise
+            if not batch["comments"]:
+                self.state["rework"] = None
+                self.save()
+                return 0
             broken = self.publish_rework(ralph, batch)
             if why := self.lost(ralph, request):  # triage and the builder take long enough for the user to step in
                 self.held[request["url"]] = why
@@ -187,9 +196,8 @@ class Rework:
     def lost(self, ralph, request):
         """Why nothing may be said on the pull request any more, asked of GitHub now, or None."""
         self.issue = self.tracker.fetch(self.number)
-        rows = json.loads(self.gh("pr", "list", "--state", "open", "--limit", "1000", "--json", "number,isDraft,baseRefName"))
-        now = next((row for row in rows if row["number"] == request["number"]), None)
-        if not now:
+        now = json.loads(self.gh("pr", "view", request["url"], "--json", "state,isDraft,baseRefName"))
+        if now["state"] != "OPEN":
             return "it is no longer open"
         if why := self.no_rework({**request, **now}):
             return why
@@ -218,7 +226,12 @@ class Rework:
             ralph.set_aside(current["item"]["id"])
             ralph.close_current()
         if "before" in batch and ralph.head() != batch["before"]:  # not pushed: keep it aside, and do what is left anew
-            git("branch", "-f", f"ralph-unfinished/review-{self.number}-{batch['number']}", "HEAD", cwd=ralph.work)
+            branch = stem = f"ralph-unfinished/review-{self.number}-{batch['number']}"
+            count = 1
+            while git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=ralph.work, check=False):
+                count += 1
+                branch = f"{stem}-{count}"
+            git("branch", branch, "HEAD", cwd=ralph.work)
             git("reset", "-q", "--hard", batch["before"], cwd=ralph.work)
         for key in ("settled", "after", "before"):
             batch.pop(key, None)
