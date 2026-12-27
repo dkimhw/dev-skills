@@ -23,6 +23,7 @@ RUN_MARK = "<!-- dev-factory:run {} -->"
 SECTIONS = ("Review", "Answer", "Next", "Rest")
 MAX_REPORT = 60000
 UNREAD = "Could not be read."
+UNCOVERED = r"came after|did not cover|were not tried|without those reviews"  # how a description says what was not checked
 RALPH_STOPPED = "Ralph stopped on this ticket."  # how ralph starts its hand-over comment
 
 
@@ -38,17 +39,10 @@ class Daily:
     def run(self):
         """Exit codes are the factory's. Whatever happens, the run is reported."""
         if self.factory.args.scheduled:
-            # So that the hours are the base branch's as it is now. A failure shows up again in the run, which reports it.
-            git("fetch", "--quiet", "origin", cwd=self.factory.root, check=False, timeout=self.factory.remote_timeout)
-            try:
-                found = agenda.settings(self.factory.root, self.base())
-            except Stop:
-                found = agenda.TIMES  # the run itself says what is wrong
-            today = agenda.now()
-            self.hours = agenda.at(found["stop_new"], today), agenda.at(found["stop"], today)
-            self.said_hours = found["stop_new"], found["stop"]
-            if today >= self.hours[1]:
-                say(f"It is past {found['stop']}, so tonight's run is left out")
+            self.today = agenda.now()
+            self.read_hours()  # as last fetched; the run reads them again once it holds the repo and has fetched
+            if self.today >= self.hours[1]:
+                say(f"It is past {self.said_hours[1]}, so tonight's run is left out")
                 return 0
             self.missed = Schedule(self.factory, self.base).tonight()
         identity = f"{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**9:09}-{os.getpid()}"
@@ -62,7 +56,8 @@ class Daily:
                 self.take_over_unfinished()
                 # So that a run that is killed is still reported, by the next one.
                 self.save(f"{identity}.unfinished", RUN_MARK.format(identity) + "\n**Failed:** it was killed before it could report.\n"
-                          + (f"\n{self.missed}\n" if self.missed else ""))
+                          + (f"\n{self.missed}\n" if self.missed else "")
+                          + "".join(f"\n## {name}\n\nCould not be read: the run was killed before it got to this.\n" for name in SECTIONS))
                 try:
                     with self.alarm():
                         outcome, why = self.work()
@@ -79,6 +74,14 @@ class Daily:
         if held and outcome == "Finished" and needs is not None:
             return 2 if needs else 0
         return 1
+
+    def read_hours(self):
+        try:
+            found = agenda.settings(self.factory.root, self.base())
+        except Stop:
+            found = agenda.TIMES  # the run itself says what is wrong
+        self.hours = agenda.at(found["stop_new"], self.today), agenda.at(found["stop"], self.today)
+        self.said_hours = found["stop_new"], found["stop"]
 
     @contextlib.contextmanager
     def alarm(self):
@@ -129,15 +132,22 @@ class Daily:
             return "Failed", "there is no GitHub repository to work from"
         git("worktree", "prune", cwd=factory.root)
         git("fetch", "--quiet", "origin", cwd=factory.root, timeout=factory.remote_timeout)
+        if self.hours:
+            self.read_hours()
+            if late := self.too_late():
+                return late
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
         agenda.settings(factory.root, self.base())  # a bad setting fails the run before it does anything
         self.last = None  # why the last thing that failed did
         self.failed = set()  # pull requests whose comments could not be acted on this time
-        if outcome := self.answer_comments() or self.merge_conflicts():
-            return outcome
+        self.merged = set()  # once each: GitHub can take a while to see that a conflict is gone
+        self.passes = 0
         taken, changed = set(), True
         while True:
-            if changed:  # the queue and what there is room for are read again after each issue
+            before = self.passes
+            if outcome := self.answer_comments() or self.merge_conflicts():
+                return outcome
+            if changed or self.passes != before:  # the queue and what there is room for are read again after each issue
                 queue, factory.room = self.queue(), self.room()
             if (number := next((n for n in queue if n not in taken), None)) is None:
                 return "Finished", ""
@@ -216,8 +226,11 @@ class Daily:
         """Before anything new. Returns how the run ends if it ends here."""
         factory = self.factory
         for number, request, comments in self.commented():
+            if request["url"] in factory.held or request["url"] in self.failed:
+                continue
             if late := self.too_late():
                 return late
+            self.passes += 1
             factory.stopped = None
             if factory.work_on(number, (request, comments)) != 1:
                 self.last = None
@@ -230,10 +243,12 @@ class Daily:
     def merge_conflicts(self):
         """After the comments, whatever room there is. Returns how the run ends if it ends here."""
         for number, request in self.conflicting():  # asked again, since a comment pass may have merged one
-            if request["url"] in self.factory.held or request["url"] in self.failed:
+            if request["url"] in self.factory.held or request["url"] in self.failed | self.merged:
                 continue
             if late := self.too_late():
                 return late
+            self.merged.add(request["url"])
+            self.passes += 1
             self.factory.stopped = None
             if self.factory.work_on(number, (request, [])) != 1:
                 self.last = None
@@ -249,8 +264,7 @@ class Daily:
         return remote if git("rev-parse", "--verify", "-q", remote, cwd=self.factory.root, check=False) else name
 
     def open_issues(self):
-        return json.loads(self.tracker().gh("issue", "list", "--state", "open", "--limit", "1000", "--json",
-                                            "number,body,labels,createdAt,blockedBy,parent"))
+        return self.every(1000, "issue", "list", "--state", "open", "--json", "number,body,labels,createdAt,blockedBy,parent")
 
     def queue(self):
         """What an earlier run left unfinished, in the order it was left, and then the rest in order."""
@@ -270,7 +284,7 @@ class Daily:
             factory.load(str(number))
             if factory.state.get("building") and factory.state.get("url") not in urls \
                     and factory.name(AGENT) in labels and factory.name(HUMAN) not in labels \
-                    and not self.elsewhere(str(number)):
+                    and not self.deferred(str(number), urls):
                 building.append(number)
             draft = factory.state.get("draft")
             # A draft whose labels GitHub did not take waits all the same.
@@ -297,11 +311,32 @@ class Daily:
                 raise
         return None
 
+    def deferred(self, number, urls):
+        """Whether an unfinished build holds no place of its own: its pull request is counted, or it is not to be resumed now."""
+        factory = self.factory
+        if self.elsewhere(number):
+            return True
+        try:
+            factory.look(number)
+            return factory.draft_url(number) in urls or bool(factory.unadopted())
+        except (Missing, *self.trouble) as error:
+            if outage(error):
+                raise
+            return False
+
+    def every(self, limit, *args):
+        """All that `gh` lists, however many there are."""
+        while True:
+            rows = json.loads(self.tracker().gh(*args, "--limit", str(limit)))
+            if len(rows) < limit:
+                return rows
+            limit *= 2
+
     def requests(self):
         """The factory's own open pull requests, oldest first."""
         tracker = self.tracker()
-        found = json.loads(tracker.gh("pr", "list", "--state", "open", "--author", "@me", "--limit", "200", "--json",
-                                      "number,title,url,body,author,additions,deletions,isDraft,baseRefName,mergeable"))
+        found = self.every(200, "pr", "list", "--state", "open", "--author", "@me", "--json",
+                           "number,title,url,body,author,additions,deletions,isDraft,baseRefName,mergeable,headRefOid")
         return [request for request in sorted(found, key=lambda r: r["number"])
                 if PR_MARK in request["body"] and login(request["author"]) == tracker.approver]
 
@@ -373,7 +408,21 @@ class Daily:
             check = re.search(r"^## Needs you\n+(.*?)(?=^## |<!-- ralph:end|\Z)", body, re.M | re.S)
             if check and check[1].strip() != "Nothing.":
                 lines += [f"  {line}" for line in check[1].strip().splitlines()]
+            lines += [f"  Not covered: {line.lstrip('- ')}" for line in body.splitlines() if re.search(UNCOVERED, line)]
+            if self.moved(request, closed):
+                lines.append("  It has commits pushed since the factory last wrote its description, so that says nothing about them")
         return lines, covered
+
+    def moved(self, request, closed):
+        """Whether the head is no longer the one the factory finished."""
+        for number in closed:
+            path = self.factory.folder.parent / "dev-ralph" / str(number) / "state.json"
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                saved = json.loads(path.read_text())
+                if saved.get("pull_request") == request["url"]:
+                    head = saved.get("finish", {}).get("head")
+                    return bool(head and request.get("headRefOid") and request["headRefOid"] != head)
+        return False
 
     def coming(self):
         """What the next run would take, in order, if nothing is reviewed in between, and those numbers.
@@ -419,8 +468,7 @@ class Daily:
         """Drafts waiting for approval and issues handed over. Returns their numbers too."""
         factory, numbers, lines = self.factory, set(), []
         for label in (APPROVAL, HUMAN):
-            rows = json.loads(self.tracker().gh("issue", "list", "--state", "open", "--label", factory.name(label),
-                                                "--limit", "500", "--json", "number"))
+            rows = self.every(500, "issue", "list", "--state", "open", "--label", factory.name(label), "--json", "number")
             for number in sorted({row["number"] for row in rows} - numbers):
                 try:
                     factory.look(number)

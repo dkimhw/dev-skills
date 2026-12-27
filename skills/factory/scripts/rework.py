@@ -97,6 +97,7 @@ class Rework:
         with ralph.alone():
             try:
                 ralph.prepare()
+                ralph.holds_spec = True
                 why = self.taken_over(ralph, request)
             except HandOver as error:  # what was built is no longer what is approved
                 why = str(error).splitlines()[0]
@@ -138,6 +139,12 @@ class Rework:
             if not ralph:
                 return 0
             batch = self.state.get("rework")
+            if batch and batch["url"] == request["url"] and "settled" not in batch:
+                self.drop_withdrawn(ralph, request, batch)
+                if not batch["comments"]:
+                    self.state["rework"] = None
+                    self.save()
+                    return 0
             if not batch or batch["url"] != request["url"]:
                 batch = {"url": request["url"], "number": self.state.get("batches", 0) + 1, "comments": comments}
             self.state["rework"] = batch
@@ -153,11 +160,44 @@ class Rework:
                 self.save()
                 raise
             broken = self.publish_rework(ralph, batch)
+            if why := self.lost(ralph, request):  # triage and the builder take long enough for the user to step in
+                self.held[request["url"]] = why
+                say(f"  Not answered: {why}")
+                return 0
             self.reply(request, batch)
         self.close_batch(request, batch)
         if broken:
             raise HandOver(f"The review comments on {request['url']} were acted on, pushed and answered, but CI is {broken}.")
         return 2 if self.state["asked"] else 0
+
+    def lost(self, ralph, request):
+        """Why nothing may be said on the pull request any more, asked of GitHub now, or None."""
+        self.issue = self.tracker.fetch(self.number)
+        rows = json.loads(self.gh("pr", "list", "--state", "open", "--limit", "1000", "--json", "number,isDraft,baseRefName"))
+        now = next((row for row in rows if row["number"] == request["number"]), None)
+        if not now:
+            return "it is no longer open"
+        if why := self.no_rework({**request, **now}):
+            return why
+        if ralph.spec_changed():
+            return "the spec was changed after it was built; put the change in a new issue"
+        ralph.fetch(ralph.branch, check=True)
+        if git("merge-base", "--is-ancestor", f"origin/{ralph.branch}", "HEAD", cwd=ralph.work, check=False) is None:
+            return "it has commits that the factory did not make"
+        return None
+
+    def drop_withdrawn(self, ralph, request, batch):
+        """Comments resolved, deleted or no longer trusted since an interrupted pass read them are not acted on."""
+        there = {c["id"] for c in said(self.tracker, request["number"])[0]}
+        kept = [c for c in batch["comments"] if c["id"] in there]
+        if len(kept) == len(batch["comments"]):
+            return
+        batch["comments"] = kept
+        current = ralph.state["current"]
+        if current and current["item"]["title"] == self.fix_title(batch):  # it was working from all of them
+            ralph.set_aside(current["item"]["id"])
+            ralph.close_current()
+        self.save()
 
     def close_batch(self, request, batch):
         new = [{"url": request["url"], "id": c["id"], "question": batch["triage"][c["id"]]["reply"]}
@@ -172,8 +212,7 @@ class Rework:
         """Why this is no longer the factory's to change, or None. Ralph's own unpushed commits do not count."""
         if request["baseRefName"] != ralph.base.removeprefix("origin/"):
             return f"it goes into {request['baseRefName']}, so it is yours"
-        if not ralph.fetch(ralph.branch):
-            return "its branch could not be fetched"
+        ralph.fetch(ralph.branch, check=True)  # a failure here is trouble, not someone taking over
         if git("merge-base", "--is-ancestor", f"origin/{ralph.branch}", "HEAD", cwd=ralph.work, check=False) is None or ralph.commits()[1]:
             return "it has commits that the factory did not make"
         if ralph.state.get("spec_text") not in (None, fingerprint(ralph.spec)):

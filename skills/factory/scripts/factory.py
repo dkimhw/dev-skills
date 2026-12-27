@@ -32,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
-from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
+from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from daily import Daily  # noqa: E402
 from schedule import Schedule  # noqa: E402
 from rework import Rework  # noqa: E402
@@ -251,15 +251,33 @@ class Factory(Rework):
         since = self.approved(AGENT)
         if self.state.get("done") == since:
             return "wait", f"it is built: {self.state['url']}"
-        if reason := self.held_back() or self.no_room(since):
+        if reason := self.held_back() or self.unadopted() or self.no_room(since):
             return "wait", reason
         return "build", "it is approved"
+
+    def draft_url(self, number):
+        """The pull request ralph opened for this issue, which the factory's own state learns of only when ralph returns."""
+        folder = self.folder.parent / "dev-ralph" / str(number)
+        try:
+            saved = json.loads((folder / "state.json").read_text()) if (folder / "state.json").exists() else {}
+            return recover_draft(folder, self.tracker, saved)
+        except (ValueError, AttributeError):
+            return None  # the check of who owns the issue says so
+
+    def unadopted(self):
+        """Why the daily run does not resume this build, or None: its open draft does not carry the factory's mark."""
+        if self.args.command != "daily" or not (url := self.draft_url(self.number)):
+            return None
+        rows = json.loads(self.gh("pr", "list", "--state", "open", "--limit", "1000", "--json", "url,body"))
+        if any(row["url"] == url and PR_MARK not in row["body"] for row in rows):
+            return f"its draft {url} does not carry the factory's mark, so the daily run does not resume it"
+        return None
 
     def no_room(self, since):
         """Why the caps keep an approved issue from being built now, or None."""
         if not self.room:
             return None
-        if reason := self.room.build_held(int(self.number), self.state.get("url")):
+        if reason := self.room.build_held(int(self.number), self.state.get("url") or self.draft_url(self.number)):
             return reason
         return self.room.draft_held(int(self.number)) if self.to_split(since) else None
 
@@ -467,7 +485,8 @@ class Factory(Rework):
         except TROUBLE as error:
             retry = self.args.command in UNATTENDED and outage(error)
             return self.pause(str(error) or type(error).__name__, retry)
-        if code != 1 and self.state.get("paused"):
+        waited = self.args.command == "daily" and self.step == "wait"  # which says nothing about an earlier failure
+        if code != 1 and not waited and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code

@@ -134,6 +134,18 @@ class Build(Ralph):
         tickets = self.tracker.tickets()
         self.reserve_tickets(tickets)
         self.as_built(tickets)
+        if self.holds_spec and self.spec_changed():
+            raise HandOver("The spec was changed after it was built, so nothing is pushed. Put the change in a new issue.")
+
+    holds_spec = False  # set while a finished pull request is reworked: then the spec must still be what was built
+
+    def spec_changed(self):
+        if self.tracker.single:
+            now = self.tracker.around()
+        else:
+            spec = self.tracker.spec()
+            now = f"# {spec['title']}\n\n{spec['body']}"
+        return self.state.get("spec_text") not in (None, hashlib.sha256(now.encode()).hexdigest())
 
     def as_built(self, tickets):
         for ticket in tickets:

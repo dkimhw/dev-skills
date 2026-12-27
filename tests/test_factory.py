@@ -719,6 +719,30 @@ class Daily(Factory):
         self.assertIn("is not this run's draft", self.section(report, "Rest"))
         self.assertEqual(self.section(report, "Next").strip(), "Nothing.")
 
+    def draft_recorded(self, number, url):
+        folder = self.repo / f".git/dev-ralph/{number}"
+        folder.mkdir(parents=True)
+        (folder / "draft.json").write_text(json.dumps({"url": url}))
+
+    def old_draft(self, body):
+        return {"number": 5, "head": "old", "url": "https://github.com/me/r/pull/5", "body": body, "isDraft": True, "baseRefName": "main"}
+
+    def test_an_unmarked_draft_is_not_resumed(self):
+        self.issues({"1": self.labelled()}, prs=[self.old_draft("made before marks")])
+        self.draft_recorded("1", "https://github.com/me/r/pull/5")
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+        self.assertIn("does not carry the factory's mark", self.section(self.report()[1][-1], "Rest"))
+
+    def test_an_interrupted_build_with_its_draft_open_counts_once(self):
+        self.config(commit=True, daily={"review_cap": 2})
+        self.issues({"3": self.labelled(), "5": {**self.labelled(), "blockers": [9]}, "9": {"title": "Blocker"}},
+                    prs=[self.old_draft("<!-- dev-factory:pr -->")])
+        self.noted("5", building=True)
+        self.draft_recorded("5", "https://github.com/me/r/pull/5")
+        self.daily()
+        self.assertEqual(len(self.calls("preflight")), 1)
+
     def test_caps_come_from_the_base_branch_and_default_to_three(self):
         self.config(daily={"review_cap": 0})  # not committed
         self.issues({n: self.labelled(title=f"Sum {n}") for n in ("1", "3", "4", "6")})
@@ -909,6 +933,84 @@ class Daily(Factory):
                 self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
             self.doCleanups()
             self.setUp()
+
+    def meanwhile(self, change):
+        """What an agent's step writes, so that GitHub has changed by the time the agent is done."""
+        github = self.github
+        change(github)
+        return {str(self.fake / "github.json"): json.dumps(github)}
+
+    def test_nothing_is_said_once_the_user_stepped_in_during_triage(self):
+        changes = {"is no longer a draft": lambda g: g["prs"][0].update(isDraft=False),
+                   "ready-for-agent": lambda g: g["issues"]["1"]["labels"].remove(AGENT_LABEL)}
+        for why, change in changes.items():
+            with self.subTest(why):
+                self.commented(self.words("WHY?"))
+                answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
+                self.plan(triage=[{"answer": {"comments": answer, "answered": []}, "write": self.meanwhile(change)}])
+                self.daily()
+                self.assertEqual(self.replies(), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_spec_changed_while_its_tickets_are_reworked_is_not_pushed(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Only", "parent": 1}})
+        self.daily()
+        github = self.github
+        github["prs"][0].update(comments=[self.words("ROUND THE SUMS")], reviews=[], threads=[])
+        (self.fake / "github.json").write_text(json.dumps(github))
+        edit = self.meanwhile(lambda g: g["issues"]["1"].update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x", **edit}}])
+        before = self.git("rev-parse", github["prs"][0]["head"], cwd=self.tmp / "origin")
+        self.daily(code=2)
+        self.assertEqual(self.git("rev-parse", github["prs"][0]["head"], cwd=self.tmp / "origin"), before)
+        self.assertEqual(self.replies(), [])
+
+    def test_a_comment_withdrawn_after_an_interruption_is_not_acted_on(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"do": "crash", "error": "HTTP 502"}])
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["comments"] = []
+        (self.fake / "github.json").write_text(json.dumps(github))
+        before = self.pushed()
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual(self.pushed(), before)
+
+    def test_a_comment_that_arrives_during_a_build_is_answered_before_the_next_issue(self):
+        self.issues({"1": self.labelled()})
+        self.daily()
+        self.issues({**self.github["issues"], "3": self.labelled(title="Second", created="2025-01"),
+                     "4": self.labelled(title="Third", created="2025-02")}, prs=self.github["prs"])
+        arrives = self.meanwhile(lambda g: g["prs"][0].update(comments=[self.words("WHY?")], reviews=[], threads=[]))
+        answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
+        self.plan(build=[{"write": {"three.py": "x", **arrives}}, {"write": {"four.py": "x"}}], triage=[{"answer": {"comments": answer, "answered": []}}])
+        output = self.daily()
+        self.assertLess(output.index("Rework: 1 comment"), output.index("#4 Third"))
+
+    def test_rework_that_fails_twice_is_handed_over_though_the_issue_is_built(self):
+        self.commented(self.words("WHY?"))
+        self.plan(triage=[{"do": "crash", "error": "no such model"}] * 4)
+        self.daily()
+        self.plan(triage=[{"do": "crash", "error": "no such model"}] * 4)
+        self.daily(code=2)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_review_says_what_was_not_covered_and_when_the_head_has_moved(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"))
+        self.daily()
+        review = self.section(self.report()[1][-1], "Review")
+        self.assertIn("Not covered: Commits for review comments came after", review)
+        github = self.github
+        github["prs"][0]["headRefOid"] = "0" * 40
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+        self.daily()
+        self.assertIn("commits pushed since", self.section(self.report()[1][-1], "Review"))
 
     def conflicting(self, **request):
         """Build an issue, then move the base so that its pull request conflicts."""
@@ -1230,6 +1332,8 @@ class Daily(Factory):
         comments = self.report()[1]
         self.assertEqual(len(comments), 2)
         self.assertIn("killed before it could report", comments[0])
+        for name in ("Review", "Answer", "Next", "Rest"):
+            self.assertIn("Could not be read", self.section(comments[0], name))
 
     def test_one_issue_needing_a_person_does_not_stop_the_others(self):
         self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
