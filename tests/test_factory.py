@@ -1303,6 +1303,21 @@ class Bugs(Factory):
 
 
 class Watch(Factory):
+    def test_worker_ownership_conflict_backs_off_without_blocking_others(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
+                     "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})
+        self.factory("1", code=2)
+        merged = self.squash_partial(self.folder())
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1, "state": "CLOSED", "merged_prs": [merged]},
+                     "3": {"title": "Second", "parent": 1}, "4": self.labelled(SPEC)})
+        (self.folder() / "unfinished.txt").write_text("leave this alone")
+        self.start_watch("1", "4", "--interval", "120")
+        self.until(lambda: "retry in 120s" in self.output.read_text() or self.output.read_text().count("Review unfinished work") > 1)
+        self.assertIn("#1 stopped, retry in 120s", self.output.read_text())
+        self.until(lambda: APPROVAL in self.github["issues"]["4"]["labels"])
+        self.assertEqual(self.output.read_text().count("Review unfinished work"), 1)
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
     def test_child_worktree_appearing_after_dispatch_stops_before_builder(self):
         self.issues({"306": self.labelled(), "312": self.labelled(parent=306)})
         self.plan(scenarios=[{"do": "hang", "seconds": 2}])

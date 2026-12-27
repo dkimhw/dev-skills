@@ -1117,6 +1117,18 @@ class MovingBase(Ralph):
         self.git("push", "-q", "origin", "HEAD:main" if push else "HEAD:refs/heads/later", cwd=clone)
         return self.git("rev-parse", "HEAD", cwd=clone)
 
+    def test_continuation_does_not_report_previous_branch_merges(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "labels": ["ready-for-human"]}})
+        self.built_then_moved({"other.py": "other"})
+        self.ralph(code=2)
+        self.assertIn("Merged in `main`", self.github["pr"]["body"])
+        self.git("merge", "--ff-only", "origin/main")
+        merged = self.squash_partial(self.work)
+        self.issues({"2": {"title": "First", "state": "CLOSED", "merged_prs": [merged]}, "3": {"title": "Second"}})
+        self.ralph()
+        self.assertNotIn("Merged in `main`", self.github["pr"]["body"])
+        self.assertNotIn("Except for merges", self.github["pr"]["body"])
+
     def built_then_moved(self, files, first=None, **later):
         """The ticket is built and then main moves, before the rest of the run."""
         self.plan([{"write": first or {"shared.py": "ours\n"}}])

@@ -399,7 +399,8 @@ class Factory:
             say(f"  Stopped: {error}")
             if self.state.get("comment"):
                 self.progress(f"stopped. {plain(str(error))} Review the branch before continuing.")
-            return 2
+            # A worker-only conflict may still look ready to the scheduler. Back off this issue.
+            return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
             if self.state.get("comment"):

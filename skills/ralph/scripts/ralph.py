@@ -414,6 +414,7 @@ class Ralph:
         git("checkout", "--no-overwrite-ignore", "--no-track", "-b", branch, self.base, cwd=self.work)
         self.branch = branch
         self.state["after_pr"] = merged["number"]
+        self.state.pop("merges", None)
         self.state["finish"] = {}
         self.save()
         say(f"{own} was merged. Continuing on {branch} from {self.base}")
