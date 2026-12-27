@@ -52,6 +52,7 @@ To stop it, interrupt it; running the same command again continues without repea
 | A ticket fails 3 attempts, needs a decision, or has a disputed blocker | The ticket gets `ready-for-human` and a comment, its unfinished work goes to a local `ralph-unfinished/` branch, and the next unblocked ticket starts |
 | An agent is silent for 10 minutes, or an attempt with its checks and reviews takes 60 | The attempt ends and counts |
 | It has used twice as many builder runs as there were tickets, or 3 if that is more | The run stops. Running it again continues |
+| The builder's plan reaches its usage limit | It goes on with the other CLI, if the repo agreed to a second provider and `--builder` was not given. Cross-review by the exhausted provider is replaced by one from the provider that is left |
 | The CLI or a reviewer does not work | The run stops with the work kept, because the tickets are not to blame |
 | CI fails | Up to 2 rounds of fixes, then it is the user's |
 | The base branch has moved | It is merged in before the cross-review, and again if the pull request conflicts while waiting for CI. A builder resolves conflicts and checks that fail with it. If that does not work, the branch stays as it was, and the pull request says that it conflicts |

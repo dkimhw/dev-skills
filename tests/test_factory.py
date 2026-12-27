@@ -438,6 +438,24 @@ if role in DEFAULTS:"""))
         self.assertIn("#306 Add sums: build", self.factory(command="status"))
 
 
+class UsageLimit(Factory):
+    def test_drafting_building_and_acceptance_move_to_the_other_cli(self):
+        (self.fake / "out-claude").write_text("draft preflight scenarios build review cross accept notes")
+        unnamed = lambda: subprocess.run([sys.executable, str(SCRIPT), "run"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.issues({"1": self.labelled(SPEC)})
+        drafted = unnamed()
+        self.assertEqual(drafted.returncode, 2, drafted.stdout + drafted.stderr)
+        self.assertIn("# Draft 1", self.said())
+        self.add_label("1", AGENT_LABEL)
+        built = unnamed()
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
+        self.assertIn("claude reached its usage limit, so codex carried on", self.github["pr"]["body"])
+        for role in ("draft", "scenarios", "build", "review", "cross", "accept"):
+            self.assertEqual({c["cli"] for c in self.calls(role)}, {"codex"}, role)
+        self.never_approves()
+
+
 class Approved(Factory):
     def test_an_issue_without_tickets_becomes_a_pull_request_once(self):
         self.issues({"1": self.labelled(), "2": {"title": "Not labelled"}})
@@ -1530,13 +1548,13 @@ exec "{shutil.which('git')}" "$@"
 
     def test_provider_limit_during_branch_review_retries_before_publishing(self):
         self.issues({"1": self.labelled()})
-        self.plan(cross=[{"do": "crash"}] * 2 + [{}])
+        self.plan(cross=[{"do": "crash"}] * 4 + [{}])  # twice from each provider
         self.start_watch()
         self.until(lambda: "retry in 1s" in self.output.read_text() or "pr" in self.github)
         self.assertNotIn("pr", self.github)
         self.until(lambda: "it is built" in self.output.read_text())
         self.assertEqual(len(self.calls("build")), 1)
-        self.assertEqual(len(self.calls("cross")), 3)
+        self.assertEqual(len(self.calls("cross")), 5)
 
     def test_outage_checking_a_local_base_does_not_hand_over(self):
         self.git("branch", "local-base")

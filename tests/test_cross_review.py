@@ -116,6 +116,27 @@ class CrossReview(unittest.TestCase):
         return json.loads(result.stdout) if result.stdout else result.stderr
 
 
+class UsageLimit(CrossReview):
+    def test_another_model_of_the_authors_provider_reviews_instead(self):
+        self.answers("out of usage", "out of usage", answer())
+        report = self.diff()
+        self.assertEqual((report["kind"], report["results"][0]["model"]), ("cross-model", "claude-fable-5"))
+        self.assertIn("codex has reached its usage limit", report["why"])
+        self.assertIn("cross-provider review is off", " ".join(report["notes"]))
+
+    def test_a_fresh_reviewer_of_the_same_provider_if_no_other_model_is_named(self):
+        self.answers("out of usage", "out of usage", answer())
+        report = self.diff(author="codex", model="gpt-x")
+        self.assertEqual((report["kind"], report["results"][0]["provider"]), ("same-provider", "OpenAI"))
+        self.assertEqual([c["cli"] for c in self.calls()], ["claude", "claude", "codex"])
+
+    def test_other_failures_are_not_replaced(self):
+        self.answers("fail")
+        report = self.diff(code=3)
+        self.assertEqual(report["kind"], "cross-provider")
+        self.assertEqual({c["cli"] for c in self.calls()}, {"codex"})
+
+
 class Choosing(CrossReview):
     def test_each_cli_can_ask_the_other(self):
         report = self.diff()

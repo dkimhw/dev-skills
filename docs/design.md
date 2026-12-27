@@ -60,6 +60,8 @@ Reuses `docs/agents/issue-tracker.md`, `triage-labels.md` and `domain.md` from m
 - Cross-provider if a second provider is installed, logged in and consented to; otherwise cross-model. The report always names the model used.
 - Cross-provider uses the other CLI's default model. Cross-model uses the pair in `reviewers.md`.
 - Each finding ends as **fixed**, **rejected** with evidence, or **escalated**. You settle disputed blockers.
+- If the other provider has reached its usage limit, the author's own provider reviews: cross-model, or a fresh agent of the same provider if `reviewers.md` names no other model. The report calls that a same-provider review, because it may be the same model, so it is weaker than a cross-review.
+- `ralph` and `factory` move to the other CLI when the builder's plan is used up, only with the repo's consent to a second provider and never when `--builder` names one.
 - At most 3 rounds. Settled findings stay closed. A reviewer that fails is retried once, then reported as **not run**, never as "no findings".
 
 ## worktree

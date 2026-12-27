@@ -115,6 +115,15 @@ class Build(Ralph):
             if opened.is_relative_to(private) or private.is_relative_to(opened):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
+    def consult(self, prompt, schema, folder, good=lambda answer: True):
+        """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
+        try:
+            return ask(self.builder, self.model, prompt, schema, folder, good)
+        except RemoteError as error:
+            if not self.fall_back(str(error)):
+                raise
+            return self.consult(prompt, schema, folder, good)
+
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
         tickets = self.tracker.tickets()
@@ -211,6 +220,9 @@ class Build(Ralph):
                 raise
             if answer is None:
                 tried["attempts"] -= 1
+                if self.fall_back(self.problem):
+                    broken = 0
+                    continue
                 broken += 1
                 if broken == 2:
                     raise RemoteError(f"{self.builder} failed twice: {self.problem}. Its output is in {log}")
@@ -270,9 +282,11 @@ class Build(Ralph):
         prompt += cross_review.fenced("The test that was added", git("diff", "--cached", "--no-ext-diff", "--no-color", cwd=self.work))
         prompt += cross_review.fenced(f"The output of `{command}`", output) + cross_review.fenced("What its author says", why)
         with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
-            result = cross_review.review("confirm-bug", prompt, (self.builder, self.args.model or (
+            result = cross_review.review("confirm-bug", prompt, (self.builder, self.model or (
                 "opus" if self.builder == "claude" else None), "code-review", ""), "", cross_review.copy_tracked(self.work, tmp))
         if result["status"] != "reviewed":
+            if self.fall_back(result["reason"]):
+                return self.doubts(item, command, output, why)
             self.state["current"]["reproducing"]["attempts"] -= 1  # not the bug's fault
             raise RemoteError(f"the bug could not be confirmed: {result['reason']}. The work is kept")
         serious = [dict(f, id=f"{n}.") for n, f in enumerate(result["findings"], 1) if f["severity"] != "minor"]
@@ -365,8 +379,8 @@ class Build(Ralph):
             return True
         say("Writing acceptance scenarios")
         with checkout(self.root, self.base) as copy:
-            answer, _ = ask(self.builder, self.args.model, (PROMPTS / "scenarios.md").read_text() +
-                            cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
+            answer, _ = self.consult((PROMPTS / "scenarios.md").read_text() +
+                                     cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))
@@ -393,15 +407,18 @@ class Build(Ralph):
             copy = Path(tmp, "repo")
             # With what git ignores, such as installed packages. Without .git, so it is no way back into the repo.
             shutil.copytree(self.work, copy, symlinks=True, ignore=lambda folder, names: [".git"] if Path(folder) == self.work else [])
-            for _attempt in range(2):
+            failures = 0
+            while True:
                 try:  # the log holds the scenarios, so it is kept with them
                     answer = self.ask_builder(prompt, self.private / "accept.log", TRIAL, complete, copy, [self.work])
                 except TimedOut as error:
                     raise Stop(f"the agent running them did not finish: {error}")
                 if answer:
                     break
-            else:
-                raise RemoteError(f"{self.builder} gave no usable answer: {self.problem}")
+                if not self.fall_back(self.problem):
+                    failures += 1
+                    if failures == 2:
+                        raise RemoteError(f"{self.builder} gave no usable answer: {self.problem}")
         known = {s["id"]: s for s in scenarios}
         return [{"id": r["id"], "behaviour": known[r["id"]]["behaviour"], "result": r["result"],
                  "evidence": r["evidence"] if r["result"] == "not_run" else ""} for r in sorted(
@@ -417,7 +434,7 @@ class Build(Ralph):
         finish["accepting"] = True
         while True:
             say("Trying the acceptance scenarios" + (" once more, after the review's fixes" if last else ""))
-            model = self.state["model"]
+            built_by = self.state["model"], self.state.get("author")
             try:
                 state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
             except Stop as error:
@@ -430,7 +447,7 @@ class Build(Ralph):
                 say(f"  Not run: {error}")
                 break
             finally:
-                self.state["model"] = model  # the one that built it, which decides who may review it
+                self.state["model"], self.state["author"] = built_by  # the one that built it, which decides who may review it
             failed = [r for r in state["results"] if r["result"] == "failed"]
             say(f"  {self.tally()}")
             self.save()

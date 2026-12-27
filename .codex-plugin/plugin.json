@@ -1,6 +1,6 @@
 {
   "name": "dev",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Software engineering skills that take work from idea to reviewed code, in Claude Code or Codex.",
   "author": { "name": "David Kim" },
   "repository": "https://github.com/dkimhw/dev-skills",
