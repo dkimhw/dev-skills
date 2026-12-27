@@ -16,7 +16,7 @@ import ralph  # noqa: E402  (first: it adds the folders the next two are in)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 from approval import Approved  # noqa: E402
-from ralph import HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
+from ralph import UNATTENDED, HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
 
 PROMPTS = SKILLS / "factory/prompts"
 ACCEPTANCE_ROUNDS = 2
@@ -93,6 +93,8 @@ def digest(ticket, comments=False):
     said = [c for c in ticket["comments"] if not c.startswith("Ralph stopped on this ticket.")] if comments else []
     return hashlib.sha256(json.dumps([ticket["title"], ticket["body"], said]).encode()).hexdigest()
 
+PR_MARK = "<!-- dev-factory:pr -->"  # on every pull request the factory opens
+
 
 class Build(Ralph):
     bug = False
@@ -123,6 +125,9 @@ class Build(Ralph):
             if not self.fall_back(str(error)):
                 raise
             return self.consult(prompt, schema, folder, good)
+
+    def opening(self, text):
+        return f"{PR_MARK}\n{text}"  # outside what is rewritten, so it stays
 
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
@@ -436,7 +441,7 @@ class Build(Ralph):
             try:
                 state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
             except Stop as error:
-                if self.args.command == "watch" and outage(error):
+                if self.args.command in UNATTENDED and outage(error):
                     raise  # Keep the draft unpublished until acceptance can run.
                 state["failures"] += 1
                 if state["failures"] == 1:  # perhaps a usage limit; the next pass goes on from here

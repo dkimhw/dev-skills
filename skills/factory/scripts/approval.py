@@ -16,6 +16,9 @@ from tracker import GitHub, TrackerError  # noqa: E402
 SPEC, APPROVAL, AGENT = "ready-for-spec", "needs-approval", "ready-for-agent"
 MARK = "<!-- dev:factory -->"  # in each of the factory's own comments, which are written with the user's login
 ORIGINAL = "<!-- dev:factory:original -->"  # what follows is the request the spec replaced
+WHOSE = """query($owner: String!, $name: String!) {
+  viewer { login } repository(owner: $owner, name: $name) { nameWithOwner owner { __typename login } } }"""
+
 QUERY = """query($owner: String!, $name: String!, $number: Int!, $before: String) {
   viewer { login }
   repository(owner: $owner, name: $name) { nameWithOwner owner { __typename login } issue(number: $number) {
@@ -75,18 +78,24 @@ class Approved(GitHub):
             if "Could not resolve to an Issue" in str(error):
                 raise Missing(f"there is no issue #{number} here; it may be a pull request")
             raise
-        repo, raw = answer["repository"], answer["repository"]["issue"]
-        # An organization cannot label anything itself, so there it is whoever runs the factory.
-        self.approver = repo["owner"]["login"] if repo["owner"]["__typename"] == "User" else answer["viewer"]["login"]
-        if answer["viewer"]["login"] != self.approver:  # or its own edits could not be told from someone else's
-            raise TrackerError(f"only {self.approver}, who owns this repo, can run the factory in it")
-        self.repo = repo["nameWithOwner"]
+        raw = answer["repository"]["issue"]
+        self.identify(answer)
         page = raw["comments"]
         while page["pageInfo"]["hasPreviousPage"]:  # all of them, because an old one may hold a decision
             page = self.query(number, page["pageInfo"]["startCursor"])["repository"]["issue"]["comments"]
             raw["comments"]["nodes"] = page["nodes"] + raw["comments"]["nodes"]
         raw["labels"] = [self.known(label["name"]) for label in raw["labels"]["nodes"]]
         return raw
+
+    def identify(self, answer=None):
+        """Which repository this is and whose word counts in it. Asks, unless an issue's answer already says."""
+        answer = answer or json.loads(self.gh("api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", f"query={WHOSE}"))["data"]
+        repo = answer["repository"]
+        # An organization cannot label anything itself, so there it is whoever runs the factory.
+        self.approver = repo["owner"]["login"] if repo["owner"]["__typename"] == "User" else answer["viewer"]["login"]
+        if answer["viewer"]["login"] != self.approver:  # or its own edits could not be told from someone else's
+            raise TrackerError(f"only {self.approver}, who owns this repo, can run the factory in it")
+        self.repo = repo["nameWithOwner"]
 
     def approved_at(self, raw):
         events = [e for e in raw["timelineItems"]["nodes"] if e["__typename"] == "LabeledEvent"

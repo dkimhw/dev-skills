@@ -55,6 +55,18 @@ With room to start work, Factory polls GitHub every 60 seconds (`--interval` set
 
 When a provider reaches its usage limit, a run goes on with the other one, as `ralph` does. For temporary network or service failures, or when no provider has usage left, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
 
+## The daily run
+
+```sh
+python3 <this skill's folder>/scripts/factory.py daily run
+```
+
+One unattended pass over every labelled issue, one at a time. Nothing schedules it yet. Start it only when the user asks, as with `run`.
+
+It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
+
+A pull request counts as the factory's only if it opened it since this was added. It takes the same `--builder`, `--model` and `--base` as `run`.
+
 ## What it does with an approved issue
 
 - **With tickets**: all of them are built, into one pull request.

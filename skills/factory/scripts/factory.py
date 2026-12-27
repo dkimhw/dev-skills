@@ -4,6 +4,7 @@
   run     make one pass over the labelled issues, or over the ones named
   watch   keep polling GitHub until interrupted
   status  show what a pass would do, and change nothing
+  daily   `daily run` makes one unattended pass and reports it on the repo's report issue
 
 `ready-for-spec` gets a spec and tickets drafted, which then wait for approval. `ready-for-agent` gets
 built. Only a person adds those two labels. Exit codes: 0 nothing needs a person, 2 something does,
@@ -30,7 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
-from ralph import HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
+from daily import Daily  # noqa: E402
+from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -66,6 +68,8 @@ class Factory:
         self.names = label_names(self.root)
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
+        self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
+        self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
 
     # --- what is known about an issue ----------------------------------------------
 
@@ -343,6 +347,7 @@ class Factory:
                 return 2
             say(f"#{number} {plain(self.issue['title'])}")
             step, why = self.next_step()
+            self.step = step
             say(f"  {step.capitalize()}: {why}")
             code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
                     "build": self.build}[step]()
@@ -356,7 +361,7 @@ class Factory:
                            f"`{self.name(HUMAN)}`.")
             return 2
         except TROUBLE as error:
-            retry = self.args.command == "watch" and outage(error)
+            retry = self.args.command in UNATTENDED and outage(error)
             return self.pause(str(error) or type(error).__name__, retry)
         if code != 1 and self.state.get("paused"):
             self.state["paused"] = None
@@ -368,11 +373,13 @@ class Factory:
         say(f"  Stopped: {reason}")
         reason = public(reason)
         first = reason.splitlines()[0]
+        self.stopped = ("outage" if retry else "failed", first)
         if not retry and self.issue and (self.state.get("paused") or {}).get("reason") == first:
             self.state["paused"] = None
             try:
                 self.hand_over(f"The factory stopped twice on this issue for the same reason.\n\n{plain(reason)}\n\nThe work so far is kept. "
                                f"When that is settled, remove `{self.name(HUMAN)}`.")
+                self.stopped = ("handed over", first)
             except TrackerError as error:
                 say(f"  GitHub could not be told: {error}")
             return 1
@@ -388,8 +395,8 @@ class Factory:
         """Ralph for this issue, with the base branch, its config and a builder settled."""
         options = {**vars(self.args), "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
-        if self.args.command == "watch":
-            self.builder.remote_timeout = REMOTE_TIMEOUT
+        if self.remote_timeout:
+            self.builder.remote_timeout = self.remote_timeout
         self.builder.configure()
         return self.builder
 
@@ -486,7 +493,7 @@ class Factory:
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
                 say(f"  Not run, or in part: {missing[0]}")
-            if self.args.command == "watch":
+            if self.args.command in UNATTENDED:
                 for reason in missing:
                     if outage(RemoteError(reason)):
                         raise RemoteError(reason)
@@ -798,10 +805,14 @@ def size(draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "watch", "status"):
+    for name in ("run", "watch", "status", "daily"):
         p = commands.add_parser(name)
-        p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
-        p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
+        if name == "daily":
+            p.add_argument("action", choices=["run"])
+            p.set_defaults(issues=[], take_over=False)
+        else:
+            p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
+            p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
         if name == "watch":
             p.add_argument("--workers", type=int, choices=(1, 2), default=1, help="concurrent issues (default: 1)")
             p.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
@@ -822,7 +833,12 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         factory = Factory(args)
-        code = factory.show() if args.command == "status" else factory.run()
+        if args.command == "status":
+            code = factory.show()
+        elif args.command == "daily":
+            code = Daily(factory, TROUBLE, public).run()
+        else:
+            code = factory.run()
     except TROUBLE as error:
         sys.exit(f"factory: {error}")
     except KeyboardInterrupt:

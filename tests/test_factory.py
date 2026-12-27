@@ -1,5 +1,7 @@
 """Runs factory.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
+import fcntl
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -72,7 +74,12 @@ if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".joi
     (fake / "fail-once").unlink()
     sys.exit("HTTP 502")
 if verb == ["api", "graphql"]:
-    n = next(a for a in args if a.startswith("number=")).split("=")[1]
+    n = next((a for a in args if a.startswith("number=")), None)
+    if n is None:
+        print(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
+            "nameWithOwner": "me/r", "owner": {"__typename": db.get("owner", "User"), "login": "me"}}}}))
+        sys.exit()
+    n = n.split("=")[1]
     if (fake / "flaky").exists():
         log = (fake / "gh-log").read_text()
         if log.count('"graphql"') % 2 == 0:
@@ -99,12 +106,20 @@ elif args[:3] == ["api", "-X", "PATCH"]:
             if str(c["databaseId"]) == args[3].rsplit("/", 1)[1]:
                 c["body"] = sys.stdin.read()
 elif verb == ["issue", "list"]:
-    print(json.dumps([{"number": int(n)} for n, i in issues.items() if option("--label") in i.get("labels", []) and i.get("state", "OPEN") == "OPEN"][:int(option("--limit"))]))
+    found = [(n, i) for n, i in issues.items() if i.get("state", "OPEN") == "OPEN"
+             and ("--label" not in args or option("--label") in i.get("labels", []))
+             and ("--author" not in args or i.get("author", "me") == db.get("viewer", "me"))]
+    print(json.dumps([{"number": int(n), "title": i["title"], "body": i.get("body", "body"),
+                       "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))]))
+elif verb == ["issue", "view"]:
+    print(json.dumps({"comments": [{"body": c["body"]} for c in issues[args[2]].get("comments", [])]}))
 elif verb == ["issue", "create"]:
-    n = str(max(map(int, issues)) + 1)
-    issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "parent": int(option("--parent")), "created": now(),
+    n = str(max(map(int, issues), default=0) + 1)
+    issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "created": now(),
                  "blockers": [int(b) for b in option("--blocked-by").split(",")] if "--blocked-by" in args else []}
-    issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
+    if "--parent" in args:
+        issues[n]["parent"] = int(option("--parent"))
+        issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
     print(link(n)["url"])
 elif verb == ["issue", "edit"]:
     if (fake / "no-labels").exists():
@@ -124,9 +139,16 @@ elif verb == ["issue", "comment"]:
     if "# Draft " in issues[args[2]]["comments"][-1]["body"] and (fake / "after-draft").exists():
         (fake / "after-draft").unlink()
         (fake / "fail-once").write_text("api graphql")
+    if (fake / "lose-answer").exists():  # GitHub takes it, and the answer never arrives
+        (fake / "lose-answer").unlink()
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(db))
+        temporary.replace(path)
+        sys.exit("HTTP 502")
     print(f"{link(args[2])['url']}#issuecomment-{n}")
 elif verb == ["pr", "list"]:
-    print(json.dumps([p for p in db.get("prs", []) if p["head"] == option("--head")]))
+    print(json.dumps([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p}
+                      for p in db.get("prs", []) if "--head" not in args or p["head"] == option("--head")]))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -236,6 +258,172 @@ class UsageLimit(Factory):
         for role in ("draft", "scenarios", "build", "review", "cross", "accept"):
             self.assertEqual({c["cli"] for c in self.calls(role)}, {"codex"}, role)
         self.never_approves()
+
+
+class Daily(Factory):
+    def daily(self, code=0):
+        result = subprocess.run([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.never_approves()
+        return result.stdout + result.stderr
+
+    def report(self):
+        """The report issue's number and the comments on it."""
+        found = [(n, i) for n, i in self.github["issues"].items() if "<!-- dev-factory:report -->" in i.get("body", "")
+                 and i.get("state", "OPEN") == "OPEN"]
+        self.assertEqual(len(found), 1, found)
+        return found[0][0], [c["body"] for c in found[0][1].get("comments", [])]
+
+    def section(self, text, name):
+        return text.split(f"## {name}\n", 1)[1].split("\n## ", 1)[0]
+
+    def test_a_run_builds_and_leaves_one_report_each_time(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Later idea"}})
+        self.daily()
+        number, comments = self.report()
+        self.assertEqual(len(comments), 1)
+        self.assertIn("**Finished.**", comments[0].splitlines()[1])
+        review = self.section(comments[0], "Review")
+        self.assertIn("https://github.com/me/r/pull/70", review)
+        self.assertIn("15 changed lines", review)
+        self.assertIn("#1", review)
+        self.assertEqual(self.section(comments[0], "Answer").strip(), "Nothing.")
+        self.assertIn("1 with no label that asks for work", self.section(comments[0], "Rest"))
+        self.assertIn("<!-- dev-factory:pr -->", self.github["pr"]["body"])
+        self.assertEqual(self.github["issues"][number].get("labels", []), [])
+        self.daily()
+        self.assertEqual(self.report()[0], number)
+        self.assertEqual(len(self.report()[1]), 2)
+
+    def test_only_pull_requests_the_factory_created_are_listed(self):
+        self.issues({"1": {"title": "Later idea"}}, prs=[
+            {"number": 5, "head": "by-hand", "url": "https://github.com/me/r/pull/5", "body": "mine", "isDraft": True},
+            {"number": 6, "head": "forged", "url": "https://github.com/me/r/pull/6", "body": "<!-- dev-factory:pr -->",
+             "isDraft": True, "author": {"login": "stranger"}}])
+        self.daily()
+        self.assertEqual(self.section(self.report()[1][0], "Review").strip(), "Nothing.")
+
+    def test_what_waits_for_the_user_is_listed_once(self):
+        self.issues({"1": self.labelled(SPEC), "3": {"title": "Mine to do", "labels": [HUMAN]}})
+        question = {"question": "WHICH SUMS?", "recommendation": "ALL OF THEM"}
+        self.plan(draft=[{"answer": {"questions": [question]}}])
+        self.daily(code=2)
+        text = self.report()[1][0]
+        self.assertIn("a draft spec waits for your approval", self.section(text, "Answer"))
+        self.assertIn("WHICH SUMS? Recommended: ALL OF THEM", self.section(text, "Answer"))
+        self.assertNotIn("#3", self.section(text, "Answer"))
+        self.assertIn("#3: labelled `ready-for-human`", self.section(text, "Rest"))
+        self.assertNotIn("#1", self.section(text, "Rest"))
+
+    def test_an_approved_draft_no_longer_waits_for_approval(self):
+        self.issues({"1": self.labelled(SPEC), "9": {"title": "Blocker"}})
+        self.daily(code=2)
+        self.change("1", lambda issue, _: issue.update(blockers=[9]))
+        self.add_label("1", AGENT_LABEL)
+        self.daily()
+        text = self.report()[1][1]
+        self.assertEqual(self.section(text, "Answer").strip(), "Nothing.")
+        self.assertIn("blocked by #", self.section(text, "Rest"))
+
+    def test_a_built_issue_is_under_review_and_nowhere_else(self):
+        self.issues({"1": self.labelled()})
+        self.daily()
+        built = self.github["pr"]
+        assert "## Needs you\n\nNothing." in built["body"], built["body"]
+        built["body"] = built["body"].replace("## Needs you\n\nNothing.", "## Needs you\n\n- TRY THE SCREENS")
+        later = {**built, "number": 90, "url": "https://github.com/me/r/pull/90", "body": "<!-- dev-factory:pr -->"}
+        (self.fake / "github.json").write_text(json.dumps({**self.github, "prs": [later, built]}))
+        self.daily()
+        text = self.report()[1][1]
+        review = self.section(text, "Review")
+        self.assertIn("TRY THE SCREENS", review)
+        self.assertLess(review.index("pull/70"), review.index("pull/90"))
+        self.assertEqual(self.section(text, "Rest").strip(), "Nothing.")
+
+    def test_a_run_that_was_killed_is_reported_by_the_next(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "hang"}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        end = time.monotonic() + 60
+        while not self.calls("build") and time.monotonic() < end:
+            time.sleep(0.05)
+        os.killpg(running.pid, signal.SIGKILL)
+        running.wait(20)
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")])
+        self.drop_label("1", AGENT_LABEL)
+        for _ in range(100):  # until what the killed run started lets go of the repo
+            with (self.repo / ".git/dev-factory/lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+        self.daily()
+        comments = self.report()[1]
+        self.assertEqual(len(comments), 2)
+        self.assertIn("killed before it could report", comments[0])
+
+    def test_one_issue_needing_a_person_does_not_stop_the_others(self):
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "WHICH SUMS"}}, {}])
+        self.daily(code=2)
+        text = self.report()[1][0]
+        self.assertIn("WHICH SUMS", self.section(text, "Answer"))
+        self.assertIn("pull/70", self.section(text, "Review"))
+
+    def test_a_held_repo_is_reported_and_left_alone(self):
+        self.issues({"1": self.labelled()})
+        folder = self.repo / ".git/dev-factory"
+        folder.mkdir()
+        with (folder / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        self.assertIn("**Stopped early:** another factory run or watch", self.report()[1][0])
+        self.assertEqual(self.calls("build"), [])
+
+    def test_no_usage_left_stops_the_run_early(self):
+        (self.fake / "out-codex").write_text("preflight scenarios build review cross accept notes")
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.daily(code=1)
+        self.assertIn("**Stopped early:**", self.report()[1][0])
+        self.assertEqual([i for i, v in self.github["issues"].items() if HUMAN in v.get("labels", [])], [])
+
+    def test_the_same_trouble_on_two_issues_ends_the_run(self):
+        (self.fake / "refuse-pr").touch()
+        waiting = {"title": "Blocked", "labels": [AGENT_LABEL], "blockers": [9], "events": [["label", "2026-01-01T00:00:01Z", "me", AGENT_LABEL]]}
+        self.issues({"1": self.labelled(), "2": waiting, "3": self.labelled(title="Second"), "4": self.labelled(title="Third"),
+                     "9": {"title": "Blocker"}})
+        self.daily(code=1)
+        self.assertIn("**Failed:**", self.report()[1][0])
+        self.assertEqual(self.said("4"), "")
+
+    def test_a_report_that_cannot_be_posted_goes_out_with_the_next_run(self):
+        self.issues({"1": {"title": "Later idea"}})
+        (self.fake / "github-down").touch()
+        self.assertIn("saved", self.daily(code=1))
+        (self.fake / "github-down").unlink()
+        self.daily()
+        comments = self.report()[1]
+        self.assertEqual(len(comments), 2)
+        self.assertIn("**Failed:**", comments[0])
+        self.assertIn("**Finished.**", comments[1])
+
+    def test_a_report_whose_answer_was_lost_is_not_posted_twice(self):
+        self.issues({"1": {"title": "Later idea"}})
+        (self.fake / "lose-answer").touch()
+        self.daily(code=1)
+        self.daily()
+        self.assertEqual(len(self.report()[1]), 2)
+
+    def test_a_closed_report_issue_is_replaced(self):
+        self.issues({"1": {"title": "Later idea"}})
+        self.daily()
+        first = self.report()[0]
+        self.change(first, lambda issue, _: issue.update(state="CLOSED"))
+        self.daily()
+        self.assertNotEqual(self.report()[0], first)
 
 
 class Approved(Factory):

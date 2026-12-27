@@ -59,3 +59,15 @@ _Avoid_: Task, story
 
 **Holdout scenario**:
 An acceptance check written from an approved spec by a goldfish and withheld from the agent that builds it.
+
+### Scheduled work
+
+**Daily run**:
+One scheduled, unattended factory run that does as much eligible work as the review cap allows, then writes the morning report.
+
+**Review cap**:
+The most factory pull requests that may wait for review at once. At the cap, the daily run starts nothing that would add another.
+_Avoid_: Quota, limit (which means a provider's usage limit)
+
+**Morning report**:
+What the daily run leaves for the user: what to review, what to answer, what comes next and what is left over.
