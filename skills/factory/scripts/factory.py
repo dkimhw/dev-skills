@@ -4,6 +4,8 @@
   run     make one pass over the labelled issues, or over the ones named
   watch   keep polling GitHub until interrupted
   status  show what a pass would do, and change nothing
+  daily   `daily run` makes one unattended pass and reports it on the repo's report issue;
+          `daily on`, `off` and `status` schedule that for each night
 
 `ready-for-spec` gets a spec and tickets drafted, which then wait for approval. `ready-for-agent` gets
 built. Only a person adds those two labels. Exit codes: 0 nothing needs a person, 2 something does,
@@ -30,9 +32,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
-from build import PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
+from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
+from daily import Daily  # noqa: E402
+from schedule import Schedule  # noqa: E402
+from rework import Rework  # noqa: E402
 from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft  # noqa: E402
-from ralph import HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
+from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -58,7 +63,7 @@ def in_order(draft):
         for n, t in enumerate(draft["tickets"], 1))
 
 
-class Factory:
+class Factory(Rework):
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
@@ -68,6 +73,13 @@ class Factory:
         self.names = label_names(self.root)
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
+        self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
+        self.held = {}  # pull requests that rework was not allowed to touch, and why
+        self.busy = {}  # issues this process stopped on because someone else has them, and why
+        self.reading = False  # whether only a report is being written, which fetches nothing
+        self.blocked = False  # whether the issue just worked on is someone else's for now
+        self.room = None  # the daily run's caps, which `run` and `watch` do not have
+        self.stopped = self.step = None  # why the last issue stopped the pass, and what was to be done with it
 
     # --- what is known about an issue ----------------------------------------------
 
@@ -138,6 +150,7 @@ class Factory:
     def hand_over(self, text, *remove):
         """Kept until GitHub has it, so a failure is repeated on the next pass."""
         self.state["handover"] = {"text": text, "remove": list(remove)}
+        self.state["building"] = False  # it gives up its place under the review cap
         self.save()
         self.deliver()
 
@@ -164,6 +177,7 @@ class Factory:
                 self.check_ownership(claims)
             return step, why
         except Busy as error:
+            self.blocked = True
             return "wait", str(error)
 
     def refresh_ownership(self):
@@ -190,7 +204,7 @@ class Factory:
             else:
                 owner.reserve(numbers)
             if self.args.base:
-                ensure_claim_base(owner, read_only=self.args.command == "status", timeout=REMOTE_TIMEOUT)
+                ensure_claim_base(owner, read_only=self.args.command == "status" or self.reading, timeout=REMOTE_TIMEOUT)
             built = owner.check_worktrees(self.number)
             branch = owner.draft_branch(self.issue, saved.get("after_pr")) if own else None
             for raw in issues:
@@ -230,15 +244,55 @@ class Factory:
             return "wait", "the draft waits for your approval"
         if SPEC in labels and not draft:
             self.approved(SPEC)
+            if reason := self.room and self.room.draft_held(int(self.number)):
+                return "wait", reason
             return "draft", "a spec is asked for"
         if AGENT not in labels:
             return "wait", f"its spec is published; `{self.name(AGENT)}` builds it"
         since = self.approved(AGENT)
         if self.state.get("done") == since:
             return "wait", f"it is built: {self.state['url']}"
-        if reason := self.held_back():
+        if reason := self.held_back() or self.unadopted() or self.no_room(since):
             return "wait", reason
         return "build", "it is approved"
+
+    def draft_url(self, number, tracker=None):
+        """The pull request ralph opened for this issue, which the factory's own state learns of only when ralph returns."""
+        folder = self.folder.parent / "dev-ralph" / str(number)
+        try:
+            saved = json.loads((folder / "state.json").read_text()) if (folder / "state.json").exists() else {}
+            return recover_draft(folder, tracker or self.tracker, saved)
+        except (ValueError, AttributeError):
+            return None  # the check of who owns the issue says so
+
+    def unadopted(self):
+        """Why the daily run does not resume this build, or None: its open draft does not carry the factory's mark."""
+        if self.args.command != "daily" or not (url := self.draft_url(self.number)):
+            return None
+        found = json.loads(self.gh("pr", "view", url, "--json", "state,body"))
+        if found["state"] == "OPEN" and PR_MARK not in found["body"]:
+            return f"its draft {url} does not carry the factory's mark, so the daily run does not resume it"
+        return None
+
+    def no_room(self, since):
+        """Why the caps keep an approved issue from being built now, or None."""
+        if not self.room:
+            return None
+        if reason := self.room.build_held(int(self.number), self.state.get("url") or self.draft_url(self.number)):
+            return reason
+        return self.room.draft_held(int(self.number)) if self.to_split(since) else None
+
+    def to_split(self, since):
+        """Whether the last pre-flight, still current, found that building this means drafting a spec first."""
+        found = self.state.get("preflight") or {}
+        if self.issue["subIssues"]["nodes"] or found.get("route") != "split" or found.get("kind") == "bug":
+            return False
+        return found["for"] == self.seen(since, self.tracker.plain_issue(self.issue))
+
+    @staticmethod
+    def seen(since, issue):
+        """What a pre-flight's answer rests on."""
+        return hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
 
     def held_back(self):
         """Why an approved issue is not built now, or None."""
@@ -373,16 +427,20 @@ class Factory:
                     return 1
             return worst
 
-    def work_on(self, number):
+    def work_on(self, number, upkeep=None):
         marker = self.folder / f"{number}.running"
+        resumed, self.blocked = marker.exists(), False
         with marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
             fcntl.flock(file, fcntl.LOCK_EX)
-            code = self.process(number)
-            if code != 1:
+            code = self.process(number, upkeep)
+            # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
+            building = self.state.get("building")
+            unfinished = self.args.command == "daily" and (self.blocked and (resumed or building) or upkeep and resumed and building)
+            if code != 1 and not unfinished:
                 marker.unlink()
             return code
 
-    def process(self, number):
+    def process(self, number, upkeep=None):
         """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
         try:
             try:
@@ -391,19 +449,37 @@ class Factory:
                 say(f"#{number}: skipped, because {error}")
                 return 2
             say(f"#{number} {plain(self.issue['title'])}")
-            step, why = self.next_step(self.claims)
-            say(f"  {step.capitalize()}: {why}")
-            code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel, "publish": self.publish,
-                    "build": self.build}[step]()
+            if upkeep:  # a pull request and what was said on it, which comes before what the issue's labels ask for
+                request, found = upkeep
+                if why := self.no_rework(request):
+                    self.held[request["url"]] = why
+                    say(f"  Not touched: {why}")
+                    return 0
+                self.step = "rework"
+                say(f"  Rework: {len(found)} comment(s) on {request['url']}" if found else f"  Merge the base into {request['url']}")
+                code = self.rework(request, found) if found else self.merge(request)
+            else:
+                step, why = self.next_step(self.claims)
+                self.step = step
+                say(f"  {step.capitalize()}: {why}")
+                code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel,
+                        "publish": self.publish, "build": self.build}[step]()
         except Busy as error:
             say(f"  Stopped: {error}")
-            if self.state.get("comment"):
+            self.blocked = True
+            if upkeep:
+                self.held[upkeep[0]["url"]] = str(error)  # for the report, and so no merge is tried either
+            else:
+                self.busy[number] = str(error)  # the check before dispatch may not see this one
+            if self.state.get("comment") and not upkeep:  # nothing about the build changed, so its comment stands
                 self.progress(f"stopped. {plain(str(error))} Review the branch before continuing.")
             # A worker-only conflict may still look ready to the scheduler. Back off this issue.
             return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
             say(f"  Not worked on: {error}")
-            if self.state.get("comment"):
+            if upkeep:
+                self.held[upkeep[0]["url"]] = str(error)
+            elif self.state.get("comment"):
                 self.progress(f"stopped, because {plain(str(error))}. The work so far is kept.")
             return 0
         except (Untrusted, HandOver) as error:
@@ -411,9 +487,10 @@ class Factory:
                            f"`{self.name(HUMAN)}`.")
             return 2
         except TROUBLE as error:
-            retry = self.args.command == "watch" and outage(error)
+            retry = self.args.command in UNATTENDED and outage(error)
             return self.pause(str(error) or type(error).__name__, retry)
-        if code != 1 and self.state.get("paused"):
+        waited = self.args.command == "daily" and self.step == "wait"  # which says nothing about an earlier failure
+        if code != 1 and not waited and not (upkeep and self.state.get("building")) and self.state.get("paused"):
             self.state["paused"] = None
             self.save()
         return code
@@ -423,11 +500,13 @@ class Factory:
         say(f"  Stopped: {reason}")
         reason = public(reason)
         first = reason.splitlines()[0]
+        self.stopped = ("outage" if retry else "failed", first)
         if not retry and self.issue and (self.state.get("paused") or {}).get("reason") == first:
             self.state["paused"] = None
             try:
                 self.hand_over(f"The factory stopped twice on this issue for the same reason.\n\n{plain(reason)}\n\nThe work so far is kept. "
                                f"When that is settled, remove `{self.name(HUMAN)}`.")
+                self.stopped = ("handed over", first)
             except TrackerError as error:
                 say(f"  GitHub could not be told: {error}")
             return 1
@@ -443,8 +522,8 @@ class Factory:
         """Ralph for this issue, with the base branch, its config and a builder settled."""
         options = {**vars(self.args), "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
-        if self.args.command == "watch":
-            self.builder.remote_timeout = REMOTE_TIMEOUT
+        if self.remote_timeout:
+            self.builder.remote_timeout = self.remote_timeout
         self.builder.configure()
         return self.builder
 
@@ -542,7 +621,7 @@ class Factory:
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
                 say(f"  Not run, or in part: {missing[0]}")
-            if self.args.command == "watch":
+            if self.args.command in UNATTENDED:
                 for reason in missing:
                     if outage(RemoteError(reason)):
                         raise RemoteError(reason)
@@ -639,7 +718,7 @@ class Factory:
     def preflight(self, since):
         """For an issue without tickets: can it be built as it is? Asked once per approval."""
         known, issue = self.state.get("preflight"), self.tracker.plain_issue(self.issue)
-        seen = hashlib.sha256(json.dumps([since, issue["title"], issue["body"], "bug" in issue["labels"], issue["comments"]]).encode()).hexdigest()
+        seen = self.seen(since, issue)
         if known and known["for"] == seen:
             return known
         say("  Pre-flight")
@@ -655,6 +734,9 @@ class Factory:
 
     def build(self):
         since = self.approved(AGENT)
+        if reason := self.no_room(since):  # it may have just been published, which the caps do not hold back
+            say(f"  Not built now: {reason}")
+            return 0
         ralph = self.ralph()
         single = not self.issue["subIssues"]["nodes"]
         if single:
@@ -663,6 +745,10 @@ class Factory:
             if found["route"] == "send_back":
                 raise HandOver(f"It cannot be built yet: {found['reason']}\n\nAnswer in a comment, or change the description.")
             if found["route"] == "split" and found["kind"] != "bug":
+                if reason := self.room and self.room.draft_held(int(self.number)):
+                    say(f"  Not drafted now: {reason}")
+                    self.progress("it is too big to build as one, so it needs a spec. That waits until fewer drafts wait for approval.")
+                    return 0
                 return self.draft(f"You asked for this to be built, but it is more than one piece of work: {plain(found['reason'])} "
                                   "So here are a spec and tickets for you to approve first.")
             ralph.bug = found["kind"] == "bug"
@@ -671,6 +757,8 @@ class Factory:
             raise HandOver("It is labelled `bug` and has tickets, but none of them is labelled `bug`, so it is unclear which one needs a test that "
                            "reproduces it. Add `bug` to those that fix something.")
         self.progress("building.")
+        self.state["building"] = True  # it holds a place under the review cap until its pull request does
+        self.save()
         self.watch_tickets(ralph)
         code = ralph.run_alone(self.claims)
         self.tracker.label = AGENT
@@ -684,9 +772,12 @@ class Factory:
         else:
             self.progress("stopped before there was anything to open a pull request for.")
         if code == 0:
+            self.state["building"] = False
             self.state["done"] = since
             self.save()
             return 0
+        self.state["building"] = False  # it is the user's now
+        self.save()
         if HUMAN in self.issue["labels"]:  # ralph has said so already, since this issue is its own ticket
             return 2
         where = f"The draft pull request is {url}. " if url else ""
@@ -856,10 +947,15 @@ def size(draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "watch", "status"):
+    for name in ("run", "watch", "status", "daily"):
         p = commands.add_parser(name)
-        p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
-        p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
+        if name == "daily":
+            p.add_argument("action", choices=["run", "on", "off", "status"])
+            p.add_argument("--scheduled", action="store_true", help="keep to the daily hours, as the scheduler's run does")
+            p.set_defaults(issues=[], take_over=False)
+        else:
+            p.add_argument("issues", nargs="*", metavar="ISSUE", help="only these issues (default: every labelled one)")
+            p.add_argument("--take-over", action="store_true", help="also work on issues that a factory elsewhere has started")
         p.add_argument("--base", help="the branch to build on (default: the default branch)")
         if name == "watch":
             p.add_argument("--workers", type=int, choices=(1, 2), default=1, help="concurrent issues (default: 1)")
@@ -880,7 +976,13 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         factory = Factory(args)
-        code = factory.show() if args.command == "status" else factory.run()
+        if args.command == "status":
+            code = factory.show()
+        elif args.command == "daily":
+            daily = Daily(factory, TROUBLE, public)
+            code = daily.run() if args.action == "run" else getattr(Schedule(factory, daily.base), args.action)()
+        else:
+            code = factory.run()
     except TROUBLE as error:
         sys.exit(f"factory: {error}")
     except KeyboardInterrupt:

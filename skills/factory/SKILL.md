@@ -61,6 +61,42 @@ With room to start work, Factory polls GitHub every 60 seconds (`--interval` set
 
 When a provider reaches its usage limit, a run goes on with the other one, as `ralph` does. For temporary network or service failures, or when no provider has usage left, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
 
+## The daily run
+
+To have it run every night, as a systemd user timer on this machine:
+
+```sh
+python3 <this skill's folder>/scripts/factory.py daily on
+python3 <this skill's folder>/scripts/factory.py daily status
+python3 <this skill's folder>/scripts/factory.py daily off
+```
+
+**Only the user turns it on**: run `daily on` only when they have just asked for it, having told them what a run does and that it spends plan or API credit each night. It starts at 00:15 unless set otherwise, and a machine that was asleep then starts when it wakes. `daily on` also takes `--builder`, `--model` and `--base`. Run it again after changing the start time, or after updating this plugin, since the timer keeps the path of this script. `daily off` leaves a run that is going. If `status` says it runs only while logged in, pass that on. The next report names any nights that were missed.
+
+To make one pass now:
+
+```sh
+python3 <this skill's folder>/scripts/factory.py daily run
+```
+
+With `--scheduled`, as the scheduler runs it, it keeps to the daily hours: no new issue or pull request is started from 05:00, everything stops at 06:00, and the next run takes that up first. Started from 06:00 it does nothing. Without it, a run has no time limit.
+
+One unattended pass over the labelled issues, one at a time: bugs first, then those that block the most open issues, then the oldest. Start it only when the user asks, as with `run`.
+
+It adds one comment to the repo's report issue, which it makes on the first run; closing that issue starts a new one. The first line says whether the run finished, stopped early or failed. **Review** lists the pull requests the factory itself opened, oldest first, with what to check by hand. **Answer** has the drafts and stopped issues waiting for the user. **Next** has what the next run would take if nothing is reviewed first. **Rest** has the other open issues and why they were left. A report that cannot be posted is saved and posted by the next run.
+
+Comments on the factory's own pull requests come first, whatever the caps say. Top-level, review and inline comments from people with write access are each handled once and answered: with what changed, with why nothing did, or with a question, which **Answer** then lists. Bots and resolved threads are ignored. Changes pass the checks, the review of each commit and CI, but not the acceptance scenarios or the cross-review again, and the pull request says so. A pull request whose approval is gone, that is no longer a draft, or that has commits the factory did not make is left alone and listed.
+
+After the comments, each of those pull requests that conflicts with its base gets the base merged in and the checks run again, under the same rules. Nothing is force-pushed.
+
+New builds start only while the factory's open pull requests and unfinished builds are under the review cap, and new drafts only while few enough wait for approval. Publishing an approved draft is not held back. `docs/agents/factory.json` on the base branch can change the caps and the local times, shown here with their defaults:
+
+```json
+"daily": {"review_cap": 3, "draft_cap": 2, "start": "00:15", "stop_new": "05:00", "stop": "06:00"}
+```
+
+A pull request counts as the factory's only if it opened it since this was added. It takes the same `--builder`, `--model` and `--base` as `run`.
+
 ## What it does with an approved issue
 
 - **With tickets**: all of them are built, into one pull request.

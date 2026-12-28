@@ -1,10 +1,13 @@
 """Runs factory.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
+import fcntl
 import json
+import os
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from tests import test_ralph
 from tests.test_ralph import finding
@@ -12,11 +15,12 @@ from tests.test_ralph import finding
 SCRIPT = test_ralph.ROOT / "skills/factory/scripts/factory.py"
 
 # Each agent is told apart by the answer it is asked for.
-AGENT = test_ralph.AGENT.replace("with open(fake / \"log\"", '''roles = {"send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
+AGENT = test_ralph.AGENT.replace("with open(fake / \"log\"", '''roles = {"action": "triage", "send_back": "preflight", "change_needed": "draft", "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
 asked = next((r for mark, r in roles.items() if f'"{mark}"' in schema), "confirm" if "supposed to reproduce" in prompt else None)
 role = asked or role
 with open(fake / "log"''', 1)
 AGENT = AGENT.replace('''if role == "build":''', '''DEFAULTS = {
+    "triage": {"comments": [], "answered": []},
     "preflight": {"kind": "feature", "route": "build", "reason": "small"},
     "draft": {"change_needed": True, "spec": "## Problem\\n\\nTHE SPEC", "questions": [], "notes": "", "disputes": [], "tickets": [
         {"title": "One", "body": "DO ONE", "blocked_by": []}, {"title": "Two", "body": "DO TWO", "blocked_by": [1]}]},
@@ -61,6 +65,11 @@ def link(n):
         prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in issues[str(n)].get("merged", [])]
     if "mergeCommit" in " ".join(args):
         prs.extend(issues[str(n)].get("merged_prs", []))
+    for made in db.get("prs", []):  # GitHub links a pull request whose body says it closes the issue
+        closes = re.search(rf"\bCloses #{n}\b", made.get("body", ""))
+        if closes and made.get("state", "OPEN") == "OPEN" and made["url"] not in [pr["url"] for pr in prs]:
+            prs.append({"url": made["url"], "state": "OPEN", "isDraft": made["isDraft"], "baseRefName": made["baseRefName"],
+                        "headRefName": made["head"]})
     for pr in prs:
         if pr["url"] == db.get("pr", {}).get("url"):
             pr.update(db["pr"], headRefName=db["pr"]["head"])
@@ -79,11 +88,51 @@ def page(comments):
     return {"nodes": comments[start:end], "pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)}}
 
 verb = args[:2]
+def only(rows):
+    return [{k: v for k, v in row.items() if k in option("--json").split(",")} for row in rows]
+def person(c):
+    name = c.get("by", "me")
+    return {"databaseId": c["databaseId"], "body": c["body"], "createdAt": c.get("at", "2026-02-01T00:00:00Z"),
+            "state": c.get("state", "COMMENTED"), "author": {"login": name, "__typename": c.get("type", "User")}}
+def listed(items, make=person):
+    return {"pageInfo": {"hasNextPage": False}, "nodes": [make(c) for c in items]}
 if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".join(args):
     (fake / "fail-once").unlink()
     sys.exit("HTTP 502")
-if verb == ["api", "graphql"]:
-    n = next(a for a in args if a.startswith("number=")).split("=")[1]
+if verb == ["api", "graphql"] and any("reviewThreads" in a for a in args):
+    n = int(next(a for a in args if a.startswith("number=")).split("=")[1])
+    p = next(p for p in db["prs"] if p["number"] == n)
+    print(json.dumps({"data": {"repository": {"pullRequest": {
+        "comments": listed(p.get("comments", [])), "reviews": listed(p.get("reviews", [])),
+        "reviewThreads": listed(list(enumerate(p.get("threads", []))), lambda t: {
+            "id": f"{n}.{t[0]}", "isResolved": t[1].get("resolved", False), "path": t[1]["path"], "line": 1,
+            "comments": {"pageInfo": {"hasNextPage": len(t[1]["comments"]) > 100, "endCursor": "100"},
+                         "nodes": [person(c) for c in t[1]["comments"][:100]]}})}}}}))
+elif verb == ["api", "graphql"] and any("PullRequestReviewThread" in a for a in args):
+    number, index = next(a for a in args if a.startswith("id=")).split("=")[1].split(".")
+    p = next(p for p in db["prs"] if p["number"] == int(number))
+    print(json.dumps({"data": {"node": {"comments": listed(p["threads"][int(index)]["comments"][100:])}}}))
+elif args[0] == "api" and args[1].endswith("/replies"):
+    n, root = int(args[1].split("/")[4]), int(args[1].split("/")[6])
+    p = next(p for p in db["prs"] if p["number"] == n)
+    thread = next(t for t in p["threads"] if t["comments"][0]["databaseId"] == root)
+    thread["comments"].append({"databaseId": 900 + len(thread["comments"]), "body": sys.stdin.read()})
+elif verb == ["pr", "comment"]:
+    p = next(p for p in db["prs"] if str(p["number"]) == args[2])
+    p.setdefault("comments", []).append({"databaseId": 800 + len(p.get("comments", [])), "body": sys.stdin.read()})
+    if (fake / "lose-reply").exists():
+        (fake / "lose-reply").unlink()
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(db))
+        temporary.replace(path)
+        sys.exit("HTTP 502")
+elif verb == ["api", "graphql"]:
+    n = next((a for a in args if a.startswith("number=")), None)
+    if n is None:
+        print(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
+            "nameWithOwner": "me/r", "owner": {"__typename": db.get("owner", "User"), "login": "me"}}}}))
+        sys.exit()
+    n = n.split("=")[1]
     if (fake / "flaky").exists():
         log = (fake / "gh-log").read_text()
         if log.count('"graphql"') % 2 == 0:
@@ -110,12 +159,21 @@ elif args[:3] == ["api", "-X", "PATCH"]:
             if str(c["databaseId"]) == args[3].rsplit("/", 1)[1]:
                 c["body"] = sys.stdin.read()
 elif verb == ["issue", "list"]:
-    print(json.dumps([{"number": int(n)} for n, i in issues.items() if option("--label") in i.get("labels", []) and i.get("state", "OPEN") == "OPEN"][:int(option("--limit"))]))
+    found = [(n, i) for n, i in issues.items() if i.get("state", "OPEN") == "OPEN"
+             and ("--label" not in args or option("--label") in i.get("labels", []))
+             and ("--author" not in args or i.get("author", "me") == db.get("viewer", "me"))]
+    print(json.dumps(only([{"number": int(n), "title": i["title"], "body": i.get("body", "body"), "author": {"login": i.get("author", "me")}, "createdAt": i.get("created", "2025"),
+                            "parent": link(i["parent"]) if i.get("parent") else None, "blockedBy": links(i.get("blockers", [])),
+                            "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))])))
+elif verb == ["issue", "view"]:
+    print(json.dumps({"comments": [{"body": c["body"]} for c in issues[args[2]].get("comments", [])]}))
 elif verb == ["issue", "create"]:
-    n = str(max(map(int, issues)) + 1)
-    issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "parent": int(option("--parent")), "created": now(),
+    n = str(max(map(int, issues), default=0) + 1)
+    issues[n] = {"title": option("--title"), "body": sys.stdin.read(), "created": now(),
                  "blockers": [int(b) for b in option("--blocked-by").split(",")] if "--blocked-by" in args else []}
-    issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
+    if "--parent" in args:
+        issues[n]["parent"] = int(option("--parent"))
+        issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
     print(link(n)["url"])
 elif verb == ["issue", "edit"]:
     if (fake / "no-labels").exists():
@@ -130,14 +188,29 @@ elif verb == ["issue", "edit"]:
     if "--remove-label" in args:
         i["labels"] = [l for l in i["labels"] if l not in option("--remove-label").split(",")]
 elif verb == ["issue", "comment"]:
+    if (fake / "clock-after-comment").exists():
+        (fake / "clock").write_text((fake / "clock-after-comment").read_text())
+        (fake / "clock-after-comment").unlink()
     n = db["comments"] = db.get("comments", 0) + 1
     issues[args[2]].setdefault("comments", []).append({"databaseId": n, "body": sys.stdin.read(), "createdAt": now(), "lastEditedAt": None, "author": who("me")})
     if "# Draft " in issues[args[2]]["comments"][-1]["body"] and (fake / "after-draft").exists():
         (fake / "after-draft").unlink()
         (fake / "fail-once").write_text("api graphql")
+    if (fake / "lose-answer").exists():  # GitHub takes it, and the answer never arrives
+        (fake / "lose-answer").unlink()
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(db))
+        temporary.replace(path)
+        sys.exit("HTTP 502")
     print(f"{link(args[2])['url']}#issuecomment-{n}")
 elif verb == ["pr", "list"]:
-    print(json.dumps([p for p in db.get("prs", []) if p["head"] == option("--head")]))
+    for p in db.get("prs", []):
+        if p.get("unknown"):  # GitHub has not worked it out yet
+            p["unknown"] -= 1
+    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
+                            **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
+                           for p in db.get("prs", []) if p.get("state", "OPEN") == "OPEN"
+                           and ("--head" not in args or p["head"] == option("--head"))])))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
         sys.exit("HTTP 403: Resource not accessible by integration")
@@ -150,6 +223,9 @@ elif verb == ["pr", "edit"]:
     db["pr"] = next(p for p in db["prs"] if str(p["number"]) == args[2])
     db["pr"]["body"] = sys.stdin.read()
     db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
+elif verb == ["pr", "view"] and option("--json").startswith("state,"):
+    p = next(p for p in db.get("prs", []) if p["url"] == args[2])
+    print(json.dumps(only([{**p, "state": p.get("state", "OPEN")}])[0]))
 elif verb == ["pr", "view"]:
     if (fake / "no-ci-answer").exists():
         sys.exit("Post https://api.github.com/graphql: dial tcp: i/o timeout")
@@ -164,6 +240,18 @@ temporary.write_text(json.dumps(db))
 temporary.replace(path)
 '''
 
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+fake = Path(sys.argv[0]).resolve().parent.parent / "fake"
+with open(fake / "systemctl-log", "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+if "show" in sys.argv and "--property=ActiveState" in sys.argv:
+    print("activating" if (fake / "running").exists() else "inactive")
+elif "show" in sys.argv:
+    print("" if (fake / "running").exists() else "TOMORROW")
+'''
+
 SPEC, APPROVAL, AGENT_LABEL, HUMAN = "ready-for-spec", "needs-approval", "ready-for-agent", "ready-for-human"
 
 
@@ -175,7 +263,7 @@ class Factory(test_ralph.Ralph):
         self.plan()
 
     def plan(self, **steps):
-        roles = ("build", "review", "cross", "preflight", "draft", "reproduce", "scenarios", "accept", "confirm")
+        roles = ("triage", "build", "review", "cross", "preflight", "draft", "reproduce", "scenarios", "accept", "confirm")
         (self.fake / "plan.json").write_text(json.dumps({r: steps.get(r, []) for r in roles}))
         (self.fake / "log").unlink(missing_ok=True)
 
@@ -513,6 +601,912 @@ class UsageLimit(Factory):
         for role in ("draft", "scenarios", "build", "review", "cross", "accept"):
             self.assertEqual({c["cli"] for c in self.calls(role)}, {"codex"}, role)
         self.never_approves()
+
+
+class Daily(Factory):
+    def daily(self, code=0):
+        result = subprocess.run([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.never_approves()
+        return result.stdout + result.stderr
+
+    def report(self):
+        """The report issue's number and the comments on it."""
+        found = [(n, i) for n, i in self.github["issues"].items() if "<!-- dev-factory:report -->" in i.get("body", "")
+                 and i.get("state", "OPEN") == "OPEN"]
+        self.assertEqual(len(found), 1, found)
+        return found[0][0], [c["body"] for c in found[0][1].get("comments", [])]
+
+    def section(self, text, name):
+        return text.split(f"## {name}\n", 1)[1].split("\n## ", 1)[0]
+
+    def test_a_run_builds_and_leaves_one_report_each_time(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Later idea"}})
+        self.daily()
+        number, comments = self.report()
+        self.assertEqual(len(comments), 1)
+        self.assertIn("**Finished.**", comments[0].splitlines()[1])
+        review = self.section(comments[0], "Review")
+        self.assertIn("https://github.com/me/r/pull/70", review)
+        self.assertIn("15 changed lines", review)
+        self.assertIn("Not covered: CI: not run", review)
+        self.assertIn("#1", review)
+        self.assertEqual(self.section(comments[0], "Answer").strip(), "Nothing.")
+        self.assertIn("1 with no label that asks for work", self.section(comments[0], "Rest"))
+        self.assertIn("<!-- dev-factory:pr -->", self.github["pr"]["body"])
+        self.assertEqual(self.github["issues"][number].get("labels", []), [])
+        self.daily()
+        self.assertEqual(self.report()[0], number)
+        self.assertEqual(len(self.report()[1]), 2)
+
+    def test_only_pull_requests_the_factory_created_are_listed(self):
+        self.issues({"1": {"title": "Later idea"}}, prs=[
+            {"number": 5, "head": "by-hand", "url": "https://github.com/me/r/pull/5", "body": "mine", "isDraft": True},
+            {"number": 6, "head": "forged", "url": "https://github.com/me/r/pull/6", "body": "<!-- dev-factory:pr -->",
+             "isDraft": True, "author": {"login": "stranger"}}])
+        self.daily()
+        self.assertEqual(self.section(self.report()[1][0], "Review").strip(), "Nothing.")
+
+    def built(self):
+        return sorted(p["head"].split("-")[0] for p in self.github.get("prs", []) if p.get("head"))
+
+    def test_builds_stop_at_the_review_cap(self):
+        self.config(commit=True, daily={"review_cap": 2})
+        self.issues({n: self.labelled(title=f"Sum {n}", created=f"2025-0{n}") for n in ("1", "3", "4")})
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3"])
+        rest = self.section(self.report()[1][0], "Rest")
+        self.assertIn("#4 Sum 4: the review cap is full (2 of 2", rest)
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3"])
+
+    def test_a_cap_of_one_counts_a_pull_request_that_was_taken_over(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled()}, prs=[{"number": 5, "head": "old", "url": "https://github.com/me/r/pull/5",
+                                                  "body": "<!-- dev-factory:pr -->", "isDraft": False}])
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual(self.calls("preflight"), [])
+
+    def test_bugs_then_blockers_then_the_oldest(self):
+        self.config(commit=True, daily={"review_cap": 9})
+        later = {"title": "Later", "blockers": [6]}
+        self.issues({"1": self.labelled(created="2025-03"), "3": self.labelled(created="2025-02"), "6": self.labelled(created="2025-04"),
+                     "7": {**self.labelled(created="2025-05"), "labels": [AGENT_LABEL, "bug"]}, "9": later})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "no"}}])
+        (self.repo / ".git/dev-factory").mkdir()
+        with (self.repo / ".git/dev-factory/lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        coming = self.section(self.report()[1][0], "Next")
+        self.assertEqual([line.split()[1] for line in coming.split("\n") if line.startswith("- ")], ["#7", "#6", "#3", "#1"])
+        output = self.daily(code=2)
+        self.assertEqual([line.split()[1] for line in output.splitlines() if " Add sums" in line and " #" in line], ["#7", "#6", "#3", "#1"])
+
+    def noted(self, number, **state):
+        folder = self.repo / ".git/dev-factory"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{number}.json").write_text(json.dumps({"here": True, **state}))
+
+    def test_an_unfinished_build_holds_a_place_until_it_is_handed_over(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled(), "5": {**self.labelled(), "blockers": [9]}, "9": {"title": "Blocker"}})
+        self.noted("5", building=True)
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+        self.add_label("5", HUMAN)
+        self.daily()
+        self.assertEqual(self.built(), ["1"])
+
+    def test_a_build_handed_over_gives_up_its_place(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.daily(code=2)
+        self.assertFalse(json.loads((self.repo / ".git/dev-factory/1.json").read_text())["building"])
+
+    def test_a_pull_request_that_was_closed_keeps_no_place(self):
+        self.config(commit=True, daily={"review_cap": 0})
+        self.issues({"1": self.labelled()})
+        self.noted("1", url="https://github.com/me/r/pull/3")
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+
+    def test_an_issue_someone_else_has_holds_no_place_and_keeps_its_turn(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"3": self.labelled(), "5": {**self.labelled(title="Second"), "closing": ["https://github.com/me/r/pull/99"]}})
+        self.noted("5", building=True)
+        marker = self.repo / ".git/dev-factory/5.running"
+        marker.touch()
+        self.daily()
+        self.assertEqual(self.built(), ["3"])
+        self.assertTrue(marker.exists())
+        self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Rest").replace("\u200b", ""))
+
+    def test_a_conflict_that_only_the_build_sees_is_in_the_report(self):
+        self.issues({"1": self.labelled()}, prs=[{"number": 5, "head": "1-add-sums", "url": "https://github.com/me/r/pull/5",
+                                                  "body": "mine", "isDraft": True, "baseRefName": "main"}])
+        self.daily()
+        report = self.report()[1][-1].replace("\u200b", "")
+        self.assertIn("is not this run's draft", self.section(report, "Rest"))
+        self.assertEqual(self.section(report, "Next").strip(), "Nothing.")
+
+    def draft_recorded(self, number, url):
+        folder = self.repo / f".git/dev-ralph/{number}"
+        folder.mkdir(parents=True)
+        (folder / "draft.json").write_text(json.dumps({"url": url}))
+
+    def old_draft(self, body):
+        return {"number": 5, "head": "old", "url": "https://github.com/me/r/pull/5", "body": body, "isDraft": True, "baseRefName": "main"}
+
+    def test_an_unmarked_draft_is_not_resumed(self):
+        self.issues({"1": self.labelled()}, prs=[self.old_draft("made before marks")])
+        self.draft_recorded("1", "https://github.com/me/r/pull/5")
+        self.daily()
+        self.assertEqual(self.calls("preflight"), [])
+        self.assertIn("does not carry the factory's mark", self.section(self.report()[1][-1], "Rest"))
+
+    def test_an_interrupted_build_with_its_draft_open_counts_once(self):
+        self.config(commit=True, daily={"review_cap": 2})
+        self.issues({"3": self.labelled(), "5": {**self.labelled(), "blockers": [9]}, "9": {"title": "Blocker"}},
+                    prs=[self.old_draft("<!-- dev-factory:pr -->")])
+        self.noted("5", building=True)
+        self.draft_recorded("5", "https://github.com/me/r/pull/5")
+        self.daily()
+        self.assertEqual(len(self.calls("preflight")), 1)
+
+    def test_caps_come_from_the_base_branch_and_default_to_three(self):
+        self.config(daily={"review_cap": 0})  # not committed
+        self.issues({n: self.labelled(title=f"Sum {n}") for n in ("1", "3", "4", "6")})
+        self.daily()
+        self.assertEqual(self.built(), ["1", "3", "4"])
+
+    def test_a_spec_with_a_bug_among_its_tickets_goes_first(self):
+        self.issues({"1": self.labelled(created="2025-01"), "3": self.labelled(created="2025-02"),
+                     "4": {"title": "Fix", "parent": 3, "labels": ["bug"]}})
+        (self.repo / ".git/dev-factory").mkdir()
+        with (self.repo / ".git/dev-factory/lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        coming = self.section(self.report()[1][0], "Next")
+        self.assertEqual([line.split()[1] for line in coming.split("\n") if line.startswith("- ")], ["#3", "#1"])
+
+    def test_an_issue_too_big_to_build_waits_for_room_to_draft(self):
+        self.config(commit=True, daily={"draft_cap": 0})
+        self.issues({"1": self.labelled()})
+        self.plan(preflight=[{"answer": {"route": "split", "reason": "big"}}])
+        self.daily()
+        self.assertEqual(self.calls("draft"), [])
+        self.assertIn("drafts already wait", self.section(self.report()[1][0], "Rest"))
+
+    def commented(self, *comments, reviews=(), threads=(), **request):
+        """Build an issue, then have these written on its pull request."""
+        self.issues({"1": self.labelled()})
+        self.daily()
+        github = self.github
+        github["prs"][0].update(comments=list(comments), reviews=list(reviews), threads=list(threads), **request)
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+
+    def triaged(self, *actions, build=({"write": {"asked.py": "x"}},), **more):
+        answer = [{"id": i, "action": a, "reply": f"REPLY TO {i}"} for i, a in actions]
+        self.plan(triage=[{"answer": {"comments": answer, "answered": []}}], build=list(build), **more)
+
+    def words(self, text, n=1, by="me", **more):
+        return {"databaseId": n, "body": text, "by": by, **more}
+
+    def replies(self, kind="comments"):
+        return [c["body"] for c in self.github["prs"][0].get(kind, []) if "<!-- dev-factory:reply" in c["body"]]
+
+    def pushed(self):
+        return self.git("log", "--format=%s", "main..1-add-sums", cwd=self.tmp / "origin").splitlines()
+
+    def test_a_comment_is_acted_on_once_and_answered(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"))
+        self.daily()
+        self.assertEqual(self.pushed()[0], "Address review comments, batch 1")
+        [reply] = self.replies()
+        self.assertIn("> ROUND THE SUMS", reply)
+        self.assertRegex(reply, r"Changed in [0-9a-f]{9}\. REPLY TO c1")
+        self.assertIn("came after the acceptance scenarios and the cross-review", self.github["prs"][0]["body"])
+        self.assertIn("ROUND THE SUMS", self.calls("build")[0]["prompt"])
+        self.assertEqual(self.calls("accept") + self.calls("cross"), [])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("triage") + self.calls("build"), [])
+        self.assertEqual(len(self.replies()), 1)
+
+    def test_answers_and_questions_change_nothing(self):
+        thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
+        self.commented(self.words("ALSO ADD DIVISION", 2), threads=[thread])
+        before = self.pushed()
+        self.triaged(("c2", "question"), ("t7", "answer"))
+        self.daily(code=2)
+        self.assertEqual(self.pushed(), before)
+        self.assertIn("REPLY TO c2", self.replies()[0])
+        self.assertIn("REPLY TO t7", self.github["prs"][0]["threads"][0]["comments"][1]["body"])
+        self.assertIn("REPLY TO c2", self.section(self.report()[1][-1], "Answer"))
+
+    def test_only_comments_that_count_are_read(self):
+        self.commented(self.words("FROM A BOT", 1, type="Bot"), self.words("FROM A STRANGER", 2, by="stranger"),
+                       self.words("<!-- dev-factory:reply c9 -->\nours", 3), reviews=[self.words("", 4), self.words("DRAFT", 5, state="PENDING")],
+                       threads=[{"path": "a.py", "resolved": True, "comments": [self.words("SETTLED", 6)]},
+                                {"path": "a.py", "comments": [self.words("HALF WRITTEN", 8, state="PENDING")]}])
+        self.daily()
+        self.assertEqual(self.calls("triage"), [])
+
+    def test_a_pull_request_that_may_not_be_touched_is_only_listed(self):
+        cases = {"no longer a draft": lambda: None,
+                 "is not labelled": lambda: self.drop_label("1", AGENT_LABEL),
+                 "did not make": self.push_by_hand}
+        for why, change in cases.items():
+            with self.subTest(why):
+                self.commented(self.words("ROUND THE SUMS"), **({"isDraft": False} if why == "no longer a draft" else {}))
+                change()
+                before = self.pushed()
+                self.daily()
+                self.assertEqual(self.pushed(), before)
+                self.assertEqual(self.replies() + self.calls("triage"), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
+            self.doCleanups()
+            self.setUp()
+
+    def push_by_hand(self):
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "1-add-sums", str(self.tmp / "origin"), str(other)], check=True, env=self.env)
+        (other / "mine.txt").write_text("mine")
+        self.git("add", "-A", cwd=other)
+        self.git("commit", "-qm", "by hand", cwd=other)
+        self.git("push", "-q", cwd=other)
+
+    def test_an_interrupted_pass_repeats_no_push_and_no_reply(self):
+        self.commented(self.words("ROUND THE SUMS"), self.words("WHY?", 2))
+        self.triaged(("c1", "change"), ("c2", "answer"))
+        (self.fake / "fail-once").write_text("pr comment 70")
+        self.daily(code=1)
+        self.assertEqual(self.replies(), [])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build") + self.calls("triage"), [])
+        self.assertEqual(len(self.replies()), 2)
+        self.assertEqual(self.pushed().count("Address review comments, batch 1"), 1)
+
+    def test_a_reply_that_arrived_is_not_sent_again(self):
+        self.commented(self.words("WHY?"), self.words("AND THIS?", 2))
+        self.triaged(("c1", "answer"), ("c2", "answer"))
+        (self.fake / "lose-reply").touch()
+        self.daily(code=1)
+        self.daily()
+        self.assertEqual(len(self.replies()), 2)
+
+    def test_a_comment_deleted_before_its_answer_holds_nothing_up(self):
+        thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
+        self.commented(self.words("WHY?"), threads=[thread])
+        self.triaged(("c1", "answer"), ("t7", "answer"))
+        (self.fake / "fail-once").write_text("pr comment 70")
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["threads"] = []
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.daily()
+        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(self.section(self.report()[1][-1], "Next").strip(), "Nothing.")
+
+    def test_a_mark_someone_else_wrote_counts_for_nothing(self):
+        self.commented(self.words("WHY?"), self.words("<!-- dev-factory:reply c1 -->", 2, by="stranger"))
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertEqual(len([r for r in self.replies() if "REPLY TO c1" in r]), 1)
+
+    def test_triage_sees_the_approved_work(self):
+        self.commented(self.words("WHY?"))
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertIn("PLEASE ADD", self.calls("triage")[0]["prompt"])
+
+    def test_broken_ci_is_handed_over_after_the_comments_are_answered(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x"}}, {}])
+        self.change("1", lambda _, github: github.update(ci=["fail"] * 9))
+        self.daily(code=2)
+        self.assertEqual(len(self.replies()), 1)
+        self.plan()
+        self.daily(code=2)
+        self.assertEqual(self.calls("triage"), [])
+
+    def test_a_changed_spec_or_a_waiting_issue_is_left_alone(self):
+        cases = {"was changed after it was built": lambda i, _: i.update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]),
+                 "waits for you": lambda i, _: i["labels"].append(HUMAN)}
+        for why, change in cases.items():
+            with self.subTest(why):
+                self.commented(self.words("ROUND THE SUMS"))
+                self.change("1", change)
+                self.daily()
+                self.assertEqual(self.replies() + self.calls("triage"), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
+            self.doCleanups()
+            self.setUp()
+
+    def test_another_pull_request_linked_to_the_issue_stops_rework_and_merges(self):
+        for why in ("rework", "merge"):
+            with self.subTest(why):
+                if why == "rework":
+                    self.commented(self.words("ROUND THE SUMS"))
+                    self.triaged(("c1", "change"))
+                else:
+                    self.conflicting()
+                before = self.pushed()
+                self.change("1", lambda issue, _: issue.update(closing=["https://github.com/me/r/pull/99"]))
+                self.daily()
+                self.assertEqual(self.pushed(), before)
+                self.assertEqual(self.replies() if why == "rework" else self.calls("build"), [])
+                self.assertNotIn("Review the branch before continuing", self.said())  # the finished build's comment stands
+                self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
+            self.doCleanups()
+            self.setUp()
+
+    def meanwhile(self, change):
+        """What an agent's step writes, so that GitHub has changed by the time the agent is done."""
+        github = self.github
+        change(github)
+        return {str(self.fake / "github.json"): json.dumps(github)}
+
+    def test_nothing_is_said_once_the_user_stepped_in_during_triage(self):
+        changes = {"is no longer a draft": lambda g: g["prs"][0].update(isDraft=False),
+                   "ready-for-agent": lambda g: g["issues"]["1"]["labels"].remove(AGENT_LABEL)}
+        for why, change in changes.items():
+            with self.subTest(why):
+                self.commented(self.words("WHY?"))
+                answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
+                self.plan(triage=[{"answer": {"comments": answer, "answered": []}, "write": self.meanwhile(change)}])
+                self.daily()
+                self.assertEqual(self.replies(), [])
+                self.assertIn(why, self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_spec_changed_while_its_tickets_are_reworked_is_not_pushed(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Only", "parent": 1}})
+        self.daily()
+        github = self.github
+        github["prs"][0].update(comments=[self.words("ROUND THE SUMS")], reviews=[], threads=[])
+        (self.fake / "github.json").write_text(json.dumps(github))
+        edit = self.meanwhile(lambda g: g["issues"]["1"].update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x", **edit}}])
+        before = self.git("rev-parse", github["prs"][0]["head"], cwd=self.tmp / "origin")
+        self.daily(code=2)
+        self.assertEqual(self.git("rev-parse", github["prs"][0]["head"], cwd=self.tmp / "origin"), before)
+        self.assertEqual(self.replies(), [])
+
+    def test_a_comment_withdrawn_after_an_interruption_is_not_acted_on(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"do": "crash", "error": "HTTP 502"}])
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["comments"] = []
+        (self.fake / "github.json").write_text(json.dumps(github))
+        before = self.pushed()
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+        self.assertEqual(self.pushed(), before)
+
+    def test_a_comment_that_arrives_during_a_build_is_answered_before_the_next_issue(self):
+        self.issues({"1": self.labelled()})
+        self.daily()
+        self.issues({**self.github["issues"], "3": self.labelled(title="Second", created="2025-01"),
+                     "4": self.labelled(title="Third", created="2025-02")}, prs=self.github["prs"])
+        arrives = self.meanwhile(lambda g: g["prs"][0].update(comments=[self.words("WHY?")], reviews=[], threads=[]))
+        answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
+        self.plan(build=[{"write": {"three.py": "x", **arrives}}, {"write": {"four.py": "x"}}], triage=[{"answer": {"comments": answer, "answered": []}}])
+        output = self.daily()
+        self.assertLess(output.index("Rework: 1 comment"), output.index("#4 Third"))
+
+    def test_rework_that_fails_twice_is_handed_over_though_the_issue_is_built(self):
+        self.commented(self.words("WHY?"))
+        self.plan(triage=[{"do": "crash", "error": "no such model"}] * 4)
+        self.daily()
+        self.plan(triage=[{"do": "crash", "error": "no such model"}] * 4)
+        self.daily(code=2)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_review_says_what_was_not_covered_and_when_the_head_has_moved(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"))
+        self.daily()
+        review = self.section(self.report()[1][-1], "Review")
+        self.assertIn("Not covered: Commits for review comments came after", review)
+        github = self.github
+        github["prs"][0]["headRefOid"] = "0" * 40
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+        self.daily()
+        self.assertIn("commits pushed since", self.section(self.report()[1][-1], "Review"))
+
+    def test_a_long_thread_is_read_to_its_end(self):
+        thread = {"path": "a.py", "comments": [self.words("WHY?", n) for n in range(1, 102)]}
+        self.commented(threads=[thread])
+        self.triaged(*((f"t{n}", "answer") for n in range(1, 102)))
+        self.daily()
+        self.assertIn("t101", self.calls("triage")[0]["prompt"])
+
+    def test_nothing_is_said_about_a_ticket_changed_during_triage(self):
+        self.commented(self.words("WHY?"))
+        answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
+        edit = self.meanwhile(lambda g: g["issues"]["1"].update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+        self.plan(triage=[{"answer": {"comments": answer, "answered": []}, "write": edit}])
+        self.daily()
+        self.assertEqual(self.replies(), [])
+
+    def test_nothing_is_pushed_once_the_issue_waits_for_the_user(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        hold = self.meanwhile(lambda g: g["issues"]["1"]["labels"].append(HUMAN))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x", **hold}}])
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual(self.replies(), [])
+        self.assertIn("waits for you", self.section(self.report()[1][-1], "Review"))
+
+    def test_a_change_made_but_not_pushed_is_dropped_with_its_comment(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"))
+        (self.fake / "fail-once").write_text("pr list --head")
+        before = self.pushed()
+        self.daily(code=1)
+        self.assertEqual(self.pushed(), before)
+        github = self.github
+        github["prs"][0]["comments"] = []
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.assertIn("ralph-unfinished/review-1-1", self.git("branch", "--list", "ralph-unfinished/*"))
+
+    def test_a_report_mark_from_a_stranger_does_not_take_the_reports(self):
+        self.issues({"1": {"title": "Fake", "body": "<!-- dev-factory:report -->", "author": "stranger"}})
+        self.daily()
+        self.assertEqual(self.github["issues"]["1"].get("comments", []), [])
+
+    def test_a_draft_that_could_not_be_labelled_is_still_to_answer(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.daily(code=2)
+        self.drop_label("1", APPROVAL)
+        self.daily(code=2)
+        self.assertIn("waits for your approval", self.section(self.report()[1][-1], "Answer"))
+
+    def during_the_change(self, change):
+        self.commented(self.words("ROUND THE SUMS"))
+        self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x", **self.meanwhile(change)}}])
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+
+    def test_a_pull_request_closed_during_the_change_is_not_replaced(self):
+        self.during_the_change(lambda g: g["prs"][0].update(state="CLOSED"))
+        self.assertEqual(len(self.github["prs"]), 1)
+
+    def test_a_comment_resolved_during_the_change_is_not_pushed(self):
+        self.during_the_change(lambda g: g["prs"][0].update(comments=[]))
+        self.assertEqual(self.replies(), [])
+        finish = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())["finish"]
+        self.assertEqual(finish["head"], self.git("rev-parse", "1-add-sums", cwd=self.tmp / "origin"))
+        self.assertEqual([f for f in finish.get("fixes", []) if "review comments" in f["title"]], [])
+
+    def test_rework_writes_no_new_scenarios(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        for found in Path(self.env["HOME"]).glob(".local/state/dev-factory/*/1/scenarios.json"):
+            found.unlink()
+        self.triaged(("c1", "change"))
+        self.daily()
+        self.assertEqual(self.calls("scenarios"), [])
+
+    def test_a_skipped_run_promises_no_pass_that_would_be_refused(self):
+        self.commented(self.words("WHY?"), isDraft=False)
+        folder = self.repo / ".git/dev-factory"
+        with (folder / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        report = self.report()[1][-1]
+        self.assertNotIn("act on", self.section(report, "Next"))
+        self.assertIn("no longer a draft", self.section(report, "Review"))
+
+    def test_a_pass_over_an_unfinished_build_keeps_why_it_stopped(self):
+        self.commented(self.words("WHY?"))
+        path = self.repo / ".git/dev-factory/1.json"
+        state = json.loads(path.read_text())
+        del state["done"]
+        path.write_text(json.dumps({**state, "building": True, "paused": {"reason": "BROKE"}}))
+        self.change("1", lambda issue, _: issue.update(blockers=[9]))
+        self.issues({**self.github["issues"], "9": {"title": "Blocker"}}, prs=self.github["prs"])
+        self.triaged(("c1", "answer"))
+        self.daily()
+        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(json.loads(path.read_text())["paused"], {"reason": "BROKE"})
+
+    def conflicting(self, **request):
+        """Build an issue, then move the base so that its pull request conflicts."""
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"shared.py": "ours\n"}}])
+        self.daily()
+        self.other_work({"shared.py": "theirs\n"})
+        github = self.github
+        github["prs"][0].update(mergeable="CONFLICTING", **request)
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan(build=[{"write": {"shared.py": "both\n"}}])
+
+    def other_work(self, files):
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "origin"), str(other)], check=True, env=self.env)
+        for name, text in files.items():
+            (other / name).write_text(text)
+        self.git("add", "-A", cwd=other)
+        self.git("commit", "-qm", "Other work", cwd=other)
+        self.git("push", "-q", cwd=other)
+
+    def test_a_conflicting_pull_request_gets_the_base_merged_in_even_at_a_full_cap(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.conflicting()
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "both")
+        self.assertEqual(len(self.git("log", "-1", "--format=%P", "1-add-sums", cwd=self.tmp / "origin").split()), 2)
+        self.assertEqual(self.pushed()[-len(before):], before)  # nothing was rewritten
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+        self.plan()
+        self.daily()
+        self.assertEqual(self.calls("build"), [])
+
+    def test_a_conflicting_pull_request_that_was_taken_over_is_left_alone(self):
+        self.conflicting(isDraft=False)
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("no longer a draft", self.section(self.report()[1][-1], "Review"))
+
+    def test_a_merge_that_cannot_be_settled_is_handed_over(self):
+        self.conflicting()
+        self.plan(build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "WHICH SIDE?"}}])
+        before = self.pushed()
+        self.daily(code=2)
+        self.assertEqual(self.pushed(), before)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertIn("conflicts with its base", self.said())
+
+    def test_a_merge_waits_for_github_to_know_of_the_conflict(self):
+        self.conflicting(unknown=3)
+        self.daily()
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+
+    def test_a_merge_interrupted_after_the_push_is_finished_by_the_next_run(self):
+        self.conflicting()
+        (self.fake / "fail-once").write_text("pr edit")
+        self.daily(code=1)
+        github = self.github
+        github["prs"][0]["mergeable"] = "MERGEABLE"
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.plan()
+        self.daily()
+        self.assertIn("Merged in `main`", self.github["prs"][0]["body"])
+        self.assertEqual(self.calls("build"), [])
+
+    def test_a_merge_runs_the_checks_and_needs_approval(self):
+        self.conflicting()
+        self.drop_label("1", AGENT_LABEL)
+        before = self.pushed()
+        self.daily()
+        self.assertEqual(self.pushed(), before)
+        self.add_label("1", AGENT_LABEL)
+        self.config(["! grep -q both shared.py"], commit=False)
+        self.git("fetch", "-q", "origin")
+        self.git("reset", "-q", "--keep", "origin/main")
+        self.config(["! grep -q both shared.py"], commit=True)
+        self.plan(build=[{"write": {"shared.py": "both\n"}}, {"write": {"shared.py": "settled\n"}}])
+        self.daily()
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "settled")
+
+    def test_comments_come_first_then_merges_oldest_first_and_a_failure_does_not_stop_them(self):
+        self.issues({"1": self.labelled(created="2025-01"), "3": self.labelled(title="Second", created="2025-02")})
+        self.plan(build=[{"write": {"shared.py": "one\n"}}, {"write": {"shared.py": "two\n"}}])
+        self.daily()
+        self.other_work({"shared.py": "theirs\n"})
+        github = self.github
+        for request in github["prs"]:
+            request["mergeable"] = "CONFLICTING"
+        github["prs"][1].update(comments=[self.words("WHY?")], reviews=[], threads=[])
+        github["prs"][1]["mergeable"] = "MERGEABLE"
+        github["prs"].append({**github["prs"][1], "number": 90, "url": "https://github.com/me/r/pull/90", "comments": []})
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.triaged(("c1", "answer"), build=[{"write": {"a.py": "x"}, "outcome": {"status": "needs_human", "question": "WHICH?"}}])
+        output = self.daily(code=2)
+        self.assertLess(output.index("Rework: 1 comment"), output.index("Merge the base into https://github.com/me/r/pull/70"))
+
+    def clock(self, time):
+        (self.fake / "clock").write_text(time)
+        self.env["DEV_FACTORY_CLOCK"] = str(self.fake / "clock")
+
+    def scheduled(self, **more):
+        return subprocess.Popen([sys.executable, str(SCRIPT), "daily", "run", "--scheduled", "--builder", "codex"], cwd=self.repo,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **more)
+
+    def night(self, time, code=0):
+        self.clock(time)
+        running = self.scheduled()
+        output = running.communicate(timeout=120)[0]
+        self.assertEqual(running.returncode, code, output)
+        return output
+
+    def test_nothing_new_starts_from_five(self):
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "no"}}])
+        (self.fake / "clock-after-comment").write_text("05:00")
+        self.night("00:20", code=1)
+        self.assertEqual(len(self.calls("preflight")), 1)
+        self.assertIn("**Stopped early:** it is past 05:00", self.report()[1][-1])
+
+    def test_a_run_that_wakes_after_five_only_reports_and_after_six_does_nothing(self):
+        self.issues({"1": self.labelled()})
+        self.night("05:30", code=1)
+        self.assertEqual(self.calls("preflight"), [])
+        self.assertEqual(len(self.report()[1]), 1)
+        self.night("06:00")
+        self.assertEqual(len(self.report()[1]), 1)
+
+    def test_the_times_come_from_the_base_branch(self):
+        self.config(commit=True, daily={"stop_new": "01:00", "stop": "02:00"})
+        self.issues({"1": self.labelled()})
+        self.night("01:30", code=1)
+        self.assertIn("past 01:00", self.report()[1][-1])
+
+    def test_everything_stops_at_six_and_the_next_night_takes_it_up_first(self):
+        self.issues({"1": {**self.labelled(created="2025-01"), "labels": []}, "3": self.labelled(title="Second", created="2025-02")})
+        self.plan(build=[{"do": "hang"}])
+        self.clock("00:20")
+        running = self.scheduled()
+        end = time.monotonic() + 60
+        while not self.calls("build") and time.monotonic() < end:
+            time.sleep(0.05)
+        self.clock("06:00")
+        output = running.communicate(timeout=60)[0]
+        self.assertEqual(running.returncode, 1, output)
+        self.assertIn("it reached 06:00", self.report()[1][-1])
+        self.assertEqual(subprocess.run(["pgrep", "-f", str(self.tools / "codex")], capture_output=True).returncode, 1)
+        self.add_label("1", AGENT_LABEL)
+        self.plan()
+        output = self.night("00:20")
+        self.assertLess(output.index("#3 Second"), output.index("#1 Add sums"))
+        self.assertEqual(len(self.calls("preflight")), 1)  # only the one not asked before
+
+    def test_a_stop_during_the_checks_costs_no_attempt(self):
+        self.config([f"if test -f hang.py; then touch {self.fake}/checking; sleep 60; fi"], commit=True)
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"hang.py": "x"}}])
+        self.clock("00:20")
+        running = self.scheduled()
+        end = time.monotonic() + 60
+        while not (self.fake / "checking").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.clock("06:00")
+        output = running.communicate(timeout=60)[0]
+        self.assertEqual(running.returncode, 1, output)
+        self.assertEqual(json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())["current"]["attempts"], 0)
+
+    def test_no_comment_pass_or_merge_starts_from_five(self):
+        self.commented(self.words("ROUND THE SUMS"), mergeable="CONFLICTING")
+        self.clock("00:20")
+        self.config(commit=True, daily={"stop_new": "00:16"})
+        self.night("00:20", code=1)
+        self.assertEqual(self.calls("triage") + self.calls("build"), [])
+        self.assertEqual(self.replies(), [])
+
+    def scheduler(self, linger="yes"):
+        (self.tools / "systemctl").write_text(SYSTEMCTL)
+        (self.tools / "loginctl").write_text(f"#!/bin/sh\necho {linger}\n")
+        for name in ("systemctl", "loginctl"):
+            (self.tools / name).chmod(0o755)
+
+    def switch(self, action, code=0):
+        result = subprocess.run([sys.executable, str(SCRIPT), "daily", action], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def units(self, kind):
+        return list((self.tmp / "home/.config/systemd/user").glob(f"dev-factory-repo-*.{kind}"))
+
+    def test_turning_it_on_schedules_a_run_and_off_leaves_a_running_one(self):
+        self.scheduler()
+        self.assertIn("is off", self.switch("status"))
+        self.config(commit=True, daily={"start": "01:30"})
+        output = self.switch("on")
+        self.assertIn("Next start: TOMORROW", output)
+        self.assertNotIn("logged in", output)
+        [timer], [service] = self.units("timer"), self.units("service")
+        self.assertIn("OnCalendar=*-*-* 01:30:00\nPersistent=true", timer.read_text())
+        self.assertIn('"daily" "run" "--scheduled"', service.read_text())
+        self.assertIn(f"WorkingDirectory={self.repo}\n", service.read_text())
+        self.assertNotIn("gh-secret", service.read_text())
+        if shutil.which("systemd-analyze"):
+            subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(timer)], check=True, capture_output=True)
+        (self.fake / "running").touch()
+        self.assertIn("a run is going now", self.switch("status"))
+        self.switch("off")
+        self.assertEqual(self.units("timer") + self.units("service"), [])
+        stopped = [call for call in self.lines("systemctl-log") if {"disable", "stop", "kill", "restart"} & set(call)]
+        self.assertTrue(any("disable" in call for call in stopped))
+        self.assertTrue(all(call[-1].endswith(".timer") for call in stopped), stopped)
+        (self.fake / "running").unlink()
+        self.assertIn("is off", self.switch("status"))
+
+    def test_it_says_what_is_needed_to_run_while_logged_out(self):
+        self.scheduler(linger="no")
+        self.assertIn("loginctl enable-linger", self.switch("on"))
+
+    def test_a_setting_that_makes_no_sense_is_refused_by_on(self):
+        self.scheduler()
+        self.config(commit=True, daily={"start": "07:00"})
+        self.assertIn("start before stop_new", self.switch("on", code=1))
+        self.assertEqual(self.units("timer"), [])
+
+    def test_the_next_report_names_the_nights_that_were_missed(self):
+        self.scheduler()
+        self.issues({"1": {"title": "Later idea"}})
+        self.clock("2026-03-01 12:00")
+        self.switch("on")
+        self.clock("2026-03-03 12:00")
+        self.switch("on")  # again, to change a setting: the count goes on
+        self.assertEqual(len([call for call in self.lines("systemctl-log") if "restart" in call]), 2)
+        self.night("2026-03-04 00:20")
+        self.assertIn("No run on 2026-03-02, 2026-03-03.", self.report()[1][-1])
+        self.night("2026-03-05 00:20")
+        self.assertNotIn("No run on", self.report()[1][-1])
+        self.night("2026-03-06 07:00")  # too late, so that night is missed too
+        self.night("2026-03-07 00:20")
+        self.assertIn("No run on 2026-03-06.", self.report()[1][-1])
+
+    def test_new_drafts_stop_at_their_cap_and_publishing_does_not(self):
+        self.config(commit=True, daily={"draft_cap": 1, "review_cap": 0})
+        self.issues({"1": self.labelled(SPEC, created="2025-01"), "3": self.labelled(SPEC, title="Second", created="2025-02")})
+        self.daily(code=2)
+        self.assertIn(APPROVAL, self.github["issues"]["1"]["labels"])
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertIn("drafts already wait for approval (1 of 1)", self.section(self.report()[1][0], "Rest"))
+        self.add_label("1", AGENT_LABEL)
+        self.daily(code=2)  # the draft of the second is now waiting
+        self.assertEqual([i["title"] for i in self.github["issues"].values() if i.get("parent") == 1], ["One", "Two"])
+        self.assertEqual(self.calls("build"), [])
+        self.assertIn("review cap is full", self.section(self.report()[1][1], "Rest"))
+
+    def test_a_setting_that_makes_no_sense_fails_the_run(self):
+        self.config(commit=True, daily={"review_cap": "three"})
+        self.issues({"1": self.labelled()})
+        self.daily(code=1)
+        self.assertIn("**Failed:** `daily.review_cap`", self.report()[1][0])
+        self.assertEqual(self.lines("log"), [])
+
+    def test_what_waits_for_the_user_is_listed_once(self):
+        self.issues({"1": self.labelled(SPEC), "3": {"title": "Mine to do", "labels": [HUMAN]}})
+        question = {"question": "WHICH SUMS?", "recommendation": "ALL OF THEM"}
+        self.plan(draft=[{"answer": {"questions": [question]}}])
+        self.daily(code=2)
+        text = self.report()[1][0]
+        self.assertIn("a draft spec waits for your approval", self.section(text, "Answer"))
+        self.assertIn("WHICH SUMS? Recommended: ALL OF THEM", self.section(text, "Answer"))
+        self.assertNotIn("#3", self.section(text, "Answer"))
+        self.assertIn("#3: labelled `ready-for-human`", self.section(text, "Rest"))
+        self.assertNotIn("#1", self.section(text, "Rest"))
+
+    def test_an_approved_draft_no_longer_waits_for_approval(self):
+        self.issues({"1": self.labelled(SPEC), "9": {"title": "Blocker"}})
+        self.daily(code=2)
+        self.change("1", lambda issue, _: issue.update(blockers=[9]))
+        self.add_label("1", AGENT_LABEL)
+        self.daily()
+        text = self.report()[1][1]
+        self.assertEqual(self.section(text, "Answer").strip(), "Nothing.")
+        self.assertIn("blocked by #", self.section(text, "Rest"))
+
+    def test_a_built_issue_is_under_review_and_nowhere_else(self):
+        self.issues({"1": self.labelled()})
+        self.daily()
+        built = self.github["pr"]
+        assert "## Needs you\n\nNothing." in built["body"], built["body"]
+        built["body"] = built["body"].replace("## Needs you\n\nNothing.", "## Needs you\n\n- TRY THE SCREENS")
+        later = {**built, "number": 90, "url": "https://github.com/me/r/pull/90", "body": "<!-- dev-factory:pr -->"}
+        (self.fake / "github.json").write_text(json.dumps({**self.github, "prs": [later, built]}))
+        self.daily()
+        text = self.report()[1][1]
+        review = self.section(text, "Review")
+        self.assertIn("TRY THE SCREENS", review)
+        self.assertLess(review.index("pull/70"), review.index("pull/90"))
+        self.assertEqual(self.section(text, "Rest").strip(), "Nothing.")
+
+    def test_a_run_that_was_killed_is_reported_by_the_next(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "hang"}])
+        running = subprocess.Popen([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        end = time.monotonic() + 60
+        while not self.calls("build") and time.monotonic() < end:
+            time.sleep(0.05)
+        os.killpg(running.pid, signal.SIGKILL)
+        running.wait(20)
+        subprocess.run(["pkill", "-f", str(self.tools / "codex")])
+        self.drop_label("1", AGENT_LABEL)
+        for _ in range(100):  # until what the killed run started lets go of the repo
+            with (self.repo / ".git/dev-factory/lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+        self.daily()
+        comments = self.report()[1]
+        self.assertEqual(len(comments), 2)
+        self.assertIn("killed before it could report", comments[0])
+        for name in ("Review", "Answer", "Next", "Rest"):
+            self.assertIn("Could not be read", self.section(comments[0], name))
+
+    def test_one_issue_needing_a_person_does_not_stop_the_others(self):
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.plan(preflight=[{"answer": {"route": "send_back", "reason": "WHICH SUMS"}}, {}])
+        self.daily(code=2)
+        text = self.report()[1][0]
+        self.assertIn("WHICH SUMS", self.section(text, "Answer"))
+        self.assertIn("pull/70", self.section(text, "Review"))
+
+    def test_a_held_repo_is_reported_and_left_alone(self):
+        self.issues({"1": self.labelled()})
+        folder = self.repo / ".git/dev-factory"
+        folder.mkdir()
+        with (folder / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.daily(code=1)
+        self.assertIn("**Stopped early:** another factory run or watch", self.report()[1][0])
+        self.assertEqual(self.calls("build"), [])
+
+    def test_no_usage_left_stops_the_run_early(self):
+        (self.fake / "out-codex").write_text("preflight scenarios build review cross accept notes")
+        self.issues({"1": self.labelled(), "3": self.labelled(title="Second")})
+        self.daily(code=1)
+        self.assertIn("**Stopped early:**", self.report()[1][0])
+        self.assertEqual([i for i, v in self.github["issues"].items() if HUMAN in v.get("labels", [])], [])
+
+    def test_the_same_trouble_on_two_issues_ends_the_run(self):
+        (self.fake / "refuse-pr").touch()
+        waiting = {"title": "Blocked", "labels": [AGENT_LABEL], "blockers": [9], "events": [["label", "2026-01-01T00:00:01Z", "me", AGENT_LABEL]]}
+        self.issues({"1": self.labelled(), "2": waiting, "3": self.labelled(title="Second"), "4": self.labelled(title="Third"),
+                     "9": {"title": "Blocker"}})
+        self.daily(code=1)
+        self.assertIn("**Failed:**", self.report()[1][0])
+        self.assertEqual(self.said("4"), "")
+
+    def test_a_report_that_cannot_be_posted_goes_out_with_the_next_run(self):
+        self.issues({"1": {"title": "Later idea"}})
+        (self.fake / "github-down").touch()
+        self.assertIn("saved", self.daily(code=1))
+        (self.fake / "github-down").unlink()
+        self.daily()
+        comments = self.report()[1]
+        self.assertEqual(len(comments), 2)
+        self.assertIn("**Stopped early:**", comments[0])
+        self.assertIn("**Finished.**", comments[1])
+
+    def test_a_report_whose_answer_was_lost_is_not_posted_twice(self):
+        self.issues({"1": {"title": "Later idea"}})
+        (self.fake / "lose-answer").touch()
+        self.daily(code=1)
+        self.daily()
+        self.assertEqual(len(self.report()[1]), 2)
+
+    def test_a_closed_report_issue_is_replaced(self):
+        self.issues({"1": {"title": "Later idea"}})
+        self.daily()
+        first = self.report()[0]
+        self.change(first, lambda issue, _: issue.update(state="CLOSED"))
+        self.daily()
+        self.assertNotEqual(self.report()[0], first)
 
 
 class Approved(Factory):

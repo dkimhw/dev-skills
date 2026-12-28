@@ -15,8 +15,9 @@ sys.path.insert(0, str(SKILLS / "ralph/scripts"))
 import ralph  # noqa: E402  (first: it adds the folders the next two are in)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
-from approval import Approved  # noqa: E402
-from ralph import HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
+from approval import Approved, Withdrawn  # noqa: E402
+from tracker import HUMAN  # noqa: E402
+from ralph import UNATTENDED, HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
 
 PROMPTS = SKILLS / "factory/prompts"
 ACCEPTANCE_ROUNDS = 2
@@ -93,6 +94,8 @@ def digest(ticket, comments=False):
     said = [c for c in ticket["comments"] if not c.startswith("Ralph stopped on this ticket.")] if comments else []
     return hashlib.sha256(json.dumps([ticket["title"], ticket["body"], said]).encode()).hexdigest()
 
+PR_MARK = "<!-- dev-factory:pr -->"  # on every pull request the factory opens
+
 
 class Build(Ralph):
     bug = False
@@ -124,11 +127,34 @@ class Build(Ralph):
                 raise
             return self.consult(prompt, schema, folder, good)
 
+    def opening(self, text):
+        return f"{PR_MARK}\n{text}"  # outside what is rewritten, so it stays
+
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
         tickets = self.tracker.tickets()
+        if self.holds_spec and HUMAN in self.tracker.fetch(self.tracker.id)["labels"]:
+            raise Withdrawn("its issue waits for you")
         self.reserve_tickets(tickets)
         self.as_built(tickets)
+        if self.holds_spec and self.spec_changed():
+            raise HandOver("The spec was changed after it was built, so nothing is pushed. Put the change in a new issue.")
+
+    def open_pull_request(self, pushed=False):
+        found = super().open_pull_request(pushed)
+        if self.holds_spec and not found:
+            raise Withdrawn("its pull request was closed")  # or publishing would open another
+        return found
+
+    holds_spec = False  # set while a finished pull request is reworked: then the spec must still be what was built
+
+    def spec_changed(self):
+        if self.tracker.single:
+            now = self.tracker.around()
+        else:
+            spec = self.tracker.spec()
+            now = f"# {spec['title']}\n\n{spec['body']}"
+        return self.state.get("spec_text") not in (None, hashlib.sha256(now.encode()).hexdigest())
 
     def as_built(self, tickets):
         for ticket in tickets:
@@ -143,9 +169,12 @@ class Build(Ralph):
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
+        approved = hashlib.sha256(self.spec.encode()).hexdigest()
+        if not self.done():
+            self.state["spec_text"] = approved  # so that rework can tell whether it is still what was built
         self.as_built(tickets)
         self.tickets = tickets
-        if not self.write_scenarios():
+        if not self.holds_spec and not self.write_scenarios():
             (self.private / "scenarios.json").unlink(missing_ok=True)
 
     def sort_out(self, tickets):
@@ -438,7 +467,7 @@ class Build(Ralph):
             try:
                 state.update(results=self.try_scenarios(waiting), head=self.head(), reason=None)
             except Stop as error:
-                if self.args.command == "watch" and outage(error):
+                if self.args.command in UNATTENDED and outage(error):
                     raise  # Keep the draft unpublished until acceptance can run.
                 state["failures"] += 1
                 if state["failures"] == 1:  # perhaps a usage limit; the next pass goes on from here
@@ -503,6 +532,9 @@ class Build(Ralph):
 
     def more_sections(self):
         lines, state = [], self.state["finish"].get("acceptance")
+        if self.state.get("reworked"):
+            lines += ["", "## Review comments", "", "Commits for review comments came after the acceptance scenarios and the "
+                      "cross-review, so neither covered them."]
         if state and state["results"]:
             lines += ["", "## Acceptance", "", f"{self.tally()}. They were written from the approved text before the build, by an agent "
                       "that built nothing, and the builder was told only which behaviour failed.", ""]

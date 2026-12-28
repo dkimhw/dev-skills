@@ -62,6 +62,10 @@ TIDIED = {"type": "object", "additionalProperties": False, "required": ["notes",
 OUTCOME = {"type": "object", "additionalProperties": False, "required": list(FIELDS), "properties": FIELDS}
 
 
+# Commands that nobody watches: a failure to reach GitHub or a model is raised, to be retried.
+UNATTENDED = ("watch", "daily")
+
+
 class Stop(Exception):
     """The run cannot go on. Work so far is kept."""
 
@@ -310,7 +314,7 @@ class Ralph:
                 self.base = f"origin/{self.base}"
             elif git("remote", "get-url", "origin", cwd=self.root, check=False) and git(
                     "ls-remote", "--heads", "origin", f"refs/heads/{self.base}", cwd=self.root,
-                    check=self.args.command == "watch", timeout=self.remote_timeout) != "":
+                    check=self.args.command in UNATTENDED, timeout=self.remote_timeout) != "":
                 raise Stop(f"origin could not be asked about {self.base}, so it is unknown whether the local branch is up to date")
         self.read_config()
         settings = git("config", "--get-regexp", r"(url|extraheader)", cwd=self.root, check=False) or ""
@@ -896,7 +900,8 @@ class Ralph:
             install_first = not failure and self.to_install(item) is not None
             if not install_first:
                 say("  Running the checks")
-                failure = failure or self.run_checks()
+                with self.refunded(current):
+                    failure = failure or self.run_checks()
             self.drop_unstaged()
             if failure:
                 failed("The checks failed.", failure)
@@ -927,12 +932,23 @@ class Ralph:
                     finding.update(state="unresolved", note=f"still open after {allowed} attempts")
             if install_first:
                 say("  Installing, and running the checks")
-                failure = self.install_for(item) or self.run_checks()
+                with self.refunded(current):
+                    failure = self.install_for(item) or self.run_checks()
                 self.drop_unstaged()
                 if failure:
                     failed("The checks failed.", failure)
                     continue
             return True
+
+    @staticmethod
+    @contextlib.contextmanager
+    def refunded(current):
+        """An attempt that is interrupted here is not used up, since nothing was learned about it."""
+        try:
+            yield
+        except KeyboardInterrupt:
+            current["attempts"] -= 1
+            raise
 
     def record_run(self, current, log, began):
         """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
@@ -1062,7 +1078,7 @@ class Ralph:
     def update(self):
         """Merge the base branch in if it has moved. Returns "merged", "current" (nothing to merge), or "stuck" (the reason is kept)."""
         target, finish = self.base.removeprefix("origin/"), self.state["finish"]
-        if self.base != target and not self.fetch(target, check=self.args.command == "watch"):
+        if self.base != target and not self.fetch(target, check=self.args.command in UNATTENDED):
             finish["stuck"] = {"conflict": False, "why": f"`{target}` could not be fetched, so it is unknown whether this still fits it."}
             say(f"  Could not fetch {target}")
             return "stuck"
@@ -1348,7 +1364,7 @@ class Ralph:
                     report = call(*command, *excluded)
                 result = report.get("results", [{"status": "not run", "reason": report.get("error")}])[0]
                 if result["status"] != "reviewed":
-                    if self.args.command == "watch" and outage(RemoteError(result["reason"])):
+                    if self.args.command in UNATTENDED and outage(RemoteError(result["reason"])):
                         raise RemoteError(result["reason"])
                     review["reason"] = result["reason"]
                     say(f"  Not run: {result['reason']}")
@@ -1469,6 +1485,10 @@ class Ralph:
             raise Busy(f"{found[0]['url']} is not this run's draft. {outcome}")
         return found
 
+    def opening(self, text):
+        """The description of a new pull request."""
+        return text
+
     def publish(self, tickets, waiting):
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
         self.confirm_approval()
@@ -1494,7 +1514,7 @@ class Ralph:
                 save_draft(self.folder, {"branch": self.branch, "base": target, "head": self.head(), "marker": marker})
                 text += f"\n{marker}"
             url = self.gh("pr", "create", "--draft", "--base", target, "--head", self.branch,
-                          "--title", plain(self.spec_title), "--body-file", "-", text=text).strip().splitlines()[-1]
+                          "--title", plain(self.spec_title), "--body-file", "-", text=self.opening(text)).strip().splitlines()[-1]
             number = int(url.rstrip("/").rsplit("/", 1)[1])
         if self.tracker.kind == "github":
             save_draft(self.folder, {"url": url})
@@ -1515,7 +1535,7 @@ class Ralph:
                 seen, checks = answer["headRefOid"] == self.head(), latest_checks(answer["statusCheckRollup"] or [])
                 errors = 0
             except (Stop, ValueError, subprocess.TimeoutExpired):  # GitHub did not answer, which is not the same as having no checks
-                if self.args.command == "watch":
+                if self.args.command in UNATTENDED:
                     raise  # the scheduler needs the cause to decide whether to retry
                 errors += 1
                 if errors > 5:
@@ -1701,6 +1721,12 @@ class Ralph:
 
     def run_alone(self, claims=None):
         """`run`, unless another process is working on this spec."""
+        with self.alone(claims):
+            return self.run()
+
+    @contextlib.contextmanager
+    def alone(self, claims=None):
+        """Work on this spec with no other process doing so, and keep what was learned."""
         owner = contextlib.nullcontext(claims) if claims is not None else Claims(self.root, self.args.base)
         with containment.only_one(self.folder / "lock") as lock, owner as self.claims:
             if lock is None:
@@ -1716,7 +1742,7 @@ class Ralph:
                     save_draft(self.folder, {"url": url})
                 self.reserve_tickets(self.tracker.tickets())
             try:
-                return self.run()
+                yield
             finally:
                 self.save()
 
