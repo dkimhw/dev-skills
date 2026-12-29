@@ -1,4 +1,4 @@
-"""Runs cross_review.py with fake `claude` and `codex` commands. No model is called."""
+"""Runs cross_review.py with fake reviewer commands. No model is called."""
 import json
 import os
 import shutil
@@ -20,7 +20,7 @@ from pathlib import Path
 leaked = "GH_TOKEN" in os.environ
 os.environ.update(json.loads(Path(sys.argv[0]).with_name("env.json").read_text()))  # reviewers get a cleaned environment
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(os.environ["FAKE"])
-if args[:2] in (["auth", "status"], ["login", "status"]):
+if args[:2] in (["auth", "status"], ["login", "status"], ["login", "--status"]):
     sys.exit(0 if cli in os.environ["LOGGED_IN"] else 1)
 if args[0] == "sandbox":
     sys.exit(0 if os.environ.get("SANDBOX", "1") == "1" else 1)
@@ -40,7 +40,13 @@ if answer == "fail":
 if answer == "out of usage":
     print(json.dumps({"type": "result", "is_error": True, "result": "Usage limit reached", "modelUsage": {}, "session_id": "s-1"}))
     sys.exit(1)
-if cli == "claude":
+if cli == "agy":
+    print(json.dumps({"event": "init", "init": {}}))
+    result = {"status": "SUCCESS", "structured_output": answer}
+    if answer == "canceled":
+        result.update(status="CANCELED", structured_output={"summary":"partial", "findings":[]})
+    print(json.dumps({"event": "result", "result": result}))
+elif cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
 else:
@@ -66,7 +72,7 @@ class CrossReview(unittest.TestCase):
         self.repo, self.fake, tools = self.tmp / "repo", self.tmp / "fake", self.tmp / "bin"
         for d in (self.repo, self.fake, tools):
             d.mkdir()
-        for cli in ("claude", "codex"):
+        for cli in ("claude", "codex", "agy"):
             (tools / cli).write_text(FAKE)
             (tools / cli).chmod(0o755)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake),
@@ -229,6 +235,67 @@ class Choosing(CrossReview):
         self.configure("no")
         report = self.diff(code=3, author="codex", model="gpt-x")
         self.assertIn("names no other codex model", report["results"][0]["reason"])
+
+
+class Antigravity(CrossReview):
+    def setUp(self):
+        super().setUp()
+        self.git("config", "--local", "dev.antigravityReviewModel", "gemini-test-high")
+        self.env["LOGGED_IN"] += " agy"
+
+    def test_codex_diff_uses_read_only_antigravity(self):
+        self.answers(answer(finding()))
+        report = self.diff(author="codex", model="gpt-x", GH_TOKEN="private")
+        result, = report["results"]
+        self.assertEqual((report["kind"], result["provider"], result["model"]),
+                         ("cross-provider", "Google", "gemini-test-high"))
+        self.assertEqual(report["waiting"][0]["problem"], "broken")
+        call, = self.calls()
+        self.assertEqual(call["cli"], "agy")
+        self.assertFalse(call["leaked"])
+        args = call["args"]
+        self.assertEqual(args[args.index("--model") + 1], "gemini-test-high")
+        self.assertIn("--json-schema", args)
+        self.assertIn("--disable-slash-commands", args)
+        settings = json.loads(args[args.index("--settings") + 1])
+        for rule in ("write_file(*)", "command(*)", "mcp(*)", "read_url(*)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+        self.assertIn("+new", json.loads(call["prompt"])["message"]["content"])
+        self.assertNotIn("+new", " ".join(args))
+
+    def test_spec_and_reverse_direction(self):
+        spec = self.tmp / "spec.md"
+        spec.write_text("Build it.")
+        result = self.script("spec", "--spec", str(spec), "--author", "codex", "--author-model", "gpt-x")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy"] * 3)
+        self.diff("--restart")
+        self.assertEqual(self.calls()[-1]["cli"], "codex")
+
+    def test_requires_base_and_current_consent(self):
+        self.configure("no")
+        self.diff(author="codex", code=3)
+        self.git("commit", "-qam", "opt out")
+        self.configure("yes")
+        self.diff("--base", "HEAD", author="codex", code=3)
+        self.assertFalse(self.calls())
+
+    def test_logged_out_does_not_send_to_claude(self):
+        result = self.diff(author="codex", LOGGED_IN="codex claude", code=3)
+        self.assertIn("agy login", result["results"][0]["reason"])
+        self.assertFalse(self.calls())
+
+    def test_invalid_model_does_not_fall_back_to_claude(self):
+        self.git("config", "--local", "dev.antigravityReviewModel", "claude-opus")
+        report = self.diff(author="codex", code=3)
+        self.assertIn("agy models", report["results"][0]["reason"])
+        self.assertFalse(self.calls())
+
+    def test_incomplete_output_is_not_a_clean_review(self):
+        self.answers("canceled", {"unexpected": True})
+        report = self.diff(author="codex", code=3)
+        self.assertEqual(report["results"][0]["status"], "not run")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
 
 
 class Running(CrossReview):

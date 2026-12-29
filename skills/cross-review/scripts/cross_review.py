@@ -68,10 +68,12 @@ def default_branch():
 
 
 def logged_in(cli):
-    command = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login", "status"]}[cli]
+    command = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login", "status"],
+               "agy": ["agy", "login", "--status"]}[cli]
     try:
         return bool(shutil.which(cli)) and subprocess.run(
-            command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode == 0
+            command, capture_output=True, timeout=20, stdin=subprocess.DEVNULL,
+            env=containment.clean_env(cli) if cli == "agy" else None).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -106,6 +108,14 @@ def choose(author, author_model, config, base_config):
     elif not agreed(base_config):
         # Otherwise a branch could grant itself permission.
         why = "the agreement to a second provider is not on the base branch yet"
+    elif author == "codex" and (model := git("config", "--local", "--get", "dev.antigravityReviewModel", check=False)):
+        # A local preference cannot grant consent. Never silently send this review to Claude.
+        model = model.strip()
+        if not re.fullmatch(r"gemini-[a-zA-Z0-9._-]+", model):
+            raise NotRun("Set dev.antigravityReviewModel to a Gemini model ID from agy models")
+        if not logged_in("agy"):
+            raise NotRun("Antigravity is unavailable. Install agy and run agy login")
+        return "agy", model, "cross-provider", "Antigravity selected in Git config"
     elif not logged_in(other):
         why = f"{other} is not installed or not logged in"
     else:
@@ -194,6 +204,29 @@ def ask_claude(prompt, model, cwd, schema=SCHEMA):
     raise NotRun(f"claude failed: {reason[:300]}")
 
 
+def ask_antigravity(prompt, model, cwd):
+    # Stream one turn over stdin. Diffs can exceed the OS limit for a single argument.
+    settings = {"toolPermission": "request-review", "permissions": {"deny": [
+        "command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]}}
+    command = ["agy", "--no-server", "--mode", "plan", "--sandbox", "--disable-slash-commands",
+               "--settings", json.dumps(settings), "--model", model, "--json-schema", json.dumps(SCHEMA),
+               "--input-format", "stream-json", "--output-format", "stream-json"]
+    message = {"event": "user", "message": {"content": prompt}}
+    code, out, err = run(command, json.dumps(message) + "\n", cwd)
+    try:
+        event = json.loads(out.strip().splitlines()[-1])
+        if event["event"] == "result":
+            result = event["result"]
+            if not code and result["status"] == "SUCCESS":
+                # The CLI enforces --model and rejects unknown IDs. Its result has no model field.
+                return result["structured_output"], model
+            if result.get("error"):
+                raise NotRun(f"agy failed: {str(result['error'])[:300]}")
+    except (ValueError, KeyError, TypeError, IndexError):
+        pass
+    raise NotRun(f"agy failed: {last_line(err) if err.strip() else 'no complete structured result'}")
+
+
 def ask_codex(prompt, model, cwd, schema=SCHEMA):
     with tempfile.TemporaryDirectory() as tmp:
         form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
@@ -237,14 +270,15 @@ def review(name, prompt, reviewer, author_model, cwd):
     reason = None
     for _attempt in range(2):
         try:
-            answer, used = (ask_claude if cli == "claude" else ask_codex)(prompt, model, cwd)
+            ask = {"claude": ask_claude, "codex": ask_codex, "agy": ask_antigravity}[cli]
+            answer, used = ask(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
             if (name == "codebase-fit" or kind == "code-review") and BLIND in answer["summary"]:
                 raise NotRun("it needs to read the repository, and could not")
             if kind == "cross-model" and family(used, cli) == family(author_model, cli):
                 raise NotRun(f"{used} answered, which is the model that did the work")
-            return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI"}[cli],
+            return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI", "agy": "Google"}[cli],
                     "model": used, **answer}
         except NotRun as error:
             reason = str(error)
@@ -444,7 +478,7 @@ def one_round(args, subject, spec, root, path):
     common = (PROMPTS / "common.md").read_text()
 
     def ask_all(reviewer, names):
-        can_read = reviewer[0] == "claude" or codex_can_read()
+        can_read = reviewer[0] != "codex" or codex_can_read()
         if not can_read:
             notes.append("Codex could not read the repository because its sandbox does not work on this machine")
         prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + access(can_read) + settled_text(ledger) + material for n in names]

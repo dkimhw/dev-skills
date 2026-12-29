@@ -11,6 +11,12 @@ A different model has different blind spots. It gets the spec or diff and the re
 
 The script is `scripts/cross_review.py` in this skill's folder. It picks the reviewer from `docs/agents/reviewers.md`, runs it read-only, and keeps count of rounds and findings. Other providers are used only with the consent recorded in that file; if the user wants to change that, they decide and the file is edited, for this repo only. It takes effect once it is on the base branch, so that a branch cannot grant itself permission.
 
+### Optional Antigravity reviewer
+
+For Codex-authored specs and diffs, a user can choose Google Antigravity in place of Claude. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli), run `agy login`, and choose a Gemini ID from `agy models`. Set it in the target clone, for example with `git config --local dev.antigravityReviewModel gemini-4-neon-high`.
+
+The setting applies across linked worktrees. Both the checkout and the base must still permit cross-provider review. An unavailable or signed-out Antigravity reports `not run`. The usual quota fallback to the author’s provider still applies. Builders and per-ticket reviews keep their existing settings. To restore the default, run `git config --local --unset dev.antigravityReviewModel`.
+
 ## 1. Run it
 
 Commit the work first; the reviewer works in a temporary copy that holds only files in git, and `notes` lists the ones left out. This keeps a stray `.env` out of its way; it is not a wall, because a Codex reviewer can read other files on the machine if it goes looking. Write the spec's text to a temporary file if it lives on a tracker.
