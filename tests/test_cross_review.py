@@ -467,7 +467,32 @@ class OpusFallback(CrossReview):
         self.assertIn("gpt-6.3-astra", self.calls()[0]["args"])
         self.assertIn("--agent", self.calls()[-1]["args"])
         self.assertNotIn("--effort", self.calls()[-1]["args"])
+        self.assertNotIn("effort", result)
         self.assertIn("gpt-6.3-astra", " ".join(report["notes"]))
+
+    def test_unset_fallback_preserves_primary_settings_and_existing_routes(self):
+        self.git("config", "--unset", "dev.antigravityReviewFallback")
+        self.answers("quota without status", "quota without status", answer())
+        report = self.diff(author="codex", model="gpt-x")
+        self.assertEqual(report["kind"], "same-provider")
+        first, retry, last = self.calls()
+        for call in (first, retry):
+            args = call["args"]
+            self.assertIn(self.neon, args)
+            self.assertNotIn("useG1Credits", json.loads(args[args.index("--settings") + 1]))
+        self.assertEqual(last["cli"], "codex")
+
+        self.answers("codex limit")
+        self.diff(author="agy", model=self.neon, code=3)
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex"])
+
+    def test_invalid_fallback_stops_before_review(self):
+        self.git("config", "dev.antigravityReviewFallback", "claude-opus-5.5-high")
+        for author, model in (("codex", "gpt-x"), ("agy", self.neon)):
+            result, = self.diff(author=author, model=model, code=3)["results"]
+            self.assertIn("dev.antigravityReviewFallback", result["reason"])
+            self.assertIn(self.opus, result["reason"])
+        self.assertFalse(self.calls())
 
     def test_neon_and_opus_both_exhausted_preserve_codex_fallback(self):
         self.answers(*["quota without status"] * 4, answer())
@@ -484,11 +509,19 @@ class OpusFallback(CrossReview):
 
     def test_no_switch_on_transient_or_authentication_failures(self):
         for error in ("fail", "error: 429 rate limit exceeded", "error: temporary capacity issue",
+                      "error: You've hit your rate limit. Retry later.",
                       "error: Quota exceeded for requests per minute"):
             self.answers(error)
             self.diff(author="codex", code=3)
             self.assertEqual(len(self.calls()), 2)
             self.assertTrue(all(self.neon in c["args"] for c in self.calls()))
+
+    def test_explicit_model_quota_exhaustion_switches_to_opus(self):
+        for error in ("Your model quota is exhausted", "You have exceeded your model quota."):
+            with self.subTest(error=error):
+                self.answers("error: " + error, "error: " + error, answer())
+                result, = self.diff(author="codex")["results"]
+                self.assertEqual(result["model"], self.opus)
 
     def test_fallback_requires_consent_and_login(self):
         self.answers("out of usage")

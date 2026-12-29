@@ -32,7 +32,7 @@ git config --local dev.antigravityReviewFallback claude-opus-5-5-high
 
 Check `agy usage` for the [quota groups](https://antigravity.google/docs/cli/commands/usage/) on your plan. With fallback enabled, these Antigravity reviews disable AI credit overages for the session. The script retries only the reviews that exhausted their quota. Other failures, including temporary rate limits and login errors, do not trigger Opus.
 
-These settings apply across linked worktrees. Both the checkout and the base must still permit cross-provider review. Builders and per-ticket reviews keep their existing settings. To remove either preference, use `git config --local --unset` followed by its key.
+These settings apply across linked worktrees. Both the checkout and the base must still permit cross-provider review. Builders and per-ticket reviews keep their existing settings. An invalid fallback stops the review before sending the spec or diff. To remove a preference, use `git config --local --unset` followed by its key.
 
 The Antigravity reviewer gets a temporary file-reading profile with no shell or web tools. Its read rules exclude existing paths outside the copy when the review starts. New files created beside the workspace during a review can fall outside those rules. Keep sensitive data out of shared temporary folders.
 

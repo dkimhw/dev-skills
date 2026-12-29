@@ -2616,7 +2616,8 @@ exec "{shutil.which('git')}" "$@"
 
     def test_provider_limit_during_branch_review_retries_before_publishing(self):
         self.issues({"1": self.labelled()})
-        self.plan(cross=[{"do": "crash"}] * 4 + [{}])  # twice from each provider
+        quota = {"do": "crash", "error": "You have exhausted your quota on this model"}
+        self.plan(cross=[quota] * 2 + [{"do": "crash"}] * 2 + [{}])  # twice from each provider
         self.start_watch()
         self.until(lambda: "retry in 1s" in self.output.read_text() or "pr" in self.github)
         self.assertNotIn("pr", self.github)

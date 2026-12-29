@@ -89,22 +89,19 @@ def family(model, cli):
 
 
 def out_of_usage(reason):
-    """A plan or quota that is used up, which waiting a moment will not change. Not a passing rate limit."""
-    return bool(re.search(r"usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|out of (?:extra )?usage|quota exceeded|insufficient_quota",
-                          str(reason), re.I))
+    """Quota errors shared by reviewer selection and unattended retries."""
+    return bool(re.search(
+        r"usage limit|hit your (?:[\w.-]+ ){0,3}limit\b|out of (?:extra )?usage|quota exceeded|insufficient_quota|"
+        r"(?:exhausted|exceeded) (?:your |the )?(?:model )?quota|quota (?:is |has been )?exhausted|"
+        r"quota limit (?:reached|exceeded)|reached (?:your |the )?quota limit|"
+        r"exhausted your capacity on this model.*quota", str(reason), re.I))
 
 
 def quota_failures(results):
     """Keep transient throttling separate from a spent model allowance."""
-    def exhausted(reason):
-        if re.search(r"per (?:second|minute)\b|\b(?:rpm|tpm)\b", reason, re.I):
-            return False
-        return out_of_usage(reason) or re.search(
-            r"exhausted (?:your |the )?(?:model )?quota|quota (?:has been )?exhausted|"
-            r"quota limit (?:reached|exceeded)|reached (?:your |the )?quota limit|"
-            r"exhausted your capacity on this model.*quota", reason, re.I)
-
-    return [r["review"] for r in results if r["status"] != "reviewed" and exhausted(r["reason"])]
+    transient = re.compile(r"\brate[ _-]?limit\b|per (?:second|minute)\b|\b(?:rpm|tpm)\b", re.I)
+    return [r["review"] for r in results if r["status"] != "reviewed"
+            and out_of_usage(r["reason"]) and not transient.search(r["reason"])]
 
 
 def opus_fallback(author, reviewer):
@@ -115,7 +112,12 @@ def opus_fallback(author, reviewer):
     astra = author == "agy" and cli == "codex" and model == "gpt-6.3-astra"
     if not (neon or astra):
         return False
-    return (git("config", "--local", "--get", "dev.antigravityReviewFallback", check=False) or "").strip() == AGY_OPUS
+    fallback = git("config", "--local", "--get", "dev.antigravityReviewFallback", check=False)
+    if fallback is None:
+        return False
+    if fallback.strip() != AGY_OPUS:
+        raise NotRun(f"Set dev.antigravityReviewFallback to {AGY_OPUS} or unset it")
+    return True
 
 
 def agreed(config):
@@ -563,11 +565,11 @@ def one_round(args, subject, spec, root, path):
     try:
         reviewer = choose(args.author, args.author_model, config_text,
                           git("show", f"{base}:docs/agents/reviewers.md", check=False) if base else "")
+        try_opus = opus_fallback(args.author, reviewer)
     except NotRun as error:
         reason = str(error)
         return 3, {"kind": None, "notes": notes, "results": [{"review": n, "status": "not run", "reason": reason} for n in names]}
     common = (PROMPTS / "common.md").read_text()
-    try_opus = opus_fallback(args.author, reviewer)
 
     def ask_all(reviewer, names):
         effort = "high" if args.author == "agy" and reviewer[0] == "codex" else None
