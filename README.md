@@ -53,6 +53,10 @@ Run a skill with `$dev:tdd`.
 
 If you also have mattpocock-skills installed, the two overlap: both offer `tdd`, `code-review`, `implement` and others. Use the `dev:` names, or remove the older set.
 
+**Antigravity CLI (cross-review only)**
+
+To run cross-review from Antigravity, copy `skills/cross-review/` into `~/.gemini/antigravity-cli/skills/cross-review/`. Copy both `containment.py` and `guard.py` from `skills/setup/scripts/` into `~/.gemini/antigravity-cli/skills/setup/scripts/`. Follow the [pairing instructions](skills/cross-review/SKILL.md#pairing-antigravity-and-codex) in each clone where you want Neon and Codex to review each other's work.
+
 ## Update
 
 | | Command |

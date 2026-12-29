@@ -22,7 +22,8 @@ KEEP = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", 
 NETWORK = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"}
 LOGIN = {"claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
                     "CLAUDE_CONFIG_DIR"},
-         "codex": {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}}
+         "codex": {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"},
+         "agy": set()}  # Antigravity uses the saved login under HOME.
 
 
 def clean_env(cli=None):

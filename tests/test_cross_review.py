@@ -1,4 +1,4 @@
-"""Runs cross_review.py with fake `claude` and `codex` commands. No model is called."""
+"""Runs cross_review.py with fake reviewer commands. No model is called."""
 import json
 import os
 import shutil
@@ -20,16 +20,23 @@ from pathlib import Path
 leaked = "GH_TOKEN" in os.environ
 os.environ.update(json.loads(Path(sys.argv[0]).with_name("env.json").read_text()))  # reviewers get a cleaned environment
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(os.environ["FAKE"])
-if args[:2] in (["auth", "status"], ["login", "status"]):
+if args[:2] in (["auth", "status"], ["login", "status"], ["login", "--status"]):
     sys.exit(0 if cli in os.environ["LOGGED_IN"] else 1)
 if args[0] == "sandbox":
     sys.exit(0 if os.environ.get("SANDBOX", "1") == "1" else 1)
 prompt = sys.stdin.read()
+repo = Path("repo") if cli == "agy" and "--agent" in args else Path(".")
+profile = (Path(".agents/agents") / (args[args.index("--agent")+1] + ".md")).read_text() if "--agent" in args else ""
+if cli == "agy":
+    pos = args.index("--settings") + 1
+    if not args[pos].startswith("{"):
+        args[pos] = Path(args[pos]).read_text()
 with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = len(log.readlines())
-    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
+    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": os.getcwd(),
+                          "profile": profile, "files": sorted(os.listdir(repo)), "a": (repo / "a.py").read_text()}) + "\n")
 answers = json.loads((fake / "answers.json").read_text())
 answer = answers[min(count, len(answers) - 1)]
 if answer == "hang":
@@ -40,11 +47,25 @@ if answer == "fail":
 if answer == "out of usage":
     print(json.dumps({"type": "result", "is_error": True, "result": "Usage limit reached", "modelUsage": {}, "session_id": "s-1"}))
     sys.exit(1)
-if cli == "claude":
+if cli == "agy":
+    print(json.dumps({"event": "init", "init": {}}))
+    if answer == "null result":
+        print(json.dumps({"event": "result", "result": None}))
+        sys.exit(1)
+    if answer == "quota without status":
+        print(json.dumps({"event": "result", "result": {"error": "quota exceeded"}}))
+        sys.exit(0)
+    result = {"status": "SUCCESS", "structured_output": answer}
+    if answer == "canceled":
+        result.update(status="CANCELED", structured_output={"summary":"partial", "findings":[]})
+    print(json.dumps({"event": "result", "result": result}))
+elif cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
 else:
-    print(f"--------\nmodel: {os.environ.get('CODEX_USED', 'gpt-x')}\n--------", file=sys.stderr)
+    requested = args[args.index("-m") + 1] if "-m" in args else "gpt-x"
+    effort = args[args.index("--effort") + 1] if "--effort" in args else "default"
+    print(f"--------\nmodel: {os.environ.get('CODEX_USED', requested)}\nreasoning effort: {os.environ.get('EFFORT_USED', effort)}\n--------", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 '''
 
@@ -66,7 +87,7 @@ class CrossReview(unittest.TestCase):
         self.repo, self.fake, tools = self.tmp / "repo", self.tmp / "fake", self.tmp / "bin"
         for d in (self.repo, self.fake, tools):
             d.mkdir()
-        for cli in ("claude", "codex"):
+        for cli in ("claude", "codex", "agy"):
             (tools / cli).write_text(FAKE)
             (tools / cli).chmod(0o755)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake),
@@ -229,6 +250,169 @@ class Choosing(CrossReview):
         self.configure("no")
         report = self.diff(code=3, author="codex", model="gpt-x")
         self.assertIn("names no other codex model", report["results"][0]["reason"])
+
+
+class Antigravity(CrossReview):
+    def setUp(self):
+        super().setUp()
+        self.git("config", "--local", "dev.antigravityReviewModel", "gemini-test-high")
+        self.env["LOGGED_IN"] += " agy"
+
+    def test_codex_diff_uses_read_only_antigravity(self):
+        self.answers(answer(finding()))
+        report = self.diff(author="codex", model="gpt-x", GH_TOKEN="private")
+        result, = report["results"]
+        self.assertEqual((report["kind"], result["provider"], result["model"]),
+                         ("cross-provider", "Google", "gemini-test-high"))
+        self.assertEqual(report["waiting"][0]["problem"], "broken")
+        call, = self.calls()
+        self.assertEqual(call["cli"], "agy")
+        self.assertFalse(call["leaked"])
+        args = call["args"]
+        self.assertEqual(args[args.index("--model") + 1], "gemini-test-high")
+        self.assertIn("--json-schema", args)
+        self.assertIn("--disable-slash-commands", args)
+        settings = json.loads(args[args.index("--settings") + 1])
+        for rule in ("write_file(*)", "command(*)", "mcp(*)", "read_url(*)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+        self.assertIn("+new", json.loads(call["prompt"])["message"]["content"])
+        self.assertNotIn("+new", " ".join(args))
+
+    def test_spec_and_reverse_direction(self):
+        spec = self.tmp / "spec.md"
+        spec.write_text("Build it.")
+        result = self.script("spec", "--spec", str(spec), "--author", "codex", "--author-model", "gpt-x")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy"] * 3)
+        self.diff("--restart")
+        self.assertEqual(self.calls()[-1]["cli"], "codex")
+
+    def test_antigravity_profile_is_independent_of_reviewed_files(self):
+        (self.repo / ".agents").symlink_to(self.tmp, target_is_directory=True)
+        (self.repo / "outside").symlink_to(self.tmp / "private")
+        self.git("add", ".agents", "outside")
+        self.diff(author="codex", model="gpt-x")
+        call, = self.calls()
+        self.assertIn("--agent", call["args"])
+        self.assertIn("excludeDefaultComponents: true", call["profile"])
+        self.assertIn('tools: ["view_file", "list_dir", "grep_search", "find_by_name", "finish"]', call["profile"])
+        self.assertNotIn("outside", call["files"])
+        self.assertFalse((self.tmp / "agents").exists())
+        settings = json.loads(call["args"][call["args"].index("--settings") + 1])
+        self.assertEqual(settings["agentMode"], "")
+        self.assertEqual(settings["permissions"]["allow"], [f"read_file({call['cwd']}/repo)"])
+        self.assertIn(f"{call['cwd']}/repo", call["prompt"])
+        self.assertIn(f"read_file({self.tmp.resolve()})", settings["permissions"]["deny"])
+        self.assertIn(f"read_file({Path(call['cwd']).parent / 'index'})", settings["permissions"]["deny"])
+
+    def test_subdirectory_and_symlinked_temp_root(self):
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        alias = self.tmp / "alias"
+        alias.symlink_to(scratch, target_is_directory=True)
+        (self.repo / "internal").symlink_to("a.py")
+        self.git("add", "internal")
+        sub = self.repo / "sub"
+        sub.mkdir()
+        self.env_file.write_text(json.dumps(self.env))
+        result = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "codex",
+                                 "--author-model", "gpt-x"], cwd=sub, env={**self.env, "TMPDIR": str(alias)},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        call, = self.calls()
+        self.assertIn("internal", call["files"])
+        rules = json.loads(call["args"][call["args"].index("--settings") + 1])["permissions"]
+        self.assertIn(f"read_file({self.repo.resolve()})", rules["deny"])
+        self.assertNotIn(f"read_file({alias})", rules["deny"])
+        self.assertEqual(rules["allow"], [f"read_file({call['cwd']}/repo)"])
+
+    def test_quota_error_without_status_still_reaches_codex_fallback(self):
+        self.answers("quota without status", "quota without status", answer())
+        result = self.diff(author="codex", model="gpt-x")
+        self.assertEqual(result["kind"], "same-provider")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy", "codex"])
+
+    def test_requires_base_and_current_consent(self):
+        self.configure("no")
+        self.diff(author="codex", code=3)
+        self.git("commit", "-qam", "opt out")
+        self.configure("yes")
+        self.diff("--base", "HEAD", author="codex", code=3)
+        self.assertFalse(self.calls())
+
+    def test_logged_out_does_not_send_to_claude(self):
+        result = self.diff(author="codex", LOGGED_IN="codex claude", code=3)
+        self.assertIn("agy login", result["results"][0]["reason"])
+        self.assertFalse(self.calls())
+
+    def test_invalid_model_does_not_fall_back_to_claude(self):
+        self.git("config", "--local", "dev.antigravityReviewModel", "claude-opus")
+        report = self.diff(author="codex", code=3)
+        self.assertIn("agy models", report["results"][0]["reason"])
+        self.assertFalse(self.calls())
+
+    def test_incomplete_output_is_not_a_clean_review(self):
+        self.answers("canceled", {"unexpected": True})
+        report = self.diff(author="codex", code=3)
+        self.assertEqual(report["results"][0]["status"], "not run")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
+
+    def test_failed_null_result_retries_then_reports_not_run(self):
+        self.answers("null result")
+        report = self.diff(author="codex", code=3)
+        self.assertIn("no complete structured result", report["results"][0]["reason"])
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
+
+
+class Neon(CrossReview):
+    def setUp(self):
+        super().setUp()
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-6.3-astra")
+
+    def neon(self, **kwargs):
+        return self.diff(author="agy", model="gemini-4-neon-high", **kwargs)
+
+    def test_pins_model_and_effort_only_for_neon(self):
+        result, = self.neon()["results"]
+        self.assertEqual((result["provider"], result["model"], result["effort"]), ("OpenAI", "gpt-6.3-astra", "high"))
+        call, = self.calls()
+        self.assertEqual(call["cli"], "codex")
+        args = call["args"]
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6.3-astra")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn('permissions.dev.extends=":read-only"', args)
+        self.diff("--restart", author="claude")
+        self.assertNotIn("--effort", self.calls()[-1]["args"])
+
+    def test_neon_spec(self):
+        spec = self.tmp / "neon.md"
+        spec.write_text("Build it.")
+        result = self.script("spec", "--spec", str(spec), "--author", "agy", "--author-model", "gemini-4-neon-xhigh")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual([r["effort"] for r in json.loads(result.stdout)["results"]], ["high"] * 3)
+
+    def test_unavailable_or_different_reviewer_is_not_counted(self):
+        for env in ({"CODEX_USED": "another-model"}, {"EFFORT_USED": "medium"}, {"LOGGED_IN": "agy claude"}):
+            with self.subTest(env=env):
+                result, = self.neon(code=3, **env)["results"]
+                self.assertEqual(result["status"], "not run")
+        self.assertTrue(all(c["cli"] == "codex" for c in self.calls()))
+
+    def test_quota_does_not_send_neon_its_own_work(self):
+        self.answers("out of usage", "out of usage", answer())
+        self.neon(code=3)
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex"])
+
+    def test_needs_local_opt_in_and_consent(self):
+        self.diff(author="agy", model="gemini-4-carbon-high", code=3)
+        self.configure("no")
+        self.neon(code=3)
+        self.git("commit", "-qam", "opt out")
+        self.configure("yes")
+        self.diff("--base", "HEAD", author="agy", model="neon", code=3)
+        self.git("config", "--unset", "dev.neonReviewModel")
+        self.neon(code=3)
+        self.assertFalse(self.calls())
 
 
 class Running(CrossReview):

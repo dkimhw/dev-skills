@@ -11,6 +11,16 @@ A different model has different blind spots. It gets the spec or diff and the re
 
 The script is `scripts/cross_review.py` in this skill's folder. It picks the reviewer from `docs/agents/reviewers.md`, runs it read-only, and keeps count of rounds and findings. Other providers are used only with the consent recorded in that file; if the user wants to change that, they decide and the file is edited, for this repo only. It takes effect once it is on the base branch, so that a branch cannot grant itself permission.
 
+### Pairing Antigravity and Codex
+
+For Codex-authored specs and diffs, a user can choose Google Antigravity in place of Claude. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli), run `agy login`, and choose a Gemini ID from `agy models`. Set it in the target clone, for example with `git config --local dev.antigravityReviewModel gemini-4-neon-high`.
+
+For Neon-authored work, choose a Codex model with `git config --local dev.neonReviewModel gpt-6.3-astra`. The reviewer runs with high reasoning effort. If Codex cannot confirm the selected model and effort, report the review as `not run`.
+
+These settings apply across linked worktrees. Both the checkout and the base must still permit cross-provider review. Builders and per-ticket reviews keep their existing settings. To remove either preference, use `git config --local --unset` followed by its key.
+
+The Antigravity reviewer gets a temporary file-reading profile with no shell or web tools. Its read rules exclude existing paths outside the copy when the review starts. New files created beside the workspace during a review can fall outside those rules. Keep sensitive data out of shared temporary folders.
+
 ## 1. Run it
 
 Commit the work first; the reviewer works in a temporary copy that holds only files in git, and `notes` lists the ones left out. This keeps a stray `.env` out of its way; it is not a wall, because a Codex reviewer can read other files on the machine if it goes looking. Write the spec's text to a temporary file if it lives on a tracker.
@@ -23,7 +33,7 @@ python3 <this skill's folder>/scripts/cross_review.py diff --base <default branc
 python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subject spec-<id> --author <cli> --author-model <model>
 ```
 
-- `--author` is `claude` or `codex`, and `--author-model` is the model that did the work: yours, if you did it. Use the short name for Claude, such as `opus`.
+- Use the CLI and model that wrote the work. For Antigravity Neon, use `--author agy --author-model gemini-4-neon-high` with the actual Neon model ID. For Codex use `--author codex` and its model ID. For Claude use `--author claude` and a short model name such as `opus`.
 - Leave out `--spec` for a diff only if there is none.
 - If the diff is over the size limit, leave out generated files with `--exclude <path>`.
 - It can take several minutes. Run it in the background if you can, or allow up to 30 minutes.
@@ -31,7 +41,7 @@ python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subje
 
 Pass on nothing else. The script has no option for explaining your work to the reviewer, on purpose.
 
-If the other provider has reached its usage limit, the script has the author's own provider review instead, and says so in `notes`.
+If the other provider has reached its usage limit, the script uses the author's own provider and says so in `notes`. Neon-authored work requires the configured Codex reviewer even on quota failure. Report any missing reviews.
 
 If a review comes back `not run`, it was already tried twice. Report the reason. It is not the same as a review with no findings, so do not replace it with your own opinion.
 
