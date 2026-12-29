@@ -25,11 +25,14 @@ if args[:2] in (["auth", "status"], ["login", "status"], ["login", "--status"]):
 if args[0] == "sandbox":
     sys.exit(0 if os.environ.get("SANDBOX", "1") == "1" else 1)
 prompt = sys.stdin.read()
+repo = Path("repo") if cli == "agy" and "--agent" in args else Path(".")
+profile = (Path(".agents/agents") / (args[args.index("--agent")+1] + ".md")).read_text() if "--agent" in args else ""
 with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
     count = len(log.readlines())
-    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": os.getcwd(), "files": sorted(os.listdir()), "a": Path("a.py").read_text()}) + "\n")
+    log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": os.getcwd(),
+                          "profile": profile, "files": sorted(os.listdir(repo)), "a": (repo / "a.py").read_text()}) + "\n")
 answers = json.loads((fake / "answers.json").read_text())
 answer = answers[min(count, len(answers) - 1)]
 if answer == "hang":
@@ -42,6 +45,9 @@ if answer == "out of usage":
     sys.exit(1)
 if cli == "agy":
     print(json.dumps({"event": "init", "init": {}}))
+    if answer == "null result":
+        print(json.dumps({"event": "result", "result": None}))
+        sys.exit(1)
     result = {"status": "SUCCESS", "structured_output": answer}
     if answer == "canceled":
         result.update(status="CANCELED", structured_output={"summary":"partial", "findings":[]})
@@ -274,6 +280,23 @@ class Antigravity(CrossReview):
         self.diff("--restart")
         self.assertEqual(self.calls()[-1]["cli"], "codex")
 
+    def test_antigravity_profile_is_independent_of_reviewed_files(self):
+        (self.repo / ".agents").symlink_to(self.tmp, target_is_directory=True)
+        (self.repo / "outside").symlink_to(self.tmp / "private")
+        self.git("add", ".agents", "outside")
+        self.diff(author="codex", model="gpt-x")
+        call, = self.calls()
+        self.assertIn("--agent", call["args"])
+        self.assertIn("excludeDefaultComponents: true", call["profile"])
+        self.assertIn('tools: ["view_file", "list_dir", "grep_search", "find_by_name", "finish"]', call["profile"])
+        self.assertNotIn("outside", call["files"])
+        self.assertFalse((self.tmp / "agents").exists())
+        settings = json.loads(call["args"][call["args"].index("--settings") + 1])
+        self.assertEqual(settings["agentMode"], "")
+        self.assertEqual(settings["permissions"]["allow"], [f"read_file({call['cwd']}/repo)"])
+        self.assertIn(f"{call['cwd']}/repo", call["prompt"])
+        self.assertIn(f"read_file({self.tmp})", settings["permissions"]["deny"])
+
     def test_requires_base_and_current_consent(self):
         self.configure("no")
         self.diff(author="codex", code=3)
@@ -297,6 +320,12 @@ class Antigravity(CrossReview):
         self.answers("canceled", {"unexpected": True})
         report = self.diff(author="codex", code=3)
         self.assertEqual(report["results"][0]["status"], "not run")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
+
+    def test_failed_null_result_retries_then_reports_not_run(self):
+        self.answers("null result")
+        report = self.diff(author="codex", code=3)
+        self.assertIn("no complete structured result", report["results"][0]["reason"])
         self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
 
 
