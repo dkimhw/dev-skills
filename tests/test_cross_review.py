@@ -27,6 +27,10 @@ if args[0] == "sandbox":
 prompt = sys.stdin.read()
 repo = Path("repo") if cli == "agy" and "--agent" in args else Path(".")
 profile = (Path(".agents/agents") / (args[args.index("--agent")+1] + ".md")).read_text() if "--agent" in args else ""
+if cli == "agy":
+    pos = args.index("--settings") + 1
+    if not args[pos].startswith("{"):
+        args[pos] = Path(args[pos]).read_text()
 with open(fake / "log", "a+") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
     log.seek(0)
@@ -48,6 +52,9 @@ if cli == "agy":
     if answer == "null result":
         print(json.dumps({"event": "result", "result": None}))
         sys.exit(1)
+    if answer == "quota without status":
+        print(json.dumps({"event": "result", "result": {"error": "quota exceeded"}}))
+        sys.exit(0)
     result = {"status": "SUCCESS", "structured_output": answer}
     if answer == "canceled":
         result.update(status="CANCELED", structured_output={"summary":"partial", "findings":[]})
@@ -295,7 +302,35 @@ class Antigravity(CrossReview):
         self.assertEqual(settings["agentMode"], "")
         self.assertEqual(settings["permissions"]["allow"], [f"read_file({call['cwd']}/repo)"])
         self.assertIn(f"{call['cwd']}/repo", call["prompt"])
-        self.assertIn(f"read_file({self.tmp})", settings["permissions"]["deny"])
+        self.assertIn(f"read_file({self.tmp.resolve()})", settings["permissions"]["deny"])
+        self.assertIn(f"read_file({Path(call['cwd']).parent / 'index'})", settings["permissions"]["deny"])
+
+    def test_subdirectory_and_symlinked_temp_root(self):
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        alias = self.tmp / "alias"
+        alias.symlink_to(scratch, target_is_directory=True)
+        (self.repo / "internal").symlink_to("a.py")
+        self.git("add", "internal")
+        sub = self.repo / "sub"
+        sub.mkdir()
+        self.env_file.write_text(json.dumps(self.env))
+        result = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "codex",
+                                 "--author-model", "gpt-x"], cwd=sub, env={**self.env, "TMPDIR": str(alias)},
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        call, = self.calls()
+        self.assertIn("internal", call["files"])
+        rules = json.loads(call["args"][call["args"].index("--settings") + 1])["permissions"]
+        self.assertIn(f"read_file({self.repo.resolve()})", rules["deny"])
+        self.assertNotIn(f"read_file({alias})", rules["deny"])
+        self.assertEqual(rules["allow"], [f"read_file({call['cwd']}/repo)"])
+
+    def test_quota_error_without_status_still_reaches_codex_fallback(self):
+        self.answers("quota without status", "quota without status", answer())
+        result = self.diff(author="codex", model="gpt-x")
+        self.assertEqual(result["kind"], "same-provider")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy", "codex"])
 
     def test_requires_base_and_current_consent(self):
         self.configure("no")
