@@ -50,7 +50,9 @@ elif cli == "claude":
     model = os.environ.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
     print(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}))
 else:
-    print(f"--------\nmodel: {os.environ.get('CODEX_USED', 'gpt-x')}\n--------", file=sys.stderr)
+    requested = args[args.index("-m") + 1] if "-m" in args else "gpt-x"
+    effort = args[args.index("--effort") + 1] if "--effort" in args else "default"
+    print(f"--------\nmodel: {os.environ.get('CODEX_USED', requested)}\nreasoning effort: {os.environ.get('EFFORT_USED', effort)}\n--------", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 '''
 
@@ -296,6 +298,57 @@ class Antigravity(CrossReview):
         report = self.diff(author="codex", code=3)
         self.assertEqual(report["results"][0]["status"], "not run")
         self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
+
+
+class Neon(CrossReview):
+    def setUp(self):
+        super().setUp()
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-6.3-astra")
+
+    def neon(self, **kwargs):
+        return self.diff(author="agy", model="gemini-4-neon-high", **kwargs)
+
+    def test_pins_model_and_effort_only_for_neon(self):
+        result, = self.neon()["results"]
+        self.assertEqual((result["provider"], result["model"], result["effort"]), ("OpenAI", "gpt-6.3-astra", "high"))
+        call, = self.calls()
+        self.assertEqual(call["cli"], "codex")
+        args = call["args"]
+        self.assertEqual(args[args.index("-m") + 1], "gpt-6.3-astra")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn('permissions.dev.extends=":read-only"', args)
+        self.diff("--restart", author="claude")
+        self.assertNotIn("--effort", self.calls()[-1]["args"])
+
+    def test_neon_spec(self):
+        spec = self.tmp / "neon.md"
+        spec.write_text("Build it.")
+        result = self.script("spec", "--spec", str(spec), "--author", "agy", "--author-model", "gemini-4-neon-xhigh")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual([r["effort"] for r in json.loads(result.stdout)["results"]], ["high"] * 3)
+
+    def test_unavailable_or_different_reviewer_is_not_counted(self):
+        for env in ({"CODEX_USED": "another-model"}, {"EFFORT_USED": "medium"}, {"LOGGED_IN": "agy claude"}):
+            with self.subTest(env=env):
+                result, = self.neon(code=3, **env)["results"]
+                self.assertEqual(result["status"], "not run")
+        self.assertTrue(all(c["cli"] == "codex" for c in self.calls()))
+
+    def test_quota_does_not_send_neon_its_own_work(self):
+        self.answers("out of usage", "out of usage", answer())
+        self.neon(code=3)
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex"])
+
+    def test_needs_local_opt_in_and_consent(self):
+        self.diff(author="agy", model="gemini-4-carbon-high", code=3)
+        self.configure("no")
+        self.neon(code=3)
+        self.git("commit", "-qam", "opt out")
+        self.configure("yes")
+        self.diff("--base", "HEAD", author="agy", model="neon", code=3)
+        self.git("config", "--unset", "dev.neonReviewModel")
+        self.neon(code=3)
+        self.assertFalse(self.calls())
 
 
 class Running(CrossReview):

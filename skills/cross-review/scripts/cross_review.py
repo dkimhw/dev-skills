@@ -102,12 +102,21 @@ def agreed(config):
 
 def choose(author, author_model, config, base_config):
     """Return (cli, model or None for its default, kind, why)."""
-    other = "codex" if author == "claude" else "claude"
+    other = "claude" if author == "codex" else "codex"
     if not agreed(config):
         why = "this repo has not agreed to a second provider"
     elif not agreed(base_config):
         # Otherwise a branch could grant itself permission.
         why = "the agreement to a second provider is not on the base branch yet"
+    elif author == "agy":
+        if not re.fullmatch(r"(?:gemini-4-)?neon(?:-\w+)?", author_model, re.I):
+            raise NotRun("Only Neon-authored work has an Antigravity author route")
+        model = (git("config", "--local", "--get", "dev.neonReviewModel", check=False) or "").strip()
+        if not re.fullmatch(r"gpt-[a-zA-Z0-9._-]+", model):
+            raise NotRun("Set dev.neonReviewModel to a Codex model ID in this clone")
+        if not logged_in("codex"):
+            raise NotRun("Codex is unavailable. Install codex and run codex login")
+        return "codex", model, "cross-provider", "Codex selected for Neon work in Git config"
     elif author == "codex" and (model := git("config", "--local", "--get", "dev.antigravityReviewModel", check=False)):
         # A local preference cannot grant consent. Never silently send this review to Claude.
         model = model.strip()
@@ -120,6 +129,8 @@ def choose(author, author_model, config, base_config):
         why = f"{other} is not installed or not logged in"
     else:
         return other, None, "cross-provider", "second provider agreed to and available"
+    if author == "agy":
+        raise NotRun(why)
     return own_provider(author, author_model, config, why)
 
 
@@ -227,17 +238,27 @@ def ask_antigravity(prompt, model, cwd):
     raise NotRun(f"agy failed: {last_line(err) if err.strip() else 'no complete structured result'}")
 
 
-def ask_codex(prompt, model, cwd, schema=SCHEMA):
+def ask_codex(prompt, model, cwd, schema=SCHEMA, *, effort=None):
     with tempfile.TemporaryDirectory() as tmp:
         form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
         form.write_text(json.dumps(schema))
         command = [*containment.codex_exec(cwd, write=False), "--output-schema", str(form), "-o", str(answer)]
-        code, out, err = run(command + (["-m", model] if model else []) + ["-"], prompt, cwd)
+        if model:
+            command += ["-m", model]
+        if effort:
+            command += ["--effort", effort]
+        code, out, err = run(command + ["-"], prompt, cwd)
         if code or not answer.exists():
             raise NotRun(f"codex failed: {last_line(out, err)}")
-        header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
+        # Inspect the CLI's settings block only. Later output can include the untrusted prompt.
+        settings = re.search(r"^--------\n(.*?)^--------$", err, re.M | re.S)
+        info = settings.group(1) if settings else err
+        header = re.search(r"^model:[ \t]+(\S.*)$", info, re.M)
         if not header:
             raise NotRun("codex did not say which model answered")
+        if effort and (not settings or header.group(1).strip() != model or
+                       f"reasoning effort: {effort}" not in info.splitlines()):
+            raise NotRun(f"codex did not confirm {model} with {effort} reasoning effort")
         try:
             return json.loads(answer.read_text()), header.group(1).strip()
         except ValueError:
@@ -265,13 +286,15 @@ def codex_reads():
         return False
 
 
-def review(name, prompt, reviewer, author_model, cwd):
+def review(name, prompt, reviewer, author_model, cwd, *, effort=None):
     cli, model, kind, _ = reviewer
     reason = None
     for _attempt in range(2):
         try:
-            ask = {"claude": ask_claude, "codex": ask_codex, "agy": ask_antigravity}[cli]
-            answer, used = ask(prompt, model, cwd)
+            if cli == "codex":
+                answer, used = ask_codex(prompt, model, cwd, effort=effort)
+            else:
+                answer, used = (ask_claude if cli == "claude" else ask_antigravity)(prompt, model, cwd)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
             if (name == "codebase-fit" or kind == "code-review") and BLIND in answer["summary"]:
@@ -279,7 +302,7 @@ def review(name, prompt, reviewer, author_model, cwd):
             if kind == "cross-model" and family(used, cli) == family(author_model, cli):
                 raise NotRun(f"{used} answered, which is the model that did the work")
             return {"review": name, "status": "reviewed", "provider": {"claude": "Anthropic", "codex": "OpenAI", "agy": "Google"}[cli],
-                    "model": used, **answer}
+                    "model": used, **({"effort": effort} if effort else {}), **answer}
         except NotRun as error:
             reason = str(error)
     return {"review": name, "status": "not run", "reason": f"{reason} (tried twice)"}
@@ -478,6 +501,7 @@ def one_round(args, subject, spec, root, path):
     common = (PROMPTS / "common.md").read_text()
 
     def ask_all(reviewer, names):
+        effort = "high" if args.author == "agy" else None
         can_read = reviewer[0] != "codex" or codex_can_read()
         if not can_read:
             notes.append("Codex could not read the repository because its sandbox does not work on this machine")
@@ -486,11 +510,11 @@ def one_round(args, subject, spec, root, path):
             copy = copy_tracked(root, folder)
             return list(pool.map(
                 lambda n, p: {"review": n, "status": "not run", "reason": "it needs to read the repository, and could not"}
-                if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy), names, prompts))
+                if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy, effort=effort), names, prompts))
 
     results = ask_all(reviewer, names)
     spent = [r["review"] for r in results if r["status"] != "reviewed" and out_of_usage(r["reason"])]
-    if spent and reviewer[2] == "cross-provider":
+    if spent and reviewer[2] == "cross-provider" and args.author != "agy":
         why = f"{reviewer[0]} has reached its usage limit"
         try:
             instead = own_provider(args.author, args.author_model, config_text, why)
@@ -525,7 +549,7 @@ def main():
                            help="leave out a generated file, such as a lockfile; repeatable")
             p.add_argument("--base", required=True, help="review the changes since here; consent is also read from here")
         p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
-        p.add_argument("--author", choices=["claude", "codex"], required=True, help="the CLI that did the work")
+        p.add_argument("--author", choices=["claude", "codex", "agy"], required=True, help="the CLI that did the work")
         p.add_argument("--author-model", required=True, help="the model that did the work, such as opus")
         p.add_argument("--restart", action="store_true", help="forget earlier rounds")
     for name in ("settle", "status"):
