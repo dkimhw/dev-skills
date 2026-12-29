@@ -13,11 +13,26 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 ### Pairing Antigravity and Codex
 
-For Codex-authored specs and diffs, a user can choose Google Antigravity in place of Claude. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli), run `agy login`, and choose a Gemini ID from `agy models`. Set it in the target clone, for example with `git config --local dev.antigravityReviewModel gemini-4-neon-high`.
+For Codex-authored specs and diffs, install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) and run `agy login`. Choose a Gemini ID from `agy models` or select Claude Opus 5.5 High through Antigravity with `git config --local dev.antigravityReviewModel claude-opus-5-5-high`.
 
 For Neon-authored work, choose a Codex model with `git config --local dev.neonReviewModel gpt-6.3-astra`. The reviewer runs with high reasoning effort. If Codex cannot confirm the selected model and effort, report the review as `not run`.
 
-These settings apply across linked worktrees. Both the checkout and the base must still permit cross-provider review. Builders and per-ticket reviews keep their existing settings. To remove either preference, use `git config --local --unset` followed by its key.
+To pair Neon High and Astra High with Opus 5.5 High as their quota fallback, run these commands in the target clone.
+
+```sh
+git config --local dev.antigravityReviewModel gemini-4-neon-high
+git config --local dev.neonReviewModel gpt-6.3-astra
+git config --local dev.antigravityReviewFallback claude-opus-5-5-high
+```
+
+| Author | First reviewer | If that reviewer exhausts its quota |
+|---|---|---|
+| Codex | Gemini Neon via `agy` | Opus 5.5 High via `agy` |
+| Gemini Neon | GPT-6.3-Astra High via `codex` | Opus 5.5 High via `agy` |
+
+Check `agy usage` for the [quota groups](https://antigravity.google/docs/cli/commands/usage/) on your plan. With fallback enabled, these Antigravity reviews disable AI credit overages for the session. The script retries only the reviews that exhausted their quota. Other failures, including temporary rate limits and login errors, do not trigger Opus.
+
+These settings apply across linked worktrees. Both the checkout and the base must still permit cross-provider review. Builders and per-ticket reviews keep their existing settings. An invalid fallback stops the review before sending the spec or diff. To remove a preference, use `git config --local --unset` followed by its key.
 
 The Antigravity reviewer gets a temporary file-reading profile with no shell or web tools. Its read rules exclude existing paths outside the copy when the review starts. New files created beside the workspace during a review can fall outside those rules. Keep sensitive data out of shared temporary folders.
 
@@ -41,7 +56,7 @@ python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subje
 
 Pass on nothing else. The script has no option for explaining your work to the reviewer, on purpose.
 
-If the other provider has reached its usage limit, the script uses the author's own provider and says so in `notes`. Neon-authored work requires the configured Codex reviewer even on quota failure. Report any missing reviews.
+Report reviewer changes from `notes`. After cross-provider quota options are exhausted, Codex and Claude authors retain the usual fallback to their own provider. Neon-authored work stays `not run` if neither reviewer can complete it. Report any missing reviews.
 
 If a review comes back `not run`, it was already tried twice. Report the reason. It is not the same as a review with no findings, so do not replace it with your own opinion.
 
