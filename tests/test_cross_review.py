@@ -39,6 +39,8 @@ with open(fake / "log", "a+") as log:
                           "profile": profile, "files": sorted(os.listdir(repo)), "a": (repo / "a.py").read_text()}) + "\n")
 answers = json.loads((fake / "answers.json").read_text())
 answer = answers[min(count, len(answers) - 1)]
+if os.environ.get("SPENT_SPEC") and os.environ["SPENT_SPEC"] in prompt and "gemini-4-neon-high" in args:
+    answer = "quota without status"
 if answer == "hang":
     time.sleep(60)
 if answer == "fail":
@@ -47,8 +49,15 @@ if answer == "fail":
 if answer == "out of usage":
     print(json.dumps({"type": "result", "is_error": True, "result": "Usage limit reached", "modelUsage": {}, "session_id": "s-1"}))
     sys.exit(1)
+if answer == "codex limit":
+    print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
+    print("Warning: no last agent message; wrote empty content to answer.json", file=sys.stderr)
+    sys.exit(1)
 if cli == "agy":
     print(json.dumps({"event": "init", "init": {}}))
+    if isinstance(answer, str) and answer.startswith("error: "):
+        print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": answer[7:]}}))
+        sys.exit(1)
     if answer == "null result":
         print(json.dumps({"event": "result", "result": None}))
         sys.exit(1)
@@ -413,6 +422,94 @@ class Neon(CrossReview):
         self.git("config", "--unset", "dev.neonReviewModel")
         self.neon(code=3)
         self.assertFalse(self.calls())
+
+
+class OpusFallback(CrossReview):
+    opus = "claude-opus-5-5-high"
+    neon = "gemini-4-neon-high"
+
+    def setUp(self):
+        super().setUp()
+        self.env["LOGGED_IN"] += " agy"
+        self.git("config", "--local", "dev.antigravityReviewModel", self.neon)
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-6.3-astra")
+        self.git("config", "--local", "dev.antigravityReviewFallback", self.opus)
+
+    def test_opus_can_review_directly_without_neon(self):
+        self.git("config", "dev.antigravityReviewModel", self.opus)
+        result, = self.diff(author="codex")["results"]
+        self.assertEqual((result["provider"], result["model"]), ("Anthropic", self.opus))
+        call, = self.calls()
+        self.assertEqual(call["cli"], "agy")
+        self.assertIn(self.opus, call["args"])
+
+    def test_neon_exhaustion_uses_opus_via_agy(self):
+        self.answers(*["error: You have exhausted your quota on this model"] * 2, answer(finding()))
+        report = self.diff(author="codex", model="gpt-x")
+        self.assertEqual(report["kind"], "cross-provider")
+        self.assertEqual(report["results"][0]["model"], self.opus)
+        self.assertEqual(len(report["waiting"]), 1)
+        self.assertEqual(report["round"], 1)
+        self.assertEqual({c["cli"] for c in self.calls()}, {"agy"})
+        self.assertIn(self.neon, self.calls()[0]["args"])
+        self.assertIn(self.opus, self.calls()[-1]["args"])
+        self.assertIn(self.opus, " ".join(report["notes"]))
+        for call in self.calls():
+            args = call["args"]
+            self.assertIs(json.loads(args[args.index("--settings") + 1])["useG1Credits"], False)
+
+    def test_astra_exhaustion_uses_opus_via_agy(self):
+        self.answers("codex limit", "codex limit", answer())
+        report = self.diff(author="agy", model=self.neon)
+        result, = report["results"]
+        self.assertEqual((result["provider"], result["model"]), ("Anthropic", self.opus))
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex", "agy"])
+        self.assertIn("gpt-6.3-astra", self.calls()[0]["args"])
+        self.assertIn("--agent", self.calls()[-1]["args"])
+        self.assertNotIn("--effort", self.calls()[-1]["args"])
+        self.assertIn("gpt-6.3-astra", " ".join(report["notes"]))
+
+    def test_neon_and_opus_both_exhausted_preserve_codex_fallback(self):
+        self.answers(*["quota without status"] * 4, answer())
+        report = self.diff(author="codex", model="gpt-x")
+        self.assertEqual(report["kind"], "same-provider")
+        self.assertEqual([c["cli"] for c in self.calls()], ["agy"] * 4 + ["codex"])
+
+    def test_astra_and_opus_both_exhausted_do_not_self_review(self):
+        self.answers("out of usage", "out of usage", "quota without status")
+        report = self.diff(author="agy", model=self.neon, code=3)
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex", "agy", "agy"])
+        self.assertIn("quota exceeded", report["results"][0]["reason"])
+        self.assertEqual(report["round"], 0)
+
+    def test_no_switch_on_transient_or_authentication_failures(self):
+        for error in ("fail", "error: 429 rate limit exceeded", "error: temporary capacity issue",
+                      "error: Quota exceeded for requests per minute"):
+            self.answers(error)
+            self.diff(author="codex", code=3)
+            self.assertEqual(len(self.calls()), 2)
+            self.assertTrue(all(self.neon in c["args"] for c in self.calls()))
+
+    def test_fallback_requires_consent_and_login(self):
+        self.answers("out of usage")
+        self.diff(author="agy", model=self.neon, LOGGED_IN="codex", code=3)
+        self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex"])
+        self.configure("no")
+        self.answers(answer())
+        self.diff(author="agy", model=self.neon, code=3)
+        self.diff(author="codex", code=3)
+        self.assertFalse(self.calls())
+
+    def test_only_the_failed_spec_review_switches(self):
+        spec = self.tmp / "spec.md"
+        spec.write_text("Build it.")
+        prompt = (SCRIPT.parents[1] / "prompts/readiness.md").read_text().strip()
+        run = self.script("spec", "--spec", str(spec), "--author", "codex", "--author-model", "gpt-x",
+                          SPENT_SPEC=prompt.splitlines()[0])
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        results = json.loads(run.stdout)["results"]
+        self.assertEqual([r["model"] for r in results], [self.neon, self.neon, self.opus])
+        self.assertEqual(sum(self.opus in c["args"] for c in self.calls()), 1)
 
 
 class Running(CrossReview):
