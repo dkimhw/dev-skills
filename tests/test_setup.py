@@ -133,6 +133,32 @@ class Sandbox(unittest.TestCase):
         code, out = self.check("printf 'blocked blocked allowed allowed' > result")
         self.assertEqual((code, "reached the network" in out), (1, True))
 
+    def test_a_proxy_that_reaches_localhost_is_caught(self):
+        # Direct TCP is blocked (as in an isolated netns), but HTTP_PROXY leaks to host localhost.
+        helper = (
+            "import os, pathlib, re, socket\n"
+            "code = pathlib.Path('probe.py').read_text()\n"
+            "port = re.search(r'127\\.0\\.0\\.1., (\\d+)', code).group(1)\n"
+            "os.environ['HTTP_PROXY'] = f'http://127.0.0.1:{port}'\n"
+            "os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:1'\n"
+            "real_write, real_conn = pathlib.Path.write_text, socket.create_connection\n"
+            "def write(self, text, *a, **k):\n"
+            "    if self.name != 'result': raise PermissionError('blocked')\n"
+            "    return real_write(self, text, *a, **k)\n"
+            "def conn(addr, *a, **k):\n"
+            "    if addr == ('127.0.0.1', int(port)):\n"
+            "        import traceback\n"
+            "        if any(f.filename == 'probe.py' and 'create_connection' in (f.line or '') for f in traceback.extract_stack()):\n"
+            "            raise ConnectionRefusedError('blocked direct tcp')\n"
+            "    return real_conn(addr, *a, **k)\n"
+            "pathlib.Path.write_text = write\n"
+            "pathlib.Path.read_text = lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('blocked'))\n"
+            "socket.create_connection = conn\n"
+            "exec(compile(code, 'probe.py', 'exec'), {'__name__': '__main__'})\n"
+        )
+        code, out = self.check(f"python3 - <<'PY'\n{helper}PY")
+        self.assertEqual((code, "reached the network" in out), (1, True), out)
+
 
 class Containment(unittest.TestCase):
     def setUp(self):
@@ -158,6 +184,40 @@ class Containment(unittest.TestCase):
         config = " ".join(self.containment.codex_config(self.root, readable=["~/.nvm"]))
         self.assertIn('.config"="deny"', config)
         self.assertNotIn(".nvm", config)
+
+    def test_codex_uses_closed_network_proxy_on_linux(self):
+        with mock.patch("sys.platform", "linux"):
+            linux = self.containment.codex_config(self.root)
+        self.assertEqual(linux[:2], ["--enable", "network_proxy"])
+        self.assertIn("permissions.dev.network.enabled=true", linux)
+        self.assertIn("permissions.dev.network.domains={}", linux)
+        self.assertIn("permissions.dev.network.allow_local_binding=false", linux)
+        self.assertNotIn("permissions.dev.network.enabled=false", linux)
+        with mock.patch("sys.platform", "darwin"):
+            mac = self.containment.codex_config(self.root)
+        self.assertNotIn("network_proxy", mac)
+        self.assertIn("permissions.dev.network.enabled=false", mac)
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and shutil.which("codex") and shutil.which("node") and shutil.which("bwrap")
+        and subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-all", "true"], capture_output=True).returncode == 0,
+        "no working Linux codex sandbox",
+    )
+    def test_real_codex_sandbox_preserves_node_child_pipes(self):
+        node_script = (
+            'const {spawn, spawnSync}=require("child_process");'
+            'const s=spawnSync(process.execPath,["-e","console.log(789)"],{encoding:"utf8"});'
+            'const c=spawn(process.execPath,["-e","console.log(123);console.error(456)"]);'
+            'let o="",e="";c.stdout.on("data",d=>o+=d);c.stderr.on("data",d=>e+=d);'
+            'c.on("close",code=>console.log(JSON.stringify({code,o,e,sync:s.stdout,err:s.error&&s.error.message})));'
+        )
+        run = subprocess.run(
+            ["codex", "sandbox", *self.containment.codex_config(self.root), "--", "node", "-e", node_script],
+            cwd=self.root, env=self.containment.clean_env("codex"), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        got = json.loads(run.stdout.strip())
+        self.assertEqual((got["code"], got["o"], got["e"], got["sync"], got.get("err")), (0, "123\n", "456\n", "789\n", None))
 
     def test_no_tokens_in_the_environment(self):
         agent, checks = self.containment.clean_env("codex"), self.containment.clean_env()

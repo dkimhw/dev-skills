@@ -367,7 +367,12 @@ class OneTicket(Ralph):
         for call in self.lines("log") + self.lines("contained"):
             self.assertNotIn("gh-secret", json.dumps(call["env"]))
         codex, claude = (" ".join(c["args"]) for c in self.calls("build"))
-        self.assertIn("permissions.dev.network.enabled=false", codex)
+        if sys.platform == "linux":
+            self.assertIn("--enable network_proxy", codex)
+            self.assertIn("permissions.dev.network.domains={}", codex)
+            self.assertIn("permissions.dev.network.allow_local_binding=false", codex)
+        else:
+            self.assertIn("permissions.dev.network.enabled=false", codex)
         self.assertIn('"failIfUnavailable": true', claude)
         self.assertNotIn("dangerously", codex + claude)
 
