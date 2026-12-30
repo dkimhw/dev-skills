@@ -551,7 +551,12 @@ class Running(CrossReview):
         self.diff("--restart", author="codex", model="gpt-x")
         codex, claude = (c["args"] for c in self.calls())
         self.assertIn('permissions.dev.extends=":read-only"', codex)
-        self.assertIn("permissions.dev.network.enabled=false", codex)
+        if sys.platform == "linux":
+            self.assertIn("network_proxy", codex)
+            self.assertIn("permissions.dev.network.domains={}", codex)
+            self.assertIn("permissions.dev.network.allow_local_binding=false", codex)
+        else:
+            self.assertIn("permissions.dev.network.enabled=false", codex)
         self.assertEqual(claude[claude.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("dontAsk", claude)
 

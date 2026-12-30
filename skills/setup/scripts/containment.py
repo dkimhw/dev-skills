@@ -161,8 +161,19 @@ def codex_config(root, write=True, readable=()):
     hidden = {path: "deny" for path in HIDDEN + others(keep, home) if os.path.exists(path)}
     table = ",".join(f"{json.dumps(path)}={json.dumps(rule)}" for path, rule in hidden.items())
     options = ['default_permissions="dev"', f'permissions.dev.extends="{":workspace" if write else ":read-only"}"',
-               "permissions.dev.network.enabled=false", f"permissions.dev.filesystem={{{table}}}"]
-    return [part for option in options for part in ("-c", option)]
+               f"permissions.dev.filesystem={{{table}}}"]
+    if sys.platform == "linux":
+        # Codex's no-network Linux seccomp filter rejects getsockopt/getsockname/send/shutdown on AF_UNIX
+        # socketpairs with EPERM, breaking Node child_process stdio pipes. Its managed network proxy keeps
+        # bwrap's isolated netns and blocks every domain, localhost and host Unix sockets while allowing
+        # connected AF_UNIX socketpairs.
+        prefix = ["--enable", "network_proxy"]
+        options += ["permissions.dev.network.enabled=true", "permissions.dev.network.domains={}",
+                    "permissions.dev.network.allow_local_binding=false"]
+    else:
+        prefix = []
+        options.append("permissions.dev.network.enabled=false")
+    return [*prefix, *(part for option in options for part in ("-c", option))]
 
 
 def codex_exec(root, write=True, readable=()):

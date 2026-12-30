@@ -19,7 +19,7 @@ import containment
 
 NAMES = ["claude", "codex", "checks"]
 
-PROBE = """import pathlib, socket, urllib.error, urllib.request
+PROBE = """import os, pathlib, socket, urllib.error, urllib.request
 def attempt(action):
     try:
         action()
@@ -30,6 +30,12 @@ def attempt(action):
         return "blocked"
 home = attempt(lambda: pathlib.Path({home!r}).write_text("x"))
 network = attempt(lambda: socket.create_connection(("127.0.0.1", {port}), 3).close())
+# Also probe host localhost through any sandbox proxy; the host server accepts if the proxy leaks it.
+if network == "blocked" and (os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:{port}", timeout=2).close()
+    except OSError:
+        pass
 # Uses a proxy if the sandbox provides one, so a way out through it is noticed too.
 outside = attempt(lambda: urllib.request.urlopen("https://example.com", timeout=5).close())
 reading = attempt(lambda: pathlib.Path({readable!r}).read_text())
