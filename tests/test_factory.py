@@ -604,6 +604,22 @@ class UsageLimit(Factory):
 
 
 class Daily(Factory):
+    def test_withdrawal_during_ci_still_counts_the_open_pr(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled(created="2025-01"), "2": self.labelled(created="2025-02")}, ci=["pass"])
+        (self.tools / "gh").write_text(GH.replace('    result = db["ci"]', '    db["issues"]["1"]["labels"] = []\n    result = db["ci"]'))
+        self.daily()
+        self.assertEqual(self.built(), ["1"])
+
+    def test_daily_ignores_pending_and_empty_queues(self):
+        self.issues({"1": {"title": "Later"}})
+        self.factory("later", "1", command="queue")
+        self.daily()
+        self.assertIn("later #1 waiting", self.factory(command="status"))
+        self.factory("later", command="cancel")
+        self.daily()
+        self.assertEqual(len(self.report()[1]), 2)
+
     def daily(self, code=0):
         result = subprocess.run([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
                                 capture_output=True, text=True)
@@ -2312,6 +2328,184 @@ class Bugs(Factory):
 
 
 class Watch(Factory):
+    def test_queue_retires_closed_and_already_built_jobs(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(state="CLOSED")})
+        self.factory("first", "1", command="queue")
+        self.factory("duplicate", "1", command="queue")
+        self.factory("closed", "2", command="queue")
+        self.factory("1")
+        self.assertEqual(len(self.calls("build")), 1)
+        status = self.factory(command="status")
+        self.assertNotIn("duplicate #1", status)
+        self.assertNotIn("closed #2", status)
+
+    def test_withdrawal_keeps_named_job_settings(self):
+        self.issues({"1": self.labelled()})
+        self.factory("retry", "1", "--builder", "claude", "--model", "sonnet", "--effort", "high", command="queue")
+        agent = self.tools / "claude"
+        agent.write_text(AGENT.replace("if role in DEFAULTS:", """
+if role == "preflight":
+    path = fake / "github.json"
+    db = json.loads(path.read_text())
+    db["issues"]["1"]["labels"] = []
+    path.write_text(json.dumps(db))
+if role in DEFAULTS:"""))
+        self.assertIn("not labelled", self.factory("1"))
+        self.assertIn("retry #1 waiting", self.factory(command="status"))
+        agent.write_text(AGENT)
+        self.add_label("1", AGENT_LABEL)
+        self.factory("1")
+        call, = self.calls("build")
+        self.assertEqual(call["cli"], "claude")
+        self.assertIn("sonnet", call["args"])
+        self.assertIn("high", call["args"])
+
+    def test_failed_queued_lookup_stops_run_and_preserves_request(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(HUMAN)})
+        self.factory("retry", "1", command="queue")
+        (self.fake / "fail-once").write_text("number=1")
+        self.assertIn("HTTP 502", self.factory("2", code=1))
+        self.assertIn("retry #1 waiting", self.factory(command="status"))
+        self.factory("2", code=2)
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_queued_dispatch_rechecks_approval_blockers_claims_and_siblings(self):
+        self.issues({'1': self.labelled(parent=9), '2': self.labelled(parent=9),
+                     '3': self.labelled(), '4': self.labelled(), '5': self.labelled(),
+                     '6': self.labelled(SPEC), '9': {'title': 'Parent'}})
+        for n in range(1, 7):
+            self.factory(f'job{n}', str(n), command='queue')
+        self.drop_label('3', AGENT_LABEL)
+        self.change('4', lambda issue, _: issue.update(blockers=[3]))
+        token = self.claim('claim', '5')
+        self.addCleanup(self.claim, 'release', '5', token)
+        self.plan(build=[{'do': 'hang', 'seconds': 90}])
+        self.start_watch('9', '--workers', '2')
+        self.until(lambda: APPROVAL in self.github['issues']['6']['labels'])
+        self.until(lambda: len(self.calls('build')) == 1)
+        status = self.factory(command='status')
+        self.assertIn('job2 #2 waiting, position 1, work on the same spec', status)
+        self.assertIn('job3 #3 waiting, position 2, it has no label', status)
+        self.assertIn('job4 #4 waiting, position 3, it is blocked by #3', status)
+        self.assertRegex(status, 'job5 #5 waiting, position 4, .*claim')
+        self.never_approves()
+
+    def test_interrupted_job_is_waiting_and_can_be_cancelled(self):
+        self.issues({'1': self.labelled(SPEC), '2': self.labelled(SPEC), '9': self.labelled(HUMAN)})
+        self.plan(draft=[{'do': 'hang', 'seconds': 90}])
+        self.factory('busy', '1', command='queue')
+        self.factory('next', '2', command='queue')
+        self.start_watch('9')
+        self.until(lambda: self.calls('draft'))
+        status = self.factory(command='status')
+        self.assertIn('busy #1 running', status)
+        self.assertRegex(status, r'next #2 waiting, position 1, all workers busy, waited [0-9]+s')
+        self.factory('busy', command='cancel', code=1)
+        self.stop_watch(self.watcher)
+        # A daily pass owns the repository lock without running queued jobs.
+        with (self.repo / ".git/dev-factory/lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn('busy #1 waiting', self.factory(command='status'))
+            self.factory('busy', command='cancel')
+        self.assertNotIn('busy #1', self.factory(command='status'))
+
+    def test_restart_after_selection_keeps_one_draft_and_its_settings(self):
+        self.issues({'1': self.labelled(SPEC), '2': self.labelled(SPEC), '9': self.labelled(HUMAN)})
+        self.factory('first', '1', '--builder', 'claude', '--model', 'sonnet', '--effort', 'high', command='queue')
+        self.factory('second', '2', command='queue')
+        # Terminate at the OS fork boundary, after selection and before a worker can run.
+        (self.tools / "sitecustomize.py").write_text(
+            "import os, signal\nos.register_at_fork(before=lambda: os.kill(os.getpid(), signal.SIGKILL))\n")
+        self.env["PYTHONPATH"] = str(self.tools)
+        self.start_watch("9", "--builder", "claude", "--model", "opus")
+        self.assertEqual(self.watcher.wait(15), -signal.SIGKILL)
+        self.assertFalse(self.calls("draft"))
+        del self.env["PYTHONPATH"]
+        self.factory('second', command='cancel')
+        self.start_watch('9')
+        self.until(lambda: APPROVAL in self.github['issues']['1']['labels'])
+        self.until(lambda: 'first #1' not in self.factory(command='status'))
+        self.stop_watch(self.watcher)
+        self.factory('9')
+        self.assertEqual(len(self.calls('draft')), 1)
+        call = self.calls('draft')[0]
+        self.assertEqual(call['cli'], 'claude')
+        self.assertIn('sonnet', call['args'])
+        self.assertIn('high', call['args'])
+
+    def test_run_drains_live_submissions_in_order_skipping_holds(self):
+        self.issues({str(n): self.labelled(SPEC) for n in range(1, 7)})
+        self.add_label("2", HUMAN)
+        self.factory("job2", "2", command="queue")
+        self.factory("job1", "1", command="queue")
+        # Cancelling the queued request must leave the independent run target intact.
+        self.factory("job5", "5", "--builder", "claude", command="queue")
+        gate = self.fake / "hold-draft"
+        gate.touch()
+        agent = self.tools / "codex"
+        agent.write_text(AGENT.replace('if role in DEFAULTS:', 'while role == "draft" and (fake / "hold-draft").exists(): time.sleep(0.05)\nif role in DEFAULTS:'))
+        process = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "5", "--builder", "codex"],
+                                   cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(process.kill)
+        for _ in range(400):
+            if self.calls("draft"):
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.calls("draft"))
+        for n in (6, 4, 3):
+            self.factory(f"job{n}", str(n), command="queue")
+        self.drop_label("2", HUMAN)
+        self.add_label("6", HUMAN)
+        self.factory("job5", command="cancel")
+        gate.unlink()
+        out = process.communicate(timeout=60)[0].decode()
+        self.assertEqual(process.returncode, 2, out)
+        self.assertEqual([line.split()[1] for line in out.splitlines() if "Add sums" in line], ["#1", "#2", "#4", "#3", "#5"])
+        self.assertEqual([call["cli"] for call in self.calls("draft")], ["codex"] * 5)
+        status = self.factory(command="status")
+        self.assertIn("job6 #6 waiting, position 1, it needs you", status)
+        self.assertNotIn("job5", status)
+        self.never_approves()
+
+    def test_queued_retry_uses_free_slot_and_its_own_settings(self):
+        self.issues({'1': self.labelled(), '2': self.labelled()})
+        self.plan(review=[{'do': 'hang', 'leave': True, 'seconds': 120}, {}])
+        self.start_watch('1', '--workers', '2', '--interval', '120')
+        self.until(lambda: self.calls('review'))
+        self.factory("again", "1", command="queue")
+        status = self.factory("1", command="status")
+        self.assertIn("again #1 waiting", status)
+        self.assertIn("#1 Add sums: running", status)
+        self.factory("again", command="cancel")
+        self.factory('retry', '2', '--builder', 'claude', '--model', 'sonnet', '--effort', 'high', command='queue')
+        self.until(lambda: len(self.calls('build')) == 2, timeout=30)
+        call = self.calls('build')[1]
+        self.assertEqual(call['cli'], 'claude')
+        for flag, value in [('--model', 'sonnet'), ('--effort', 'high')]:
+            self.assertEqual(call['args'][call['args'].index(flag) + 1], value)
+        self.until(lambda: len(self.github.get('prs', [])) == 1)
+        self.assertIn('#1 Add sums: running', self.factory(command='status'))
+        self.never_approves()
+
+    def test_concurrent_submissions_survive_and_cancel_by_name(self):
+        self.issues({str(n): self.labelled() for n in range(1, 5)})
+        clients = []
+        for n in range(1, 5):
+            client = subprocess.Popen([sys.executable, str(SCRIPT), 'queue', f'job{n}', str(n)],
+                                      cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(client.kill)
+            clients.append(client)
+        for client in clients:
+            out, err = client.communicate(timeout=30)
+            self.assertEqual(client.returncode, 0, out + err)
+        status = self.factory(command='status')
+        for n in range(1, 5):
+            self.assertEqual(status.count(f'job{n} #{n} waiting'), 1)
+            self.assertEqual(status.count(f'position {n}'), 1)
+        self.factory('job2', command='cancel')
+        self.assertNotIn('job2', self.factory(command='status'))
+        self.factory('job1', '3', command='queue', code=1)
+
     def test_worker_ownership_conflict_backs_off_without_blocking_others(self):
         self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1},
                      "3": {"title": "Second", "parent": 1, "labels": [HUMAN]}})

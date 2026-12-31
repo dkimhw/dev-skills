@@ -41,6 +41,22 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next run continues where it was.
 
+## Queue a job or retry
+
+From another terminal in any linked worktree, submit a unique name and one issue number. Use the same command to retry an issue once you have resolved the cause of the stop.
+
+```sh
+python3 <this skill's folder>/scripts/factory.py queue retry-42 42 --builder claude --model opus --effort high
+python3 <this skill's folder>/scripts/factory.py status
+python3 <this skill's folder>/scripts/factory.py cancel retry-42
+```
+
+The local queue survives restarts. Submission starts no workers. The active `run` checks the queue between issues and before exiting. A `watch` with a free slot checks for new submissions even between GitHub polls. If neither is running, the next `run` or `watch` picks up the queue. Named jobs are additional to any issue numbers on that command. Scheduled daily passes do not drain the queue.
+
+Factory takes eligible requests in submission order, skipping blocked ones. Status shows the name, issue, wait time and, while waiting, the position and last known reason. Cancel by name before dispatch. Cancellation withdraws that request only. An independently watched GitHub label can still trigger work. To hold the issue itself, use `ready-for-human`. Queueing never grants approval or clears a hold.
+
+Explicit builder, model and effort settings travel with the job. Choose an effort your builder supports. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
+
 ## Shared issue ownership
 
 Factory checks the issue and its open tickets before dispatch and reserves them together while working. A reservation from Ralph or `dev:implement`, a separate matching worktree, or a linked pull request (including a draft) makes the spec wait. Use `status` to see why. Other independent issues can still run. Factory checks again before building each ticket and publishing. If a conflict appears during work, Factory reports a stop in the progress comment and returns 2 from `run`. It leaves the labels alone. In `watch`, a worker that stops for an ownership conflict waits at least one poll interval before retrying that issue. Resolve conflicts before resuming. `--take-over` does not bypass these checks.

@@ -70,12 +70,13 @@ def checkout(root, commit):
             git("worktree", "remove", "--force", str(place), cwd=root, check=False)
 
 
-def ask(cli, model, prompt, schema, folder, good=lambda answer: True):
+def ask(cli, model, prompt, schema, folder, good=lambda answer: True, *, effort=None):
     """One read-only agent, asked again once. Returns (answer, the model that gave it)."""
     model = model or ("opus" if cli == "claude" else None)
     for _attempt in range(2):
         try:
-            answer, used = (cross_review.ask_claude if cli == "claude" else cross_review.ask_codex)(prompt, model, folder, schema)
+            consult = cross_review.ask_claude if cli == "claude" else cross_review.ask_codex
+            answer, used = consult(prompt, model, folder, schema, effort=effort)
             if fits(answer, schema) and good(answer):
                 return answer, used
             reason = f"{cli} did not answer in the required form"
@@ -121,7 +122,7 @@ class Build(Ralph):
     def consult(self, prompt, schema, folder, good=lambda answer: True):
         """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
         try:
-            return ask(self.builder, self.model, prompt, schema, folder, good)
+            return ask(self.builder, self.model, prompt, schema, folder, good, effort=getattr(self.args, "effort", None))
         except RemoteError as error:
             if not self.fall_back(str(error)):
                 raise

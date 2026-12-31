@@ -654,6 +654,8 @@ class Ralph:
         model = self.model or ("opus" if self.builder == "claude" else None)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left(), "hold": self.lock}
         choice = ["--model", model] if model else []
+        if effort := getattr(self.args, "effort", None):
+            choice += ["--effort", effort]
         env = containment.clean_env(self.builder)
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, open(log, "wb") as output:
             if self.builder == "claude":

@@ -224,10 +224,12 @@ def last_line(*texts):
     return lines[-1][:300] if lines else "no output"
 
 
-def ask_claude(prompt, model, cwd, schema=SCHEMA):
+def ask_claude(prompt, model, cwd, schema=SCHEMA, *, effort=None):
     command = ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools", "Read,Grep,Glob",
                "--permission-mode", "dontAsk", "--no-session-persistence", "--output-format", "json",
                "--json-schema", json.dumps(schema)] + (["--model", model] if model else [])
+    if effort:
+        command += ["--effort", effort]
     code, out, err = run(command, prompt, cwd)
     try:
         result = json.loads(out)
@@ -322,7 +324,7 @@ def ask_codex(prompt, model, cwd, schema=SCHEMA, *, effort=None):
         header = re.search(r"^model:[ \t]+(\S.*)$", info, re.M)
         if not header:
             raise NotRun("codex did not say which model answered")
-        if effort and (not settings or header.group(1).strip() != model or
+        if effort and (not settings or (model and header.group(1).strip() != model) or
                        f"reasoning effort: {effort}" not in info.splitlines()):
             raise NotRun(f"codex did not confirm {model} with {effort} reasoning effort")
         try:
