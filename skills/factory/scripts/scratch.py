@@ -43,7 +43,7 @@ def make_folder(chosen):
                 pass
         if containment.git_folder(root):
             refuse("it is inside a Git repository")
-        return tempfile.TemporaryDirectory(prefix="factory-job-", dir=root)
+        return containment.ScratchDirectory(prefix="factory-job-", dir=root)
     except OSError as error:
         refuse(error.strerror)
 
@@ -75,7 +75,8 @@ def forget_checkouts(root, folder):
         path, *fields = record.split("\0")
         checkout = Path(path.removeprefix("worktree "))
         if "detached" in fields and checkout.is_relative_to(folder) and not os.path.lexists(checkout):
-            if git("worktree", "remove", str(checkout), cwd=root, check=False) is None:
+            # An interrupted add may leave Git's initialization lock.
+            if git("worktree", "remove", "--force", "--force", str(checkout), cwd=root, check=False) is None:
                 say(f"  Could not unregister temporary checkout {checkout}")
 
 

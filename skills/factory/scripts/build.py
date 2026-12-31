@@ -68,7 +68,8 @@ def checkout(root, commit):
             git("worktree", "add", "-q", "--detach", str(place), commit, cwd=root)
             yield place
         finally:
-            git("worktree", "remove", "--force", str(place), cwd=root, check=False)
+            # Git requires two --force flags if add left its initialization lock.
+            git("worktree", "remove", "--force", "--force", str(place), cwd=root, check=False)
 
 
 def ask(cli, model, prompt, schema, folder, good=lambda answer: True, *, effort=None):

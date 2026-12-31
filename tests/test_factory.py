@@ -2932,18 +2932,48 @@ class Scratch(Factory):
         self.assertEqual(len(seen), len(calls))
         self.only_unrelated_is_left()
 
-    def test_cancel_during_checkout_registration(self):
+    def test_deep_test_output_is_removed(self):
+        self.issues({"1": self.labelled()})
+        self.config(['mkdir -p "$TMPDIR/' + 'd/' * 1050 + '"'], commit=True)
+        self.factory()
+        self.only_unrelated_is_left()
+
+    def test_unrelated_loop_in_scratch(self):
+        self.scratch = self.scratch.rename(self.tmp / "home/disk")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+        loop = self.scratch / "loop"
+        loop.symlink_to(loop)
+        self.issues({"1": self.labelled()})
+        self.factory()
+        self.assertTrue(loop.is_symlink())
+        self.assertEqual(len(self.calls("accept")), 1)
+
+    def interrupt_add(self, refuse_worker_cleanup):
         self.issues({"1": self.labelled()})
         wrapper = self.tools / "git"
+        # Reproduce Git's lock during checkout. Optionally leave recovery to
+        # the watcher by failing removal while the worker's directory exists.
         wrapper.write_text(f"""#!/bin/sh
 case "$*" in
     *"worktree add -q --detach"*)
-        "{shutil.which('git')}" "$@" && kill -TERM "$PPID"
+        "{shutil.which('git')}" "$@" --lock --reason initializing && kill -TERM "$PPID"
         exit $? ;;
+    *"worktree remove"*)
+        for path do :; done
+        if {str(refuse_worker_cleanup).lower()} && test -d "$path"; then exit 1; fi ;;
 esac
 exec "{shutil.which('git')}" "$@"
 """)
         wrapper.chmod(0o755)
+
+    def test_locked_checkout_on_run_cancellation(self):
+        self.interrupt_add(False)
+        self.factory("1", code=130)
+        self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
+        self.only_unrelated_is_left()
+
+    def test_cancel_during_checkout_registration(self):
+        self.interrupt_add(True)
         self.start_watch("--interval", "120")
         self.until(lambda: "#1 stopped, retry in" in self.output.read_text())
         self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
@@ -3021,6 +3051,7 @@ exec "{shutil.which('git')}" "$@"
         self.start_watch("--workers", "2", "--interval", "120")
         self.until(lambda: len(self.calls("preflight")) == 2)
         killed, busy = (self.job_of(call) for call in self.calls("preflight"))
+        subprocess.run(["mkdir", "-p", str(killed) + "/d" * 1050], check=True)
         os.kill(self.hanging_worker(), signal.SIGKILL)
         self.until(lambda: "stopped, retry in" in self.output.read_text())
         self.until(lambda: not killed.exists(), timeout=10)

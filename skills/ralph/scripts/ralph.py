@@ -600,7 +600,7 @@ class Ralph:
         """A temporary folder on disk for one command or agent, or None without a scratch folder."""
         if not self.scratch:
             return contextlib.nullcontext()
-        return tempfile.TemporaryDirectory(prefix="tmp-", dir=self.scratch, ignore_cleanup_errors=True)  # the rest goes with the job
+        return containment.ScratchDirectory(prefix="tmp-", dir=self.scratch, ignore_cleanup_errors=True)  # the rest goes with the job
 
     def contained(self, command, network=False, masked=(), readable=(), env=(), limit=None):
         with self.own_tmp() as tmp:

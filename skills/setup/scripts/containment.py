@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -137,14 +138,34 @@ def git_folder(root):
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
 
 
+class ScratchDirectory(tempfile.TemporaryDirectory):
+    """Test output can be deeper than Python's recursive shutil.rmtree can walk."""
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        except RecursionError:
+            # Like rmtree, rm does not follow symlinks. Only use the directory
+            # allocated by TemporaryDirectory, never the configured parent.
+            if subprocess.run(["/bin/rm", "-rf", "--", self.name], capture_output=True).returncode:
+                raise OSError(errno.EIO, "could not remove deeply nested test output")
+
+
 def others(keep, home):
     """Everything in the home folder except `keep` and the folders leading to it."""
     found = []
 
     def walk(folder):
         for entry in folder.iterdir():
-            if entry in keep or (entry.is_symlink() and home in entry.resolve().parents):
-                continue  # what such a link points to is hidden itself
+            if entry in keep:
+                continue
+            if entry.is_symlink():
+                try:
+                    if home in entry.resolve(strict=True).parents:
+                        continue  # the target itself is hidden
+                except (OSError, RuntimeError):
+                    # An unresolvable link has no accessible target to hide.
+                    continue
             walk(entry) if any(entry in k.parents for k in keep) else found.append(str(entry))
     walk(home)
     return sorted(found)
