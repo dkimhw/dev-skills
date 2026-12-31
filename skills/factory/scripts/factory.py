@@ -994,7 +994,7 @@ class Watch:
 
     def clean_worker(self, worker, folder):
         # A signal can bypass the worker's own git worktree removal.
-        scratch.remove(folder, patience=5, repo=self.factory.root if worker.exitcode < 0 else None)
+        scratch.remove(folder, patience=5, repo=self.factory.root if worker.exitcode not in (0, 2) else None)
 
     def wait_for_work(self):
         # A local submission can use a spare slot before the next GitHub poll.

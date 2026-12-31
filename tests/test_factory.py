@@ -2932,6 +2932,33 @@ class Scratch(Factory):
         self.assertEqual(len(seen), len(calls))
         self.only_unrelated_is_left()
 
+    def test_cancel_during_checkout_registration(self):
+        self.issues({"1": self.labelled()})
+        wrapper = self.tools / "git"
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"worktree add -q --detach"*)
+        "{shutil.which('git')}" "$@" && kill -TERM "$PPID"
+        exit $? ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.start_watch("--interval", "120")
+        self.until(lambda: "#1 stopped, retry in" in self.output.read_text())
+        self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
+        self.only_unrelated_is_left()
+
+    @unittest.skipUnless(os.getuid(), "root can read through permission bits")
+    def test_unlistable_home_scratch_is_refused_before_work(self):
+        self.issues({"1": self.labelled()})
+        root = Path(self.env["HOME"]) / "scratch"
+        root.mkdir(mode=0o300)
+        self.addCleanup(root.chmod, 0o700)
+        self.env["DEV_FACTORY_SCRATCH"] = str(root)
+        self.assertIn("DEV_FACTORY_SCRATCH=", self.factory(code=1))
+        self.assertFalse(self.lines("gh-log"))
+
     def test_a_folder_that_cannot_be_used_stops_the_run_before_it_starts(self):
         self.issues({"1": self.labelled()})
         locked = self.tmp / "locked"

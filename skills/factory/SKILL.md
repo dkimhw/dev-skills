@@ -43,7 +43,7 @@ To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next r
 
 ## Keep temporary files on disk
 
-To move temporary checkouts and sandboxed tests off a memory-backed `/tmp`, set `DEV_FACTORY_SCRATCH` to an existing writable directory on disk. Use an absolute path outside Git repositories and `/run`. Factory checks that it can use the directory. You choose the filesystem.
+To move temporary checkouts and sandboxed tests off a memory-backed `/tmp`, set `DEV_FACTORY_SCRATCH` to an existing writable directory on disk. Use an absolute path outside Git repositories and `/run`. Under your home directory, Codex also needs to list each directory along the path to hide unrelated files. Factory checks the path before starting work. You choose the filesystem.
 
 ```sh
 mkdir -p "$HOME/.cache/factory-scratch"

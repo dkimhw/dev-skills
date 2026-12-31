@@ -34,6 +34,13 @@ def make_folder(chosen):
     if any(root.is_relative_to(hidden) for hidden in containment.HIDDEN):
         refuse("the sandboxes keep it hidden")
     try:
+        # Codex lists neighbours along the path through home to hide them.
+        home = Path.home().resolve()
+        for parent in (root, *root.parents):
+            if not parent.is_relative_to(home):
+                break
+            with os.scandir(parent):
+                pass
         if containment.git_folder(root):
             refuse("it is inside a Git repository")
         return tempfile.TemporaryDirectory(prefix="factory-job-", dir=root)

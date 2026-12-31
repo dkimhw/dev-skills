@@ -63,8 +63,9 @@ def checkout(root, commit):
     """The repo at that commit, in a folder that is gone afterwards."""
     with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
         place = Path(tmp, "repo")
-        git("worktree", "add", "-q", "--detach", str(place), commit, cwd=root)
         try:
+            # Git may have registered the checkout when cancellation interrupts add.
+            git("worktree", "add", "-q", "--detach", str(place), commit, cwd=root)
             yield place
         finally:
             git("worktree", "remove", "--force", str(place), cwd=root, check=False)
