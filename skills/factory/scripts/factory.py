@@ -990,7 +990,11 @@ class Watch:
                 if worker.is_alive():
                     worker.kill()
                     worker.join()
-                scratch.remove(folder, patience=5)
+                self.clean_worker(worker, folder)
+
+    def clean_worker(self, worker, folder):
+        # A signal can bypass the worker's own git worktree removal.
+        scratch.remove(folder, patience=5, repo=self.factory.root if worker.exitcode < 0 else None)
 
     def wait_for_work(self):
         # A local submission can use a spare slot before the next GitHub poll.
@@ -1007,7 +1011,7 @@ class Watch:
             if worker.exitcode is None:
                 continue
             worker.join()
-            scratch.remove(folder, patience=5)  # before it is forgotten, as an interrupt is acted on right after
+            self.clean_worker(worker, folder)  # before it is forgotten, as an interrupt is acted on right after
             del self.running[number, parent]
             if worker.exitcode in (0, 2):
                 self.retries.pop(number, None)

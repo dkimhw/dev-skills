@@ -69,6 +69,9 @@ class Daily:
                         self.report(identity, "Stopped early", "it was interrupted")
                         raise
                     outcome, why = "Stopped early", f"it reached {self.said_hours[1]}; the next run goes on with what was left"
+                except scratch.Invalid as error:
+                    say(f"  Stopped: {error}")
+                    outcome, why = "Failed", error.report
                 except Exception as error:  # an unforeseen failure is reported like any other
                     say(f"  Stopped: {error}")
                     outcome, why = "Stopped early" if outage(error) else "Failed", str(error) or type(error).__name__

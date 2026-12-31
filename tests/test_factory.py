@@ -2936,11 +2936,13 @@ class Scratch(Factory):
         self.issues({"1": self.labelled()})
         locked = self.tmp / "locked"
         locked.mkdir(mode=0o500)
+        unsearchable = self.tmp / "unsearchable"
+        unsearchable.mkdir(mode=0o600)
         loop = self.tmp / "loop"
         loop.symlink_to(loop)
         bad = {"disk": "absolute", str(self.tmp / "missing"): "not a folder", str(self.scratch / "unrelated/keep"): "not a folder",
                f"{self.scratch}/missing/..": "not a folder", f"{self.scratch}/unrelated/keep/..": "not a folder", str(loop): "links",
-               str(self.repo / "docs"): "Git repository", "/run": "hidden", **({str(locked): "Permission denied"} if os.getuid() else {})}
+               str(self.repo / "docs"): "Git repository", "/run": "hidden", **({str(locked): "Permission denied", str(unsearchable): "Permission denied"} if os.getuid() else {})}
         for value, why in bad.items():
             self.env["DEV_FACTORY_SCRATCH"] = value
             with self.subTest(value):
@@ -2995,6 +2997,9 @@ class Scratch(Factory):
         os.kill(self.hanging_worker(), signal.SIGKILL)
         self.until(lambda: "stopped, retry in" in self.output.read_text())
         self.until(lambda: not killed.exists(), timeout=10)
+        registered = self.git("worktree", "list", "--porcelain")
+        self.assertIn(str(busy), registered)
+        self.assertNotIn(str(killed), registered)
         self.assertTrue(Path(self.calls("preflight")[1]["cwd"]).exists())
         self.assertEqual({p.name for p in self.scratch.iterdir()}, {"unrelated", busy.name})
         self.assertTrue(test_ralph.gone((self.fake / "pids").read_text().split()))
@@ -3061,18 +3066,21 @@ os.fork = fork
         self.assertIn("missing cannot be used: it is not a folder that exists", self.output.read_text())
         self.daily(code=1)
         report = next(i for i in self.github["issues"].values() if "<!-- dev-factory:report -->" in i.get("body", ""))["comments"][-1]["body"]
-        self.assertIn("**Failed:** DEV_FACTORY_SCRATCH=", report)
+        self.assertIn("**Failed:** DEV_FACTORY_SCRATCH cannot be used", report)
         self.assertNotIn(str(self.tmp), report)  # GitHub is not told about this machine's folders
         self.assertEqual(self.calls("preflight"), [])
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
 
     def test_a_daily_run_with_nothing_to_do_still_reports_a_folder_that_cannot_be_used(self):
         self.issues({"1": {"title": "Later idea"}})
-        self.env["DEV_FACTORY_SCRATCH"] = str(self.tmp / "missing")
-        self.daily(code=1)
-        _, [report] = Daily.report(self)
-        self.assertIn("**Failed:** DEV_FACTORY_SCRATCH=", report)
-        self.assertNotIn(str(self.tmp), report)
+        for location in (str(self.tmp / "Client Docs/Jane/Build Files"), "/private-scratch-57"):
+            self.env["DEV_FACTORY_SCRATCH"] = location
+            self.assertIn(location, self.daily(code=1))
+            report = Daily.report(self)[1][-1]
+            self.assertIn("**Failed:** DEV_FACTORY_SCRATCH", report)
+            self.assertIn("not a folder that exists", report)
+            self.assertNotIn("Jane", report)
+            self.assertNotIn(location, report)
 
     def test_the_scheduled_run_gets_the_folder_and_a_bad_one_is_refused(self):
         self.scheduler()

@@ -6,14 +6,20 @@ import tempfile
 import time
 from pathlib import Path
 
-from ralph import Stop, containment, say
+from ralph import Stop, containment, git, say
 
 NAME = "DEV_FACTORY_SCRATCH"
 
 
+class Invalid(Stop):
+    def __init__(self, chosen, reason):
+        super().__init__(f"{NAME}={chosen} cannot be used: {reason}")
+        self.report = f"{NAME} cannot be used: {reason}"
+
+
 def make_folder(chosen):
     def refuse(why):
-        raise Stop(f"{NAME}={chosen} cannot be used: {why}")
+        raise Invalid(chosen, why)
     if not os.path.isabs(chosen):
         refuse("it has to be an absolute path")
     try:
@@ -22,14 +28,14 @@ def make_folder(chosen):
     except (FileNotFoundError, NotADirectoryError):
         refuse("it is not a folder that exists")
     except (OSError, RuntimeError) as error:  # such as links that go round in a circle
-        refuse(getattr(error, "strerror", None) or error)
+        refuse(getattr(error, "strerror", None) or "cannot resolve symbolic links")
     if not root.is_dir():
         refuse("it is not a folder that exists")
     if any(root.is_relative_to(hidden) for hidden in containment.HIDDEN):
         refuse("the sandboxes keep it hidden")
-    if containment.git_folder(root):  # from which a checkout without its own .git would be taken for a part of that one
-        refuse("it is inside a Git repository")
     try:
+        if containment.git_folder(root):
+            refuse("it is inside a Git repository")
         return tempfile.TemporaryDirectory(prefix="factory-job-", dir=root)
     except OSError as error:
         refuse(error.strerror)
@@ -55,7 +61,18 @@ def new_folder():
     return make_folder(chosen) if chosen else None
 
 
-def remove(job, patience=0):
+def forget_checkouts(root, folder):
+    """A killed worker could not unregister its detached checkouts. Leave other jobs alone."""
+    listing = git("worktree", "list", "--porcelain", "-z", cwd=root, check=False, raw=True)
+    for record in (listing or "").split("\0\0"):
+        path, *fields = record.split("\0")
+        checkout = Path(path.removeprefix("worktree "))
+        if "detached" in fields and checkout.is_relative_to(folder) and not os.path.lexists(checkout):
+            if git("worktree", "remove", str(checkout), cwd=root, check=False) is None:
+                say(f"  Could not unregister temporary checkout {checkout}")
+
+
+def remove(job, patience=0, repo=None):
     """Remove a job's folder, if there is one. For `patience` seconds a failure is tried again, since what a killed worker
     started may still be writing there while it is being stopped."""
     if not job:
@@ -64,7 +81,10 @@ def remove(job, patience=0):
     with uninterrupted():
         while True:
             try:
-                return job.cleanup()  # does not follow links
+                job.cleanup()  # does not follow links
+                if repo:
+                    forget_checkouts(repo, job.name)
+                return
             except OSError as error:
                 if time.monotonic() >= end:  # no reason to call the job itself failed
                     return say(f"  Temporary files were left in {job.name} ({error.strerror})")
