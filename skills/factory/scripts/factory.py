@@ -71,6 +71,7 @@ class Jobs:
 
     def __init__(self, folder):
         self.path = folder / "queue.json"
+        self.activity = folder / "queue-active"
 
     def read(self):
         return json.loads(self.path.read_text()) if self.path.exists() else []
@@ -100,7 +101,7 @@ class Jobs:
 
     def idle(self):
         try:
-            with self.path.with_name("lock").open() as lock:
+            with self.activity.open() as lock:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
@@ -507,7 +508,7 @@ class Factory(Rework):
         return code
 
     def run(self):
-        with open(self.folder / "lock", "w") as lock:
+        with open(self.folder / "lock", "w") as lock, self.jobs.activity.open("a") as activity:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -516,6 +517,9 @@ class Factory(Rework):
                 raise Stop("there is no GitHub repository to work from")
             git("worktree", "prune", cwd=self.root)
             self.jobs.recover()
+            # Only queue consumers hold this marker. Brief status probes must
+            # never contend with the nonblocking repo lock, even during daily.
+            fcntl.flock(activity, fcntl.LOCK_EX)
             if self.args.command == "watch":
                 return Watch(self).run()
             git("fetch", "--quiet", "origin", cwd=self.root)
@@ -606,6 +610,7 @@ class Factory(Rework):
             # A worker-only conflict may still look ready to the scheduler. Back off this issue.
             return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
+            self.step = "wait"
             say(f"  Not worked on: {error}")
             if upkeep:
                 self.held[upkeep[0]["url"]] = str(error)

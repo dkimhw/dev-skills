@@ -604,6 +604,15 @@ class UsageLimit(Factory):
 
 
 class Daily(Factory):
+    def test_daily_ignores_pending_and_empty_queues(self):
+        self.issues({"1": {"title": "Later"}})
+        self.factory("later", "1", command="queue")
+        self.daily()
+        self.assertIn("later #1 waiting", self.factory(command="status"))
+        self.factory("later", command="cancel")
+        self.daily()
+        self.assertEqual(len(self.report()[1]), 2)
+
     def daily(self, code=0):
         result = subprocess.run([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
                                 capture_output=True, text=True)
@@ -2312,6 +2321,27 @@ class Bugs(Factory):
 
 
 class Watch(Factory):
+    def test_withdrawal_keeps_named_job_settings(self):
+        self.issues({"1": self.labelled()})
+        self.factory("retry", "1", "--builder", "claude", "--model", "sonnet", "--effort", "high", command="queue")
+        agent = self.tools / "claude"
+        agent.write_text(AGENT.replace("if role in DEFAULTS:", """
+if role == "preflight":
+    path = fake / "github.json"
+    db = json.loads(path.read_text())
+    db["issues"]["1"]["labels"] = []
+    path.write_text(json.dumps(db))
+if role in DEFAULTS:"""))
+        self.assertIn("not labelled", self.factory("1"))
+        self.assertIn("retry #1 waiting", self.factory(command="status"))
+        agent.write_text(AGENT)
+        self.add_label("1", AGENT_LABEL)
+        self.factory("1")
+        call, = self.calls("build")
+        self.assertEqual(call["cli"], "claude")
+        self.assertIn("sonnet", call["args"])
+        self.assertIn("high", call["args"])
+
     def test_failed_queued_lookup_stops_run_and_preserves_request(self):
         self.issues({"1": self.labelled(SPEC), "2": self.labelled(HUMAN)})
         self.factory("retry", "1", command="queue")
@@ -2354,8 +2384,11 @@ class Watch(Factory):
         self.assertRegex(status, r'next #2 waiting, position 1, all workers busy, waited [0-9]+s')
         self.factory('busy', command='cancel', code=1)
         self.stop_watch(self.watcher)
-        self.assertIn('busy #1 waiting', self.factory(command='status'))
-        self.factory('busy', command='cancel')
+        # A daily pass owns the repository lock without running queued jobs.
+        with (self.repo / ".git/dev-factory/lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn('busy #1 waiting', self.factory(command='status'))
+            self.factory('busy', command='cancel')
         self.assertNotIn('busy #1', self.factory(command='status'))
 
     def test_restart_after_selection_keeps_one_draft_and_its_settings(self):

@@ -191,7 +191,7 @@ class Daily:
         """The factory's open pull requests that it knows the issue of, oldest first: (issue number, request)."""
         factory = self.factory
         issues, tracker = {}, self.tracker()
-        for path in factory.folder.glob("*.json"):
+        for path in factory.folder.glob("[0-9]*.json"):
             factory.load(path.stem)
             if url := factory.state.get("url") or factory.draft_url(path.stem, tracker):
                 issues[url] = path.stem
@@ -509,7 +509,7 @@ class Daily:
                 lines.append(f"- #{number}: could not be read. {plain(self.public(str(error)))[:300]}")
                 numbers.add(number)
         urls = {request["url"] for request in self.requests()}
-        for path in sorted(factory.folder.glob("*.json")):
+        for path in sorted(factory.folder.glob("[0-9]*.json")):
             factory.load(path.stem)
             for asked in factory.state.get("asked", []):
                 if asked["url"] in urls:
