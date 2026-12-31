@@ -10,6 +10,7 @@ import threading
 import time
 
 import agenda
+import scratch
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
 from issue_claim import Busy
@@ -60,6 +61,7 @@ class Daily:
                           + "".join(f"\n## {name}\n\nCould not be read: the run was killed before it got to this.\n" for name in SECTIONS))
                 try:
                     with self.alarm():
+                        scratch.check()
                         outcome, why = self.work()
                 except KeyboardInterrupt:
                     cross_review.stop_all()
@@ -67,6 +69,9 @@ class Daily:
                         self.report(identity, "Stopped early", "it was interrupted")
                         raise
                     outcome, why = "Stopped early", f"it reached {self.said_hours[1]}; the next run goes on with what was left"
+                except scratch.Invalid as error:
+                    say(f"  Stopped: {error}")
+                    outcome, why = "Failed", error.report
                 except Exception as error:  # an unforeseen failure is reported like any other
                     say(f"  Stopped: {error}")
                     outcome, why = "Stopped early" if outage(error) else "Failed", str(error) or type(error).__name__

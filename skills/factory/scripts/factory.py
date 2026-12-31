@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
+import scratch  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from daily import Daily  # noqa: E402
@@ -512,6 +513,7 @@ class Factory(Rework):
         return code
 
     def run(self):
+        scratch.check()
         with open(self.folder / "lock", "w") as lock, self.jobs.activity.open("a") as activity:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -559,7 +561,7 @@ class Factory(Rework):
                     return 1
             return worst
 
-    def run_job(self, job):
+    def run_job(self, job, folder=None):
         # A fresh Factory keeps a one-shot run's defaults intact for the next issue.
         args = argparse.Namespace(**vars(self.args))
         if job["builder"]:
@@ -567,16 +569,16 @@ class Factory(Rework):
         args.model = job["model"] or args.model
         args.effort = job["effort"]
         worker = Factory(args)
-        code = worker.work_on(job["number"])
+        code = worker.work_on(job["number"], folder=folder)
         finished = worker.complete or (code in (0, 2) and worker.step not in (None, "wait", "withdrawn")
                                        and not worker.blocked)
         self.jobs.update(job, "awaiting retry", done=finished)
         return code
 
-    def work_on(self, number, upkeep=None):
+    def work_on(self, number, upkeep=None, folder=None):
         marker = self.folder / f"{number}.running"
         resumed, self.blocked = marker.exists(), False
-        with marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
+        with scratch.job_folder(folder) as self.scratch, marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
             fcntl.flock(file, fcntl.LOCK_EX)
             code = self.process(number, upkeep)
             # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
@@ -669,6 +671,7 @@ class Factory(Rework):
         """Ralph for this issue, with the base branch, its config and a builder settled."""
         options = {**vars(self.args), "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
+        self.builder.scratch = self.scratch
         if self.remote_timeout:
             self.builder.remote_timeout = self.remote_timeout
         self.builder.configure()
@@ -980,18 +983,23 @@ class Watch:
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            for worker in self.running.values():
+            for worker, _ in self.running.values():
                 worker.terminate()
-            for worker in self.running.values():
+            for worker, folder in self.running.values():
                 worker.join(15)
                 if worker.is_alive():
                     worker.kill()
                     worker.join()
+                self.clean_worker(worker, folder)
+
+    def clean_worker(self, worker, folder):
+        # A signal can bypass the worker's own git worktree removal.
+        scratch.remove(folder, patience=5, repo=self.factory.root if worker.exitcode not in (0, 2) else None)
 
     def wait_for_work(self):
         # A local submission can use a spare slot before the next GitHub poll.
         end = time.monotonic() + self.interval
-        workers = [worker.sentinel for worker in self.running.values()]
+        workers = [worker.sentinel for worker, _ in self.running.values()]
         while time.monotonic() < end:
             if any(j["id"] not in self.seen for j in self.factory.jobs.read()):
                 break
@@ -999,10 +1007,11 @@ class Watch:
                 break
 
     def reap(self):
-        for (number, parent), worker in list(self.running.items()):
+        for (number, parent), (worker, folder) in list(self.running.items()):
             if worker.exitcode is None:
                 continue
             worker.join()
+            self.clean_worker(worker, folder)  # before it is forgotten, as an interrupt is acted on right after
             del self.running[number, parent]
             if worker.exitcode in (0, 2):
                 self.retries.pop(number, None)
@@ -1092,17 +1101,27 @@ class Watch:
             self.start(number, parent, job)
 
     def start(self, number, parent, job):
-        worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number, job))
-        # Defer shutdown until the child is registered for cleanup.
+        # Defer shutdown until the child and its folder are registered for cleanup.
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        folder = None
         try:
+            try:
+                folder = scratch.new_folder()  # made and removed here, so that it goes even if the worker is killed
+            except Stop as error:
+                if job:
+                    self.factory.jobs.update(job, str(error))
+                return self.back_off(number, f"#{number} stopped: {error}")
+            worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number, job, folder))
             worker.start()
-            self.running[number, parent] = worker
+            self.running[number, parent] = worker, folder
+        except BaseException:
+            scratch.remove(folder)
+            raise
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def work(factory, number, job):
+def work(factory, number, job, folder):
     def stop_if_orphaned():
         multiprocessing.parent_process().join()
         os.kill(os.getpid(), signal.SIGTERM)
@@ -1114,13 +1133,16 @@ def work(factory, number, job):
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
-        code = factory.run_job(job) if job else factory.work_on(number)
+        code = factory.run_job(job, folder) if job else factory.work_on(number, folder=folder)
         sys.exit(code)
     except TROUBLE as error:
         sys.exit(f"#{number} stopped: {error}")
     except KeyboardInterrupt:
         cross_review.stop_all()
         sys.exit(130)
+    finally:
+        if not multiprocessing.parent_process().is_alive():  # otherwise the scheduler does it
+            scratch.remove(folder, patience=5)
 
 
 def open_ref(number):

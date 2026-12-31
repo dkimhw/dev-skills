@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 
 from tests import test_ralph
@@ -250,6 +251,21 @@ if "show" in sys.argv and "--property=ActiveState" in sys.argv:
     print("activating" if (fake / "running").exists() else "inactive")
 elif "show" in sys.argv:
     print("" if (fake / "running").exists() else "TOMORROW")
+'''
+
+# Contains the command for real, then notes which of the files it wrote are in the scratch folder.
+REAL_BWRAP = r'''#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+args, fake = sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
+if "probe.py" in args[-1]:
+    Path("result").write_text("allowed blocked blocked blocked")
+    sys.exit(0)
+code = subprocess.run(["@REAL@", *args]).returncode
+found = sorted(str(p) for pattern in ("proof-*", "escaped") for p in Path("@SCRATCH@").rglob(pattern))
+with open(fake / "on-disk", "a") as log:
+    log.write(json.dumps({"command": args[-1], "found": found}) + "\n")
+sys.exit(code)
 '''
 
 SPEC, APPROVAL, AGENT_LABEL, HUMAN = "ready-for-spec", "needs-approval", "ready-for-agent", "ready-for-human"
@@ -2837,3 +2853,366 @@ exec "{shutil.which('git')}" "$@"
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
         self.assertIn("No route to host", self.output.read_text())
         self.assertFalse(self.calls("draft"))
+
+
+class Scratch(Factory):
+    start_watch, stop_watch, until = Watch.start_watch, Watch.stop_watch, Watch.until
+    daily, scheduler, switch, units = Daily.daily, Daily.scheduler, Daily.switch, Daily.units
+
+    def setUp(self):
+        super().setUp()
+        self.scratch, self.outside = self.tmp / "disk", self.tmp / "outside"
+        for folder in (self.scratch / "unrelated", self.outside):
+            folder.mkdir(parents=True)
+            (folder / "keep").write_text("mine")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+
+    def job_of(self, call):
+        """The job folder that an agent's checkout is in."""
+        path = Path(call["cwd"])
+        self.assertTrue(path.is_relative_to(self.scratch), f"{call['role']} ran in {path}")
+        return self.scratch / path.relative_to(self.scratch).parts[0]
+
+    def only_unrelated_is_left(self):
+        self.assertEqual([p.name for p in self.scratch.iterdir()], ["unrelated"])
+        for folder in (self.scratch / "unrelated", self.outside):
+            self.assertEqual((folder / "keep").read_text(), "mine")
+
+    def test_a_run_keeps_every_temporary_checkout_in_a_folder_of_its_own(self):
+        self.issues({"1": self.labelled()})
+        self.factory()
+        jobs = {role: {self.job_of(c) for c in self.calls(role)} for role in ("preflight", "scenarios", "review", "cross", "accept")}
+        self.assertEqual({len(found) for found in jobs.values()}, {1}, jobs)
+        self.assertEqual(len(set.union(*jobs.values())), 1)
+        self.only_unrelated_is_left()
+
+    @unittest.skipUnless(shutil.which("bwrap") and subprocess.run(
+        ["bwrap", "--ro-bind", "/", "/", "--unshare-all", "true"], capture_output=True).returncode == 0, "no working bwrap")
+    def test_sandboxed_tests_write_to_the_disk_and_to_nothing_else_there(self):
+        # In the home folder, which the sandbox hides, as it does /tmp, where all of this is.
+        self.scratch = self.scratch.rename(self.tmp / "home/disk")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+        (self.tools / "bwrap").write_text(REAL_BWRAP.replace("@REAL@", shutil.which("bwrap")).replace("@SCRATCH@", str(self.scratch)))
+        self.config([f"echo x > $TMPDIR/proof-1 && echo x > /tmp/proof-2 && ! touch {self.scratch}/escaped && "
+                     f"! touch {self.scratch}/unrelated/escaped && ! ls {self.scratch}/factory-job-*"], commit=True)
+        self.issues({"1": self.labelled()})
+        self.factory()
+        runs = [run["found"] for run in self.lines("on-disk") if "proof" in run["command"]]
+        self.assertGreater(len(runs), 1)
+        for found in runs:
+            self.assertEqual([Path(p).name for p in found], ["proof-1", "proof-2"])
+            self.assertEqual(len({Path(p).parent for p in found}), 1)
+            self.assertGreater(len(Path(found[0]).relative_to(self.scratch).parts), 2)  # not the job's folder itself
+        self.assertEqual(len({Path(found[0]).parent for found in runs}), len(runs))
+        self.only_unrelated_is_left()
+
+    def test_agents_that_run_tests_may_write_to_one_temporary_folder_each(self):
+        self.scratch = self.scratch.rename(self.tmp / "home/disk")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        self.factory("other", "2", "--builder", "claude", command="queue")
+        self.factory("1")
+        calls, seen = self.calls("build") + self.calls("accept"), set()
+        self.assertEqual(sorted(c["cli"] for c in calls), ["claude", "claude", "codex", "codex"])
+        for call in calls:
+            tmp = Path(call["env"]["TMPDIR"])
+            self.assertEqual(tmp.parent.parent, self.scratch)
+            seen.add(tmp)
+            if call["cli"] == "codex":
+                rules = next(a for a in call["args"] if a.startswith("permissions.dev.filesystem="))
+                self.assertIn(f'"{tmp}"="write"', rules)
+                self.assertNotIn(f'"{tmp}"="deny"', rules)
+                self.assertNotIn(f'"{tmp.parent}"=', rules)
+                self.assertIn(f'"{self.scratch}/unrelated"="deny"', rules)
+            else:
+                self.assertEqual(call["env"]["CLAUDE_CODE_TMPDIR"], str(tmp))
+                files = json.loads(call["args"][call["args"].index("--settings") + 1])["sandbox"]["filesystem"]
+                self.assertEqual(files["allowWrite"], [str(tmp)])
+                self.assertIn(str(tmp), files["allowRead"])
+        self.assertEqual(len(seen), len(calls))
+        self.only_unrelated_is_left()
+
+    def test_deep_test_output_is_removed(self):
+        self.issues({"1": self.labelled()})
+        self.config(['mkdir -p "$TMPDIR/' + 'd/' * 1050 + '"'], commit=True)
+        self.factory()
+        self.only_unrelated_is_left()
+
+    def test_unrelated_loop_in_scratch(self):
+        self.scratch = self.scratch.rename(self.tmp / "home/disk")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+        loop = self.scratch / "loop"
+        loop.symlink_to(loop)
+        self.issues({"1": self.labelled()})
+        self.factory()
+        self.assertTrue(loop.is_symlink())
+        self.assertEqual(len(self.calls("accept")), 1)
+
+    def interrupt_add(self, refuse_worker_cleanup):
+        self.issues({"1": self.labelled()})
+        wrapper = self.tools / "git"
+        # Reproduce Git's lock during checkout. Optionally leave recovery to
+        # the watcher by failing removal while the worker's directory exists.
+        wrapper.write_text(f"""#!/bin/sh
+case "$*" in
+    *"worktree add -q --detach"*)
+        "{shutil.which('git')}" "$@" --lock --reason initializing && kill -TERM "$PPID"
+        exit $? ;;
+    *"worktree remove"*)
+        for path do :; done
+        if {str(refuse_worker_cleanup).lower()} && test -d "$path"; then exit 1; fi ;;
+esac
+exec "{shutil.which('git')}" "$@"
+""")
+        wrapper.chmod(0o755)
+
+    def test_locked_checkout_on_run_cancellation(self):
+        self.interrupt_add(False)
+        self.factory("1", code=130)
+        self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
+        self.only_unrelated_is_left()
+
+    def test_cancel_during_checkout_registration(self):
+        self.interrupt_add(True)
+        self.start_watch("--interval", "120")
+        self.until(lambda: "#1 stopped, retry in" in self.output.read_text())
+        self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
+        self.only_unrelated_is_left()
+
+    @unittest.skipUnless(os.getuid(), "root can read through permission bits")
+    def test_unlistable_home_scratch_is_refused_before_work(self):
+        self.issues({"1": self.labelled()})
+        root = Path(self.env["HOME"]) / "scratch"
+        root.mkdir(mode=0o300)
+        self.addCleanup(root.chmod, 0o700)
+        self.env["DEV_FACTORY_SCRATCH"] = str(root)
+        self.assertIn("DEV_FACTORY_SCRATCH=", self.factory(code=1))
+        self.assertFalse(self.lines("gh-log"))
+
+    def test_a_folder_that_cannot_be_used_stops_the_run_before_it_starts(self):
+        self.issues({"1": self.labelled()})
+        locked = self.tmp / "locked"
+        locked.mkdir(mode=0o500)
+        unsearchable = self.tmp / "unsearchable"
+        unsearchable.mkdir(mode=0o600)
+        loop = self.tmp / "loop"
+        loop.symlink_to(loop)
+        bad = {"disk": "absolute", str(self.tmp / "missing"): "not a folder", str(self.scratch / "unrelated/keep"): "not a folder",
+               f"{self.scratch}/missing/..": "not a folder", f"{self.scratch}/unrelated/keep/..": "not a folder", str(loop): "links",
+               str(self.repo / "docs"): "Git repository", "/run": "hidden", **({str(locked): "Permission denied", str(unsearchable): "Permission denied"} if os.getuid() else {})}
+        for value, why in bad.items():
+            self.env["DEV_FACTORY_SCRATCH"] = value
+            with self.subTest(value):
+                said = self.factory(code=1)
+                self.assertIn(f"DEV_FACTORY_SCRATCH={value}", said)
+                self.assertIn(why, said)
+                self.assertNotIn("Traceback", said)
+        self.assertFalse((self.tmp / "missing").exists())
+        self.assertEqual((self.calls("preflight"), self.lines("gh-log")), ([], []))
+        self.only_unrelated_is_left()
+
+    def test_finishing_or_stopping_one_job_leaves_the_other_and_what_links_point_to(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        self.config([f"ln -s {self.outside} $TMPDIR/out && ln -s {self.scratch}/unrelated $TMPDIR/in && "
+                     "mkdir $TMPDIR/shut && touch $TMPDIR/shut/x && chmod 500 $TMPDIR/shut"], commit=True)
+        self.plan(build=[{"link": {"linked": str(self.outside)}}], accept=[{"do": "hang", "leave": True, "seconds": 120}, {}])
+        self.start_watch("--workers", "2")
+        self.until(lambda: len(self.calls("accept")) == 2 and len(self.github.get("prs", [])) == 1, timeout=90)
+        busy, finished = (self.job_of(call) for call in self.calls("accept"))
+        self.assertNotEqual(busy, finished)
+        # The tests of each issue, told apart by its worktree, write to the folder of the job that builds it.
+        tests, builders = {}, {}
+        for check in self.lines("contained"):
+            args, tmp = check["args"], check["env"]["TMPDIR"]
+            self.assertEqual(args[args.index("/tmp") - 2:args.index("/tmp")], ["--bind", tmp])
+            tests.setdefault(Path(args[args.index("--chdir") + 1]).name, set()).add(Path(tmp).parent)
+        for call in self.calls("build"):
+            builders.setdefault(Path(call["cwd"]).name, set()).add(Path(call["env"]["TMPDIR"]).parent)
+        self.assertEqual(sorted(tests), ["1-add-sums", "2-add-sums"])
+        self.assertEqual(tests, builders)
+        self.assertEqual(sorted(map(list, tests.values())), sorted([[busy], [finished]]))
+        self.until(lambda: not finished.exists())
+        self.assertTrue((Path(self.calls("accept")[0]["cwd"]) / "linked").is_symlink())
+        self.assertEqual({p.name for p in self.scratch.iterdir()}, {"unrelated", busy.name})
+        self.stop_watch(self.watcher)
+        self.assertTrue(test_ralph.gone((self.fake / "pids").read_text().split()))
+        self.only_unrelated_is_left()
+
+    def hanging_worker(self):
+        """The process that works on the first issue, once its agent hangs. The agent's guard is the worker's child."""
+        pids = self.fake / "pids"
+        self.until(lambda: pids.exists() and len(pids.read_text().split()) == 3)
+        guard = pids.read_text().split()[0]
+        return int(Path(f"/proc/{guard}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+    def test_a_killed_worker_leaves_no_folder_and_the_other_worker_goes_on(self):
+        self.issues({"1": self.labelled(), "2": self.labelled()})
+        self.plan(preflight=[{"do": "hang", "leave": True, "seconds": 120}, {"do": "hang", "seconds": 120}])
+        self.start_watch("--workers", "2", "--interval", "120")
+        self.until(lambda: len(self.calls("preflight")) == 2)
+        killed, busy = (self.job_of(call) for call in self.calls("preflight"))
+        subprocess.run(["mkdir", "-p", str(killed) + "/d" * 1050], check=True)
+        os.kill(self.hanging_worker(), signal.SIGKILL)
+        self.until(lambda: "stopped, retry in" in self.output.read_text())
+        self.until(lambda: not killed.exists(), timeout=10)
+        registered = self.git("worktree", "list", "--porcelain")
+        self.assertIn(str(busy), registered)
+        self.assertNotIn(str(killed), registered)
+        self.assertTrue(Path(self.calls("preflight")[1]["cwd"]).exists())
+        self.assertEqual({p.name for p in self.scratch.iterdir()}, {"unrelated", busy.name})
+        self.assertTrue(test_ralph.gone((self.fake / "pids").read_text().split()))
+        self.assertEqual(self.output.read_text().count("stopped, retry in"), 1)
+        self.stop_watch(self.watcher)
+        self.only_unrelated_is_left()
+
+    def test_a_worker_that_does_not_stop_in_time_leaves_no_folder(self):
+        self.issues({"1": self.labelled()})
+        self.plan(preflight=[{"do": "hang", "leave": True, "seconds": 120}])
+        (self.tools / "sitecustomize.py").write_text("""
+from multiprocessing.process import BaseProcess
+join = BaseProcess.join
+BaseProcess.join = lambda self, timeout=None: join(self, timeout and 0.5)
+""")
+        self.env["PYTHONPATH"] = str(self.tools)
+        self.start_watch()
+        worker = self.hanging_worker()
+        os.kill(worker, signal.SIGSTOP)
+        self.stop_watch(self.watcher)
+        self.assertTrue(test_ralph.gone([worker, *(self.fake / "pids").read_text().split()]))
+        self.only_unrelated_is_left()
+
+    def test_a_worker_whose_scheduler_was_killed_removes_the_folder_itself(self):
+        self.issues({"1": self.labelled()})
+        self.plan(preflight=[{"do": "hang", "leave": True, "seconds": 120}])
+        self.start_watch()
+        worker = self.hanging_worker()
+        self.watcher.kill()
+        self.watcher.wait(10)
+        self.assertTrue(test_ralph.gone([worker, *(self.fake / "pids").read_text().split()]))
+        self.only_unrelated_is_left()
+
+    def test_a_worker_that_cannot_start_leaves_no_folder(self):
+        self.issues({"1": self.labelled()})
+        (self.tools / "sitecustomize.py").write_text("""
+import errno, os
+def fork():
+    raise OSError(errno.EAGAIN, "NO FORK")
+os.fork = fork
+""")
+        self.env["PYTHONPATH"] = str(self.tools)
+        self.start_watch("--interval", "120")
+        self.until(lambda: "NO FORK, retry in" in self.output.read_text())
+        self.only_unrelated_is_left()  # while the watch goes on
+
+    def test_a_folder_that_disappears_during_a_watch_delays_only_the_issue(self):
+        self.issues({})
+        self.start_watch("--interval", "120")
+        self.until(lambda: "No open issue" in self.output.read_text())
+        self.scratch.rename(self.tmp / "moved")
+        self.issues({"1": self.labelled()})
+        self.factory("retry", "1", command="queue")
+        self.until(lambda: "retry in" in self.output.read_text())
+        self.assertRegex(self.output.read_text(), "#1 stopped: DEV_FACTORY_SCRATCH=.* not a folder that exists, retry in")
+        self.assertIn("retry #1 waiting, position 1, DEV_FACTORY_SCRATCH=", self.factory(command="status"))
+        self.factory("retry", command="cancel")
+
+    def test_watch_and_daily_say_that_the_folder_cannot_be_used(self):
+        self.issues({"1": self.labelled()})
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.tmp / "missing")
+        self.start_watch()
+        self.assertEqual(self.watcher.wait(30), 1)
+        self.assertIn("missing cannot be used: it is not a folder that exists", self.output.read_text())
+        self.daily(code=1)
+        report = next(i for i in self.github["issues"].values() if "<!-- dev-factory:report -->" in i.get("body", ""))["comments"][-1]["body"]
+        self.assertIn("**Failed:** DEV_FACTORY_SCRATCH cannot be used", report)
+        self.assertNotIn(str(self.tmp), report)  # GitHub is not told about this machine's folders
+        self.assertEqual(self.calls("preflight"), [])
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def test_a_daily_run_with_nothing_to_do_still_reports_a_folder_that_cannot_be_used(self):
+        self.issues({"1": {"title": "Later idea"}})
+        for location in (str(self.tmp / "Client Docs/Jane/Build Files"), "/private-scratch-57"):
+            self.env["DEV_FACTORY_SCRATCH"] = location
+            self.assertIn(location, self.daily(code=1))
+            report = Daily.report(self)[1][-1]
+            self.assertIn("**Failed:** DEV_FACTORY_SCRATCH", report)
+            self.assertIn("not a folder that exists", report)
+            self.assertNotIn("Jane", report)
+            self.assertNotIn(location, report)
+
+    def test_the_scheduled_run_gets_the_folder_and_a_bad_one_is_refused(self):
+        self.scheduler()
+        self.switch("on")
+        [service] = self.units("service")
+        self.assertIn(f'Environment="DEV_FACTORY_SCRATCH={self.scratch}"\n', service.read_text())
+        self.switch("off")
+        self.env["DEV_FACTORY_SCRATCH"] = "disk"
+        self.assertIn("absolute", self.switch("on", code=1))
+        self.assertEqual(self.units("timer"), [])
+        self.only_unrelated_is_left()
+
+    def test_an_interrupt_during_the_removal_waits_for_it(self):
+        self.issues({"1": self.labelled()})
+        # The first folder is the check's before the run. The second is the job's.
+        (self.tools / "sitecustomize.py").write_text("""
+import os, shutil, signal
+remove, seen = shutil.rmtree, []
+def rmtree(path, *args, **more):
+    if os.path.basename(path).startswith("factory-job-"):
+        seen.append(path)
+        if len(seen) == 2:
+            os.kill(os.getpid(), signal.SIGTERM)
+    return remove(path, *args, **more)
+shutil.rmtree = rmtree
+""")
+        self.env["PYTHONPATH"] = str(self.tools)
+        self.assertIn("interrupted", self.factory(code=130))
+        self.assertEqual(len(self.calls("accept")), 1)
+        self.only_unrelated_is_left()
+
+    def test_a_daily_run_uses_the_folder_and_clears_it_after_a_failure(self):
+        self.issues({"1": self.labelled()})
+        self.plan(accept=[{"do": "crash"}])
+        self.daily(code=1)
+        self.assertEqual(len({self.job_of(call) for call in self.calls("preflight") + self.calls("accept")}), 1)
+        self.only_unrelated_is_left()
+
+    def test_nothing_changes_without_the_setting(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled()})
+        self.env["DEV_FACTORY_SCRATCH"] = ""  # as good as unset
+        self.factory("1", code=2)
+        del self.env["DEV_FACTORY_SCRATCH"]
+        self.factory("2")
+        self.assertTrue(self.calls("draft") and self.calls("accept"))
+        for call in self.lines("log"):
+            self.assertFalse(Path(call["cwd"]).is_relative_to(self.scratch))
+            self.assertFalse({"TMPDIR", "CLAUDE_CODE_TMPDIR"} & set(call["env"]))
+        checks = self.lines("contained")
+        self.assertTrue(checks)
+        for check in checks:
+            self.assertIn("--tmpfs /tmp ", " ".join(check["args"]))
+        self.only_unrelated_is_left()
+
+    def test_the_usual_temporary_folder_is_back_after_each_job(self):
+        usual = self.tmp / "usual"
+        usual.mkdir()
+        default = subprocess.run([sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"], cwd=self.repo, env=self.env,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        self.env["PYTHONPATH"] = str(self.tools)
+        (self.tools / "sitecustomize.py").write_text(f"""
+import atexit, os, sys, tempfile
+def note():
+    if sys.argv[0].endswith("factory.py"):
+        with open({str(self.fake / "after")!r}, "a") as log:
+            print(os.environ.get("TMPDIR"), tempfile.gettempdir(), file=log)
+atexit.register(note)
+""")
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.factory(code=2)  # nothing was set
+        self.env["TMPDIR"] = str(usual)
+        shutil.rmtree(self.repo / ".git/dev-factory")  # so that both are drafted again
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.factory(code=2)
+        self.assertEqual((self.fake / "after").read_text().splitlines(), [f"None {default}", f"{usual} {usual}"])
+        self.assertEqual(len({self.job_of(call) for call in self.calls("draft")}), len(self.calls("draft")))
+        self.only_unrelated_is_left()

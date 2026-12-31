@@ -41,6 +41,22 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next run continues where it was.
 
+## Keep temporary files on disk
+
+To move temporary checkouts and sandboxed tests off a memory-backed `/tmp`, set `DEV_FACTORY_SCRATCH` to an existing writable directory on disk. Use an absolute path outside Git repositories and `/run`. Under your home directory, Codex also needs to list each directory along the path to hide unrelated files. Factory checks the path before starting work. You choose the filesystem.
+
+```sh
+mkdir -p "$HOME/.cache/factory-scratch"
+export DEV_FACTORY_SCRATCH="$HOME/.cache/factory-scratch"
+python3 <this skill's folder>/scripts/factory.py run
+```
+
+`run`, `watch` and `daily run` read the setting. Run `daily on` again to update an existing nightly schedule. Leave the variable unset to keep the default temporary storage.
+
+Each job gets a private `factory-job-*` directory. Each sandboxed check sees its own subdirectory as `/tmp`. The issue’s worktree stays in its usual location.
+
+Factory removes the job directory on success, failure and cancellation. The watcher also cleans up after a killed worker. If cleanup fails, a warning names the directory. A power loss or forced shutdown can leave files without a warning. Before deleting leftovers, verify that no running job uses them.
+
 ## Queue a job or retry
 
 From another terminal in any linked worktree, submit a unique name and one issue number. Use the same command to retry an issue once you have resolved the cause of the stop.
