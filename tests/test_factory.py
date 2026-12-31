@@ -2438,11 +2438,13 @@ if role in DEFAULTS:"""))
         self.add_label("2", HUMAN)
         self.factory("job2", "2", command="queue")
         self.factory("job1", "1", command="queue")
+        # Cancelling the queued request must leave the independent run target intact.
+        self.factory("job5", "5", "--builder", "claude", command="queue")
         gate = self.fake / "hold-draft"
         gate.touch()
         agent = self.tools / "codex"
         agent.write_text(AGENT.replace('if role in DEFAULTS:', 'while role == "draft" and (fake / "hold-draft").exists(): time.sleep(0.05)\nif role in DEFAULTS:'))
-        process = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--builder", "codex"],
+        process = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "5", "--builder", "codex"],
                                    cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.addCleanup(process.kill)
         for _ in range(400):
@@ -2450,7 +2452,7 @@ if role in DEFAULTS:"""))
                 break
             time.sleep(0.05)
         self.assertTrue(self.calls("draft"))
-        for n in (6, 4, 3, 5):
+        for n in (6, 4, 3):
             self.factory(f"job{n}", str(n), command="queue")
         self.drop_label("2", HUMAN)
         self.add_label("6", HUMAN)
@@ -2458,8 +2460,8 @@ if role in DEFAULTS:"""))
         gate.unlink()
         out = process.communicate(timeout=60)[0].decode()
         self.assertEqual(process.returncode, 2, out)
-        self.assertEqual([line.split()[1] for line in out.splitlines() if "Add sums" in line], ["#1", "#2", "#4", "#3"])
-        self.assertEqual(len(self.calls("draft")), 4)
+        self.assertEqual([line.split()[1] for line in out.splitlines() if "Add sums" in line], ["#1", "#2", "#4", "#3", "#5"])
+        self.assertEqual([call["cli"] for call in self.calls("draft")], ["codex"] * 5)
         status = self.factory(command="status")
         self.assertIn("job6 #6 waiting, position 1, it needs you", status)
         self.assertNotIn("job5", status)

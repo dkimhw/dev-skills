@@ -537,16 +537,23 @@ class Factory(Rework):
             while True:
                 jobs = self.jobs.read()
                 pending = [(j["number"], j) for j in jobs if j["id"] not in attempted]
-                queued = {j["number"] for j in jobs}
-                numbers = [n for n in numbers if n not in queued]
                 result = scheduler.dispatch(pending)
                 if result is None:
-                    if not numbers:
+                    # A queued request only shadows a run target while it exists.
+                    # Submissions and cancellations can race the GitHub checks.
+                    current = self.jobs.read()
+                    if [j["id"] for j in current] != [j["id"] for j in jobs]:
+                        continue
+                    queued = {j["number"] for j in current}
+                    number = next((n for n in numbers if n not in queued), None)
+                    if number is None:
                         break
-                    code = self.work_on(numbers.pop(0))
+                    numbers.remove(number)
+                    code = self.work_on(number)
                 else:
                     job, code = result
                     attempted.add(job["id"])
+                    numbers = [n for n in numbers if n != job["number"]]
                 worst = max(worst, code)
                 if code == 1:  # the cause is likely to stop the next one too
                     return 1
