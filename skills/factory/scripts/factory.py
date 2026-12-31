@@ -2,6 +2,8 @@
 """Take GitHub issues that a person labelled to a draft pull request.
 
   run     make one pass over the labelled issues, or over the ones named
+  queue   submit NAME ISSUE for the next available worker
+  cancel  withdraw a waiting request by name
   watch   keep polling GitHub until interrupted
   status  show what a pass would do, and change nothing
   daily   `daily run` makes one unattended pass and reports it on the repo's report issue;
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from multiprocessing.connection import wait
 from pathlib import Path
 
@@ -63,6 +66,100 @@ def in_order(draft):
         for n, t in enumerate(draft["tickets"], 1))
 
 
+class Jobs:
+    """One ordered snapshot per clone. Never hold the submission lock during remote calls."""
+
+    def __init__(self, folder):
+        self.path = folder / "queue.json"
+
+    def read(self):
+        return json.loads(self.path.read_text()) if self.path.exists() else []
+
+    @contextlib.contextmanager
+    def edit(self):
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            jobs = self.read()
+            yield jobs
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(jobs))
+            tmp.replace(self.path)
+
+    def submit(self, args):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.name):
+            raise Stop("use letters, digits, dots, underscores or dashes for the job name")
+        if not re.fullmatch(r"#?0*[1-9][0-9]*", args.issue):
+            raise Stop("expected a positive issue number")
+        number = args.issue.lstrip("#0")
+        with self.edit() as jobs:
+            if any(j["name"] == args.name for j in jobs):
+                raise Stop(f"{args.name} is already in the queue")
+            jobs.append(dict(id=uuid.uuid4().hex, name=args.name, number=number, submitted=time.time(),
+                             reason="awaiting scheduler", builder=args.builder, model=args.model, effort=args.effort))
+        self.show([number])
+
+    def idle(self):
+        try:
+            with self.path.with_name("lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except FileNotFoundError:
+            pass
+        return True
+
+    def cancel(self, name):
+        with self.edit() as jobs:
+            for job in jobs:
+                if job["name"] == name:
+                    if "started" in job and not self.idle():
+                        raise Stop(f"{name} already started")
+                    jobs.remove(job)
+                    return
+            raise Stop(f"no waiting job named {name}")
+
+    def update(self, job, reason=None, *, start=False, done=False):
+        # The name may have been cancelled and reused while we polled GitHub.
+        with self.edit() as jobs:
+            for current in jobs:
+                if current["id"] != job["id"]:
+                    continue
+                if done:
+                    jobs.remove(current)
+                elif start:
+                    current["started"] = time.time()
+                else:
+                    current.pop("started", None)
+                    current["reason"] = reason
+                return True
+        return False
+
+    def recover(self, active=()):
+        # The scheduler and its children all inherit the repository lock.
+        for job in self.read():
+            if "started" in job and job["number"] not in active:
+                self.update(job, "interrupted, awaiting retry")
+
+    def show(self, issues):
+        position = 0
+        jobs = self.read()
+        idle = jobs and self.idle()
+        for job in jobs:
+            number = job["number"]
+            if idle and "started" in job:
+                job.pop("started")
+                job["reason"] = "interrupted, awaiting scheduler"
+            running = "started" in job
+            if not running:
+                position += 1
+            if issues and number not in {n.lstrip("#0") for n in issues}:
+                continue
+            seconds = int(job.get("started", time.time()) - job["submitted"])
+            state = "running" if running else f"waiting, position {position}, {job['reason']}"
+            print(f"{job['name']} #{number} {state}, waited {seconds}s")
+        return jobs
+
+
 class Factory(Rework):
     def __init__(self, args):
         self.args = args
@@ -73,6 +170,7 @@ class Factory(Rework):
         self.names = label_names(self.root)
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
+        self.jobs = Jobs(self.folder)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
         self.held = {}  # pull requests that rework was not allowed to touch, and why
         self.busy = {}  # issues this process stopped on because someone else has them, and why
@@ -373,6 +471,9 @@ class Factory(Rework):
         return step, why
 
     def show(self):
+        jobs = self.jobs.show(self.args.issues)
+        named = {job["number"] for job in jobs}
+        running = {job["number"] for job in jobs if "started" in job}
         code = 0
         try:
             numbers = self.candidates()
@@ -383,6 +484,8 @@ class Factory(Rework):
                     print(f"#{number}: {state} (local status only)")
             return 1
         for number in numbers:
+            if number in running or (number in named and self.worker_status(number) != "running"):
+                continue
             try:
                 self.look(number)
             except Missing as error:
@@ -399,7 +502,7 @@ class Factory(Rework):
             private = Path.home() / ".local/state/dev-factory"
             if found := list(private.glob(f"{self.root.name}-*/{number}/scenarios.json")):
                 print(f"   Acceptance scenarios: {found[0]}")
-        if not numbers:
+        if not numbers and not named:
             print("No open issue has a label that asks for work")
         return code
 
@@ -412,6 +515,7 @@ class Factory(Rework):
             if git("remote", "get-url", "origin", cwd=self.root, check=False) is None:
                 raise Stop("there is no GitHub repository to work from")
             git("worktree", "prune", cwd=self.root)
+            self.jobs.recover()
             if self.args.command == "watch":
                 return Watch(self).run()
             git("fetch", "--quiet", "origin", cwd=self.root)
@@ -420,12 +524,38 @@ class Factory(Rework):
             numbers = self.candidates()
             if not numbers:
                 say("No open issue has a label that asks for work")
-            for number in numbers:
-                code = self.work_on(number)
+            scheduler = Watch(self)
+            attempted = set()
+            while True:
+                jobs = self.jobs.read()
+                pending = [(j["number"], j) for j in jobs if j["id"] not in attempted]
+                queued = {j["number"] for j in jobs}
+                numbers = [n for n in numbers if n not in queued]
+                result = scheduler.dispatch(pending)
+                if result is None:
+                    if not numbers:
+                        break
+                    code = self.work_on(numbers.pop(0))
+                else:
+                    job, code = result
+                    attempted.add(job["id"])
                 worst = max(worst, code)
                 if code == 1:  # the cause is likely to stop the next one too
                     return 1
             return worst
+
+    def run_job(self, job):
+        # A fresh Factory keeps a one-shot run's defaults intact for the next issue.
+        args = argparse.Namespace(**vars(self.args))
+        if job["builder"]:
+            args.builder, args.model = job["builder"], None
+        args.model = job["model"] or args.model
+        args.effort = job["effort"]
+        worker = Factory(args)
+        code = worker.work_on(job["number"])
+        finished = code in (0, 2) and worker.step not in (None, "wait") and not worker.blocked
+        self.jobs.update(job, "awaiting retry", done=finished)
+        return code
 
     def work_on(self, number, upkeep=None):
         marker = self.folder / f"{number}.running"
@@ -808,8 +938,9 @@ class Watch:
     def __init__(self, factory):
         self.factory = factory
         self.running = {}
-        self.interval = factory.args.interval
+        self.interval = getattr(factory.args, "interval", 60)
         self.retries = {}
+        self.seen = set()
 
     def back_off(self, key, reason):
         _, previous = self.retries.get(key, (0, 0))
@@ -827,11 +958,7 @@ class Watch:
                     self.back_off("poll", error)
                     time.sleep(self.retries["poll"][1])
                 else:
-                    if self.running:
-                        full = len(self.running) == self.factory.args.workers
-                        wait([worker.sentinel for worker in self.running.values()], None if full else self.interval)
-                    else:
-                        time.sleep(self.interval)
+                    self.wait_for_work()
                 self.reap()
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -843,6 +970,16 @@ class Watch:
                 if worker.is_alive():
                     worker.kill()
                     worker.join()
+
+    def wait_for_work(self):
+        # A local submission can use a spare slot before the next GitHub poll.
+        end = time.monotonic() + self.interval
+        workers = [worker.sentinel for worker in self.running.values()]
+        while time.monotonic() < end:
+            if any(j["id"] not in self.seen for j in self.factory.jobs.read()):
+                break
+            if wait(workers, min(0.5, max(0, end - time.monotonic()))):
+                break
 
     def reap(self):
         for (number, parent), worker in list(self.running.items()):
@@ -857,44 +994,84 @@ class Watch:
 
     def fill(self):
         factory = self.factory
+        factory.jobs.recover({n for n, _ in self.running})
+        jobs = factory.jobs.read()
+        if len(self.running) == factory.args.workers:
+            for job in jobs:
+                if job["id"] not in self.seen:
+                    self.delay(job["number"], job, "all workers busy")
+            self.seen = {j["id"] for j in jobs}
+            return
+        self.seen = {j["id"] for j in jobs}
+        queued = {j["number"] for j in jobs}
+        self.dispatch([(j["number"], j) for j in jobs if "started" not in j])
         numbers = factory.candidates()
         if not factory.args.issues:
             # Only a complete poll can tell which issues left the queue.
             active = {n for n, _ in self.running}
-            for number in set(factory.marked()) - set(numbers) - active:
+            for number in set(factory.marked()) - set(numbers) - active - queued:
                 (factory.folder / f"{number}.running").unlink(missing_ok=True)
                 self.retries.pop(number, None)
-        if not numbers:
+        if not numbers and not jobs:
             say("No open issue has a label that asks for work")
-        for number in numbers:
-            if len(self.running) == factory.args.workers:
-                break
-            if any(n == number for n, _ in self.running) or time.monotonic() < self.retries.get(number, (0, 0))[0]:
+        self.dispatch([(n, None) for n in numbers if n not in queued])
+
+    def delay(self, number, job, reason):
+        say(f"#{number} waiting: {reason}")
+        if job and job["reason"] != reason:
+            self.factory.jobs.update(job, reason)
+
+    def dispatch(self, requests):
+        factory = self.factory
+        for number, job in requests:
+            if len(self.running) == getattr(factory.args, "workers", 1):
+                if not job:
+                    break
+                self.delay(number, job, "all workers busy")
+                continue
+            if any(n == number for n, _ in self.running):
+                if job:
+                    self.delay(number, job, "issue already running")
+                continue
+            if time.monotonic() < self.retries.get(number, (0, 0))[0]:
+                if job:
+                    self.delay(number, job, "retry backoff")
                 continue
             try:
                 factory.look(number)
                 parent = str(factory.issue["parent"]["number"]) if factory.issue["parent"] else None
                 if any(number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
-                    say(f"#{number} waiting: work on the same spec is running")
+                    self.delay(number, job, "work on the same spec is running")
                     continue
                 step, why = factory.next_step()
                 if step == "wait":
-                    say(f"#{number} waiting: {why}")
+                    self.delay(number, job, why)
                     continue
             except (Missing, Withdrawn) as error:
-                say(f"#{number} waiting: {error}")
+                self.delay(number, job, str(error))
                 continue
             except TROUBLE as error:
                 if not isinstance(error, TrackerError) or factory.issue is None or outage(error):
+                    if job:
+                        self.delay(number, job, str(error))
+                    if factory.args.command == "run":
+                        return job, 1
                     self.back_off(number, f"#{number} stopped: {error}")
                     continue
                 # A permanent problem with this issue (including Untrusted).
                 # Let work_on recheck it and use the usual handover policy.
             git("fetch", "--quiet", "origin", cwd=factory.root, timeout=REMOTE_TIMEOUT)
-            self.start(number, parent)
+            if not job and any(j["number"] == number for j in factory.jobs.read()):
+                continue  # a named request arrived during the GitHub poll
+            if job and not factory.jobs.update(job, start=True):
+                continue
+            if factory.args.command == "run":
+                # Reconsider older waiting requests after every completed issue.
+                return job, factory.run_job(job)
+            self.start(number, parent, job)
 
-    def start(self, number, parent):
-        worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number))
+    def start(self, number, parent, job):
+        worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number, job))
         # Defer shutdown until the child is registered for cleanup.
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
         try:
@@ -904,7 +1081,7 @@ class Watch:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def work(factory, number):
+def work(factory, number, job):
     def stop_if_orphaned():
         multiprocessing.parent_process().join()
         os.kill(os.getpid(), signal.SIGTERM)
@@ -916,7 +1093,8 @@ def work(factory, number):
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
         sandbox_check.check = functools.lru_cache(sandbox_check.check)
-        sys.exit(factory.work_on(number))
+        code = factory.run_job(job) if job else factory.work_on(number)
+        sys.exit(code)
     except TROUBLE as error:
         sys.exit(f"#{number} stopped: {error}")
     except KeyboardInterrupt:
@@ -947,6 +1125,16 @@ def size(draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    queue = commands.add_parser("queue")
+    queue.add_argument("name")
+    queue.add_argument("issue")
+    queue.add_argument("--builder", choices=["claude", "codex"])
+    queue.add_argument("--model")
+    queue.add_argument("--effort", choices=["minimal", "low", "medium", "high", "xhigh", "max"])
+    queue.set_defaults(issues=[])
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("name")
+    cancel.set_defaults(issues=[])
     for name in ("run", "watch", "status", "daily"):
         p = commands.add_parser(name)
         if name == "daily":
@@ -976,6 +1164,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         factory = Factory(args)
+        if args.command == "queue":
+            return factory.jobs.submit(args)
+        if args.command == "cancel":
+            return factory.jobs.cancel(args.name)
         if args.command == "status":
             code = factory.show()
         elif args.command == "daily":
