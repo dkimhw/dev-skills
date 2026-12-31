@@ -604,6 +604,13 @@ class UsageLimit(Factory):
 
 
 class Daily(Factory):
+    def test_withdrawal_during_ci_still_counts_the_open_pr(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled(created="2025-01"), "2": self.labelled(created="2025-02")}, ci=["pass"])
+        (self.tools / "gh").write_text(GH.replace('    result = db["ci"]', '    db["issues"]["1"]["labels"] = []\n    result = db["ci"]'))
+        self.daily()
+        self.assertEqual(self.built(), ["1"])
+
     def test_daily_ignores_pending_and_empty_queues(self):
         self.issues({"1": {"title": "Later"}})
         self.factory("later", "1", command="queue")
@@ -2321,6 +2328,17 @@ class Bugs(Factory):
 
 
 class Watch(Factory):
+    def test_queue_retires_closed_and_already_built_jobs(self):
+        self.issues({"1": self.labelled(), "2": self.labelled(state="CLOSED")})
+        self.factory("first", "1", command="queue")
+        self.factory("duplicate", "1", command="queue")
+        self.factory("closed", "2", command="queue")
+        self.factory("1")
+        self.assertEqual(len(self.calls("build")), 1)
+        status = self.factory(command="status")
+        self.assertNotIn("duplicate #1", status)
+        self.assertNotIn("closed #2", status)
+
     def test_withdrawal_keeps_named_job_settings(self):
         self.issues({"1": self.labelled()})
         self.factory("retry", "1", "--builder", "claude", "--model", "sonnet", "--effort", "high", command="queue")

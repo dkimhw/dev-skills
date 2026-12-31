@@ -193,6 +193,7 @@ class Factory(Rework):
 
     def look(self, number, label=AGENT):
         self.number = str(number)
+        self.complete = False
         self.issue = None
         self.load(self.number)
         self.tracker = Approved(self.root, self.number, label)
@@ -272,6 +273,9 @@ class Factory(Rework):
             except Untrusted:
                 self.check_ownership(claims)  # a handover also changes the issue
                 raise
+            if step == "done":
+                self.complete = True
+                return "wait", why
             if step != "wait":
                 self.check_ownership(claims)
             return step, why
@@ -317,7 +321,7 @@ class Factory(Rework):
         """Return (what to do, why). Reads only."""
         labels, draft = self.issue["labels"], self.state.get("draft")
         if self.issue["state"] != "OPEN":
-            return "wait", "it is closed"
+            return "done", "it is closed"
         if self.state.get("handover"):
             return "deliver", "GitHub was not told yet that it stopped"
         if HUMAN in labels:
@@ -350,7 +354,7 @@ class Factory(Rework):
             return "wait", f"its spec is published; `{self.name(AGENT)}` builds it"
         since = self.approved(AGENT)
         if self.state.get("done") == since:
-            return "wait", f"it is built: {self.state['url']}"
+            return "done", f"it is built: {self.state['url']}"
         if reason := self.held_back() or self.unadopted() or self.no_room(since):
             return "wait", reason
         return "build", "it is approved"
@@ -557,7 +561,8 @@ class Factory(Rework):
         args.effort = job["effort"]
         worker = Factory(args)
         code = worker.work_on(job["number"])
-        finished = code in (0, 2) and worker.step not in (None, "wait") and not worker.blocked
+        finished = worker.complete or (code in (0, 2) and worker.step not in (None, "wait", "withdrawn")
+                                       and not worker.blocked)
         self.jobs.update(job, "awaiting retry", done=finished)
         return code
 
@@ -610,7 +615,7 @@ class Factory(Rework):
             # A worker-only conflict may still look ready to the scheduler. Back off this issue.
             return 1 if self.args.command == "watch" else 2
         except Withdrawn as error:
-            self.step = "wait"
+            self.step = "withdrawn"
             say(f"  Not worked on: {error}")
             if upkeep:
                 self.held[upkeep[0]["url"]] = str(error)
@@ -1050,6 +1055,10 @@ class Watch:
                     continue
                 step, why = factory.next_step()
                 if step == "wait":
+                    if job and factory.complete:
+                        factory.jobs.update(job, done=True)
+                        say(f"#{number} skipped: {why}")
+                        continue
                     self.delay(number, job, why)
                     continue
             except (Missing, Withdrawn) as error:
