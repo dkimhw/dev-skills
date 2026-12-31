@@ -252,6 +252,7 @@ def describe(findings):
 
 class Ralph:
     remote_timeout = None
+    scratch = None  # the job's folder on disk for temporary files, if the factory was given one
 
     def __init__(self, args):
         self.args = args
@@ -595,16 +596,23 @@ class Ralph:
         """Seconds left in this iteration. One limit covers the builder, the checks and the reviews."""
         return max(1, min(self.deadline - time.monotonic(), self.limits["iterationMinutes"] * 60))
 
+    def own_tmp(self):
+        """A temporary folder on disk for one command or agent, or None without a scratch folder."""
+        if not self.scratch:
+            return contextlib.nullcontext()
+        return tempfile.TemporaryDirectory(prefix="tmp-", dir=self.scratch, ignore_cleanup_errors=True)  # the rest goes with the job
+
     def contained(self, command, network=False, masked=(), readable=(), env=(), limit=None):
-        if self.args.dangerously_skip_sandbox:
-            argv = ["bash", "-c", command]
-        else:
-            argv = containment.bwrap(command, self.work, [*self.readable, *readable], network, masked)
-        try:
-            code, out, err = watch(argv, self.work, {**containment.clean_env(), **dict(env)},
-                                   limit=limit or self.limits["iterationMinutes"] * 60, hold=self.lock)
-        except TimedOut as error:
-            return False, str(error)
+        with self.own_tmp() as tmp:
+            if self.args.dangerously_skip_sandbox:
+                argv = ["bash", "-c", command]
+            else:
+                argv = containment.bwrap(command, self.work, [*self.readable, *readable], network, masked, tmp)
+            env = {**containment.clean_env(), **({"TMPDIR": tmp} if tmp else {}), **dict(env)}
+            try:
+                code, out, err = watch(argv, self.work, env, limit=limit or self.limits["iterationMinutes"] * 60, hold=self.lock)
+            except TimedOut as error:
+                return False, str(error)
         return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
 
     def run_checks(self):
@@ -657,11 +665,13 @@ class Ralph:
         if effort := getattr(self.args, "effort", None):
             choice += ["--effort", effort]
         env = containment.clean_env(self.builder)
-        with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, open(log, "wb") as output:
+        with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, self.own_tmp() as own, open(log, "wb") as output:
+            if own:  # Claude gives its sandboxed commands a TMPDIR inside the second one
+                env.update(TMPDIR=own, CLAUDE_CODE_TMPDIR=own)
             if self.builder == "claude":
                 command = (["claude", "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                             "--dangerously-skip-permissions"] if self.args.dangerously_skip_sandbox
-                           else containment.claude_run(place, readable))
+                           else containment.claude_run(place, readable, own))
                 command += ["--tools", "Bash,Read,Edit,Write,Grep,Glob", "--output-format", "stream-json", "--verbose",
                             "--json-schema", json.dumps(schema), *choice]
                 code, out, err = watch(command, place, env, prompt, output, **limits)
@@ -677,7 +687,7 @@ class Ralph:
             else:
                 form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
                 form.write_text(json.dumps(schema))
-                command = containment.codex_exec(place, True, readable)
+                command = containment.codex_exec(place, True, readable, own)
                 if self.args.dangerously_skip_sandbox:
                     command = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config",
                                "--ephemeral", "--skip-git-repo-check", "--color", "never"]

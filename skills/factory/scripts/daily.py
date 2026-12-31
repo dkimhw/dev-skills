@@ -10,6 +10,7 @@ import threading
 import time
 
 import agenda
+import scratch
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
 from issue_claim import Busy
@@ -60,6 +61,7 @@ class Daily:
                           + "".join(f"\n## {name}\n\nCould not be read: the run was killed before it got to this.\n" for name in SECTIONS))
                 try:
                     with self.alarm():
+                        scratch.check()
                         outcome, why = self.work()
                 except KeyboardInterrupt:
                     cross_review.stop_all()

@@ -150,16 +150,18 @@ def others(keep, home):
     return sorted(found)
 
 
-def codex_config(root, write=True, readable=()):
-    """Options for `codex exec` and `codex sandbox`.
+def codex_config(root, write=True, readable=(), tmp=None):
+    """Options for `codex exec` and `codex sandbox`. `tmp` is a temporary folder it may write to as well.
 
     Codex cannot reopen a folder read-only inside a hidden one, so each neighbour is hidden instead.
     Something created in the home folder while a command runs is therefore visible to that command.
     """
     root, home = Path(root).resolve(), Path.home().resolve()
-    keep = {root, *(Path(p).expanduser().resolve() for p in readable)} | ({git_folder(root)} - {None})
-    hidden = {path: "deny" for path in HIDDEN + others(keep, home) if os.path.exists(path)}
-    table = ",".join(f"{json.dumps(path)}={json.dumps(rule)}" for path, rule in hidden.items())
+    keep = {root, *(Path(p).expanduser().resolve() for p in (*readable, *([tmp] if tmp else [])))} | ({git_folder(root)} - {None})
+    rules = {path: "deny" for path in HIDDEN + others(keep, home) if os.path.exists(path)}
+    if tmp:
+        rules[str(tmp)] = "write"
+    table = ",".join(f"{json.dumps(path)}={json.dumps(rule)}" for path, rule in rules.items())
     options = ['default_permissions="dev"', f'permissions.dev.extends="{":workspace" if write else ":read-only"}"',
                f"permissions.dev.filesystem={{{table}}}"]
     if sys.platform == "linux":
@@ -176,9 +178,9 @@ def codex_config(root, write=True, readable=()):
     return [*prefix, *(part for option in options for part in ("-c", option))]
 
 
-def codex_exec(root, write=True, readable=()):
+def codex_exec(root, write=True, readable=(), tmp=None):
     """A `codex exec` command without the user's own config, whose MCP servers and hooks run outside the sandbox."""
-    command = ["codex", "exec", *codex_config(root, write, readable), "-c", 'approval_policy="never"',
+    command = ["codex", "exec", *codex_config(root, write, readable, tmp), "-c", 'approval_policy="never"',
                "-c", 'web_search="disabled"', "-c", "shell_environment_policy.ignore_default_excludes=false",
                "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--color", "never"]
     for feature in ("apps", "plugins", "hooks", "browser_use", "computer_use"):
@@ -186,8 +188,9 @@ def codex_exec(root, write=True, readable=()):
     return command
 
 
-def claude_settings(root, readable=()):
-    allowed = [str(Path(root).resolve()), *(str(Path(p).expanduser()) for p in readable)]
+def claude_settings(root, readable=(), tmp=None):
+    own = [str(tmp)] if tmp else []
+    allowed = [str(Path(root).resolve()), *(str(Path(p).expanduser()) for p in readable), *own]
     git = git_folder(root)
     return {
         "permissions": {"blockReadsOutsideWorkingDirectories": True, "blockWritesOutsideWorkingDirectories": True},
@@ -195,24 +198,26 @@ def claude_settings(root, readable=()):
             "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": True,
             "filesystem": {"denyRead": ["~/", *HIDDEN], "allowRead": allowed + ([str(git)] if git else []),
-                           "denyWrite": [str(git)] if git else []},
+                           "denyWrite": [str(git)] if git else [], **({"allowWrite": own} if own else {})},
             "network": {"allowedDomains": [], "strictAllowlist": True},
             "credentials": {"envVars": [{"name": name, "mode": "deny"} for name in sorted(LOGIN["claude"])]},
         },
     }
 
 
-def claude_run(root, readable=()):
+def claude_run(root, readable=(), tmp=None):
     return ["claude", "-p", "--safe-mode", "--strict-mcp-config", "--permission-mode", "acceptEdits",
             "--permission-prompts", "none", "--no-session-persistence",
-            "--settings", json.dumps(claude_settings(root, readable))]
+            "--settings", json.dumps(claude_settings(root, readable, tmp))]
 
 
-def bwrap(command, root, readable=(), network=False, masked=()):
-    """Contain a shell command that an agent may have had a hand in, such as the repo's own tests. Linux only."""
+def bwrap(command, root, readable=(), network=False, masked=(), tmp=None):
+    """Contain a shell command that an agent may have had a hand in, such as the repo's own tests. Linux only. Its /tmp is
+    in memory, or the folder `tmp`, which it sees only as /tmp."""
     root, home, git = Path(root).resolve(), Path.home().resolve(), git_folder(root)
     args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for folder in ["/tmp", *HIDDEN, str(home)]:
+    args += ["--bind", str(tmp), "/tmp"] if tmp else ["--tmpfs", "/tmp"]
+    for folder in [*HIDDEN, str(home)]:
         args += ["--tmpfs", folder]
     if network:  # name lookup goes through here on systemd machines
         args += ["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]
