@@ -22,7 +22,7 @@ class Full(Invalid):
     reason = "scratch 0 job directories available, 1 required (no space left)"
 
 
-def make_folder(chosen):
+def make_folder(chosen, prefix="factory-job-", make=containment.ScratchDirectory):
     def refuse(why):
         raise Invalid(chosen, why)
     if not os.path.isabs(chosen):
@@ -48,7 +48,7 @@ def make_folder(chosen):
                 pass
         if containment.git_folder(root):
             refuse("it is inside a Git repository")
-        return containment.ScratchDirectory(prefix="factory-job-", dir=root)
+        return make(prefix=prefix, dir=root)
     except OSError as error:
         if error.errno == errno.ENOSPC:
             raise Full(chosen, error.strerror) from error
@@ -69,10 +69,10 @@ def uninterrupted():
             signal.raise_signal(came[0])
 
 
-def new_folder():
+def new_folder(prefix="factory-job-"):
     """One for a job, which the caller has to `remove`. None if no folder was chosen."""
     chosen = os.environ.get(NAME)
-    return make_folder(chosen) if chosen else None
+    return make_folder(chosen, prefix) if chosen else None
 
 
 def forget_checkouts(root, folder):
@@ -107,7 +107,7 @@ def remove(job, patience=0, repo=None):
 
 
 @contextlib.contextmanager
-def job_folder(given=None):
+def job_folder(given=None, prefix="factory-job-"):
     """A folder in the chosen one that takes the place of the temporary folder, here and in what is started from here, and
     is gone afterwards. One that was `given` is left to its owner. None if no folder was chosen."""
     if not given and not os.environ.get(NAME):
@@ -116,7 +116,7 @@ def job_folder(given=None):
     before, cached, job = os.environ.get("TMPDIR"), tempfile.tempdir, None
     try:
         with uninterrupted():
-            job = given or new_folder()
+            job = given or new_folder(prefix)
             os.environ["TMPDIR"] = tempfile.tempdir = job.name
         yield Path(job.name)
     finally:

@@ -27,6 +27,17 @@ Two optional settings stay local to the clone. Set them once on Linux hosts that
 
 Use `git config --local --unset` with the setting name to remove an override.
 
+## Keep temporary files and test databases on disk
+
+Checks see a `/tmp` of their own, in memory by default. Builders use the system's temporary folder, where a test database they leave behind stays. To put both on disk, set `DEV_FACTORY_SCRATCH`, the setting that Factory uses, before the run. The `factory` skill lists what the folder has to be. A folder that cannot be used stops the run with the reason.
+
+```sh
+mkdir -p "$HOME/.cache/factory-scratch"
+export DEV_FACTORY_SCRATCH="$HOME/.cache/factory-scratch"
+```
+
+Each run gets a private `ralph-job-*` directory in it, and each builder and check its own subdirectory. Checks still see theirs as `/tmp`. When a builder or check ends, the processes it started are stopped, databases included, and its subdirectory is removed. The run's directory goes on success, failure and interruption. If that fails, a warning names it. After `kill -9` or a power loss it stays without a warning. Before deleting it, verify that no run uses it. Never clear the shared folder or `/tmp` as a whole.
+
 ## Shared issue ownership
 
 Ralph reserves a GitHub spec and its open tickets in the clone's common Git directory. With `--ticket` it reserves the spec and only the selected ticket. Factory and `dev:implement` use the same reservations. Automatic claims release when the run and its guarded commands exit. Use `python3 <this skill's folder>/scripts/issue_claim.py status <number>` to check a reservation. Interactive reservations and stale recovery are described in `dev:implement`.

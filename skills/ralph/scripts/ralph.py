@@ -261,7 +261,7 @@ def describe(findings):
 
 class Ralph:
     remote_timeout = None
-    scratch = None  # the job's folder on disk for temporary files, if the factory was given one
+    scratch = None  # the job's folder on disk for temporary files, if the operator chose one
 
     def __init__(self, args):
         self.args = args
@@ -1943,7 +1943,14 @@ def main():
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
-        code = ralph.run_alone()
+        sys.modules.setdefault("ralph", sys.modules[__name__])  # scratch needs this module, not a second copy of it
+        import scratch
+        with scratch.job_folder(prefix="ralph-job-") as ralph.scratch:
+            try:
+                code = ralph.run_alone()
+            except KeyboardInterrupt:
+                cross_review.stop_all()  # before the folder they write to is removed
+                raise
     except (Busy, Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
