@@ -37,7 +37,7 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 `status` shows what a pass would do with each issue and why, and changes nothing. `run` makes one pass, one issue after the other, and can take hours, so run it in the background, or give the user the command for a terminal of their own. From inside Codex, ask to run it outside the sandbox. For a first try, name one small issue.
 
-`--builder`, `--model` and `--base` are the same as for `ralph`. `--take-over` is for an issue that a factory on another machine started and will not finish.
+`--builder`, `--model` and `--base` are the same as for `ralph`. With `--builder agy`, Gemini Neon High also does the pre-flight, drafts, bug reproductions and acceptance, and Codex cross-reviews. The `ralph` skill lists what that needs. `--take-over` is for an issue that a factory on another machine started and will not finish.
 
 For one issue that was built, `python3 <plugin>/skills/ralph/scripts/gates.py resume <issue>` shows which checks, reviews and approvals hold for the code as it is now, and what comes next.
 
@@ -86,7 +86,7 @@ The local queue survives restarts. Submission starts no workers. The active `run
 
 Factory takes eligible requests in submission order, skipping blocked ones. Status shows the name, issue, wait time and, while waiting, the position and last known reason. Cancel by name before dispatch. Cancellation withdraws that request only. An independently watched GitHub label can still trigger work. To hold the issue itself, use `ready-for-human`. Queueing never grants approval or clears a hold.
 
-Explicit builder, model and effort settings travel with the job. Choose an effort your builder supports. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
+Explicit builder, model and effort settings travel with the job. Choose an effort your builder supports. `--builder agy` needs neither a model nor an effort, and refuses any but `gemini-4-neon-high` and `high`. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
 
 ## Shared issue ownership
 

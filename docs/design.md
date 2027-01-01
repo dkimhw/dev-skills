@@ -116,6 +116,8 @@ A disputed blocker marks the ticket `ready-for-human`; the loop moves to the nex
 
 **Containment.** Agents run in the CLI's OS sandbox with no network, no GitHub credentials and no view of the home folder. The repo's checks and package installs run agent-written or third-party code, so the script contains those too, with `bwrap`. Only installs and the worktree setup get network access. Installs cannot see `.env` files; the setup can read the main checkout, because it may have to copy them. `ralph` refuses to start if a sandbox check fails. Bypassing needs an explicit flag intended for disposable machines.
 
+**Gemini as the builder.** Antigravity's permission rules are not an OS sandbox with the limits above, so `--builder agy` gives the model no tools. Each turn is a new process in an empty folder that answers with one shell command or the final result, and the script runs the command with the same `bwrap` rules as the checks. In the factory's acceptance copy, which has no `.git`, one that appears later is neither followed nor mounted, because an agent made it. Read-only work, such as reviews and drafts, uses the cross-reviewer's file readers on a temporary copy. It is never chosen or switched to unless named, and does not start without its Codex cross-reviewer.
+
 **Files only a person may change.** A ticket that touches `.github/`, `docs/agents/` or `.gitmodules` is handed over, because those could run code with the repo's secrets or change the rules of the run.
 
 **What is not covered.** Agents can read ignored files in the worktree, such as a `.env` that the setup hook copied, and could copy their contents elsewhere, so put only development values there. Once the branch is pushed, CI runs its code with whatever secrets CI gives pull requests.

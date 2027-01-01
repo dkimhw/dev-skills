@@ -226,6 +226,18 @@ class Containment(unittest.TestCase):
         self.assertEqual((agent["OPENAI_API_KEY"], agent["LC_ALL"]), ("x", "C"))
         self.assertNotIn("OPENAI_API_KEY", checks)
 
+    def test_git_data_is_mounted_for_a_worktree_but_not_for_a_copy(self):
+        (self.root / ".git").mkdir()
+        shared = self.home / "shared.git"
+
+        def mounted(**options):
+            args = self.containment.bwrap("true", self.root, readable=["~/.nvm"], **options)
+            return [args[n + 1] for n, arg in enumerate(args) if arg in ("--bind", "--ro-bind")]
+        with mock.patch.object(self.containment, "git_folder", return_value=shared) as look:
+            self.assertEqual(mounted(include_git=False), ["/", str(self.home / ".nvm"), str(self.root)])
+            look.assert_not_called()
+            self.assertEqual(mounted(), ["/", str(self.home / ".nvm"), str(shared), str(self.root), str(self.root / ".git")])
+
     @unittest.skipUnless(shutil.which("bwrap") and subprocess.run(
         ["bwrap", "--ro-bind", "/", "/", "--unshare-all", "true"], capture_output=True).returncode == 0, "no working bwrap")
     def test_real_bwrap(self):

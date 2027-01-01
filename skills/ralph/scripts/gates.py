@@ -673,7 +673,9 @@ class Resume:
             return "Nothing. The pull request was merged."
         found, here = {g.name: g for g in gates}, f"python3 {Path(__file__).resolve()}"
         runner = "factory" if self.factory else "ralph"
-        go_on = f"`python3 {SKILLS / runner / 'scripts' / runner}.py run {self.id}`"
+        last = self.state.get("builder") or self.state.get("author")  # older runs saved only who finished something
+        builder = " --builder agy" if last == "agy" else ""  # unnamed, another provider would go on with its work
+        go_on = f"`python3 {SKILLS / runner / 'scripts' / runner}.py run {self.id}{builder}`"
         running = self.state.get("current")
 
         def ids(name):

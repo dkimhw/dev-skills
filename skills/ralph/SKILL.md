@@ -49,14 +49,25 @@ python3 <this skill's folder>/scripts/ralph.py run <spec>
 |---|---|
 | `--ticket <id>` | One ticket, without the pull request. A good first try in a repo |
 | `--builder claude` or `codex` | Which CLI builds. Default: the first whose sandbox works |
+| `--builder agy` | Build with Gemini Neon High. See below |
 | `--model <name>` | The builder's model |
 | `--base <branch>` | Building on something other than the default branch |
 
 It refuses to start without a working sandbox. `--dangerously-skip-sandbox` exists for disposable machines; never suggest it as a way past a failing check, and use it only if the user asks for it by name. `setup` explains how to fix a sandbox.
 
+### Building with Gemini Neon High
+
+`--builder agy` builds and does the per-ticket reviews with `gemini-4-neon-high` through the Antigravity CLI. It is used only when named, accepts no other model, and never switches to another provider. `gpt-6.3-astra` does the cross-review through Codex. Before starting it needs all of these, and stops if one is missing:
+
+- `agy` and `codex` installed and logged in, and `bwrap` and Codex's sandbox working. `python3 <setup skill's folder>/scripts/sandbox_check.py agy` checks the login, model and containment with one short model call.
+- This repo's agreement to a second provider, on the base branch. The run stops if a newer base it fetches has withdrawn it.
+- The reviewer, set in the clone with `git config --local dev.neonReviewModel gpt-6.3-astra`. Any other model is refused here, and again when the review starts. It runs with high effort. `dev:cross-review` describes the optional quota fallback.
+
+The builder has no tools. It runs in an empty temporary folder and proposes one shell command at a time. Ralph runs each in the same container as the checks, without network, credentials or the home folder, and sends back a shortened result. Each step is a new model call that carries the recent steps with it, so a ticket can take many calls. At most 200 steps count as one attempt.
+
 ## 3. While it runs
 
-It prints one line per step. `ralph.py status <spec>` shows where it stands and where the agents' full output is. For each builder run it also shows the time, the largest context the agent reached and the changed lines so far, which tells whether tickets are cut to the right size. Codex does not report its context.
+It prints one line per step. `ralph.py status <spec>` shows where it stands and where the agents' full output is. For each builder run it also shows the time, the largest context the agent reached and the changed lines so far, which tells whether tickets are cut to the right size. The context is known for Claude only.
 
 Each builder keeps a progress note, so that the next one can go on after an attempt that was cut off. The note is never committed or shown to reviewers. If the ticket is handed over, `status` shows it.
 
