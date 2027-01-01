@@ -80,7 +80,16 @@ def setup_command(path, main):
 
 def run_setup(path, main):
     """Run the repo's setup command once per worktree; retry it if it failed last time."""
-    marker = Path(git("rev-parse", "--absolute-git-dir", cwd=path)) / "dev-setup-done"
+    dot = Path(path) / ".git"
+    gd = None
+    if not ({"GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"} & os.environ.keys()):
+        if dot.is_dir():
+            gd = dot.resolve()
+        elif dot.is_file():
+            line = dot.read_text(errors="replace").splitlines()[:1]
+            if line and line[0].startswith("gitdir: "):
+                gd = (Path(path) / line[0][8:].strip()).resolve()
+    marker = (gd or Path(git("rev-parse", "--absolute-git-dir", cwd=path))) / "dev-setup-done"
     if marker.exists():
         return
     command = setup_command(path, main)

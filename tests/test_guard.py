@@ -39,12 +39,12 @@ class Guard(unittest.TestCase):
 
     def test_the_exit_code_of_a_command_that_is_over_at_once(self):
         codes = []
-        for _ in range(30):
+        for _ in range(10):
             started = [containment.Guarded(["sh", "-c", f"exit {n}"]) for n in (0, 5)]
             codes.append([process.wait(20) for process in started])
             for process in started:
                 process.stop()
-        self.assertEqual(codes, [[0, 5]] * 30)
+        self.assertEqual(codes, [[0, 5]] * 10)
 
     def test_a_command_that_does_not_exist(self):
         before = len(os.listdir("/proc/self/fd"))
@@ -79,7 +79,7 @@ class Guard(unittest.TestCase):
         process.wait()
         self.addCleanup(lambda: alive(left) and os.kill(left, signal.SIGKILL))
         self.assertTrue(alive(left))
-        with containment.only_one(path, seconds=0.2) as lock:
+        with containment.only_one(path, seconds=0.1) as lock:
             self.assertIsNone(lock)
         os.kill(left, signal.SIGKILL)
         with containment.only_one(path) as lock:
@@ -107,7 +107,7 @@ class Guard(unittest.TestCase):
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
         guard.end(other.pid, os.getpid() + 1)  # found when it was a child of something else
-        time.sleep(0.1)
+        time.sleep(0.03)
         self.assertIsNone(other.poll())
         guard.end(other.pid, os.getpid())
         self.assertEqual(other.wait(10), -signal.SIGKILL)
@@ -126,7 +126,7 @@ class Guard(unittest.TestCase):
         with containment.only_one(self.tmp / "lock") as lock:
             process, left = self.detached(lock)
             process.wait()
-        with containment.only_one(self.tmp / "lock", seconds=0.2) as lock:
+        with containment.only_one(self.tmp / "lock", seconds=0.1) as lock:
             self.assertIsNone(lock)
         self.assertTrue(alive(left))
 

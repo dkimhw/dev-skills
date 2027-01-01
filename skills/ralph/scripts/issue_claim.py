@@ -285,6 +285,11 @@ class Claims(contextlib.ExitStack):
     def committed(self, heads, base):
         if not heads or not base:
             return set()
+        base_sha = containment.git_ref(self.root, base)
+        if base_sha:
+            heads = [h for h in heads if h != base_sha]
+            if not heads:
+                return set()
         return set(worktree.git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)",
                                 *heads, "--not", base, "--", cwd=self.root).split())
 
@@ -323,7 +328,8 @@ class Claims(contextlib.ExitStack):
 
 def owner_file(path):
     # The per-worktree git directory disappears with the checkout, even if its path is reused.
-    return Path(worktree.git("rev-parse", "--absolute-git-dir", cwd=path)) / "dev-ralph-owner"
+    gd = containment.git_dir(path)
+    return (gd or Path(worktree.git("rev-parse", "--absolute-git-dir", cwd=path))) / "dev-ralph-owner"
 
 
 def interactive_file(row):
@@ -475,7 +481,7 @@ def interactive(args):
             print(token)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     legacy = commands.add_parser("resume-legacy", help="bind a confirmed idle pre-upgrade Ralph worktree")
@@ -499,3 +505,7 @@ if __name__ == "__main__":
             interactive(args)
     except (Busy, TrackerError, ValueError, OSError, worktree.Failure) as error:
         sys.exit(f"issue claim: {error}")
+
+
+if __name__ == "__main__":
+    main()
