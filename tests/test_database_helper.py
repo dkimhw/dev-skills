@@ -1,4 +1,6 @@
 """Runs test_database.py with real PostgreSQL servers in a temporary folder."""
+import contextlib
+import errno
 import os
 import shlex
 import shutil
@@ -9,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills/tdd/scripts/test_database.py"
@@ -59,6 +62,17 @@ class Case(unittest.TestCase):
             self.assertLess(time.monotonic(), end, f"{name} never came")
             time.sleep(0.05)
         return (self.notes / name).read_text().strip()
+
+    def handle(self, pid):
+        """Of a running process, which is killed at the end. Unlike its number, it never leads to another process."""
+        process = os.pidfd_open(pid)
+        self.addCleanup(os.close, process)
+
+        def kill():
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(process, signal.SIGKILL)
+        self.addCleanup(kill)
+        return process
 
     def databases(self):
         self.assertEqual((self.scratch / "unrelated/keep").read_text(), "mine")
@@ -114,6 +128,67 @@ class Databases(Case):
         self.remove(folder)
         self.assertEqual(self.databases(), [])
         self.assertIsNone(other.poll())
+
+    def test_a_process_number_that_cannot_exist_is_not_taken_for_a_server(self):
+        folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
+        data = os.open(folder / "data", test_database.FOLDER)
+        self.addCleanup(os.close, data)
+        for number in ("", "none", "0", "-1", "9" * 5000, "9" * 30):
+            with self.subTest(number[:40]):
+                (folder / "data/postmaster.pid").write_text(f"{number}\n")
+                with mock.patch("signal.pidfd_send_signal") as send:
+                    self.assertEqual(test_database.stop_server(data, 0), ([], []))
+                send.assert_not_called()
+        self.remove(folder)
+        self.assertEqual(self.databases(), [])
+
+    def test_a_server_whose_process_number_was_overwritten_is_reported_and_kept(self):
+        running = self.start(f"pid={PID}; data={DATA}; echo $pid > pid.part; mv pid.part pid; "
+                             f"while ! test -e go; do sleep 0.05; done; echo {'9' * 30} > $data/postmaster.pid", "--stop-timeout", "1")
+        pid = int(self.until("pid"))
+        server = self.handle(pid)  # while the run waits, so the number is still the server's
+        (self.notes / "go").touch()
+        _, err = self.finish(running, 1)
+        folder = self.kept(err)
+        self.assertRegex(err, rf"could not be stopped\. These processes still use it: .*\b{pid}\b")
+        signal.pidfd_send_signal(server, signal.SIGINT)
+        self.remove(folder)
+        self.assertEqual(self.databases(), [])
+
+    def test_a_run_does_not_start_inside_the_folder_of_another(self):
+        folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
+        before = sorted(folder.rglob("*"))
+        for place in (folder, folder / "data", folder / "data/base"):
+            with self.subTest(place.name):
+                self.env["DEV_FACTORY_SCRATCH"] = str(place)
+                out, err = self.finish(self.start("echo ran"), 1)
+                self.assertIn("inside the folder of another test database", err)
+                self.assertEqual(out, "")
+        self.assertEqual(sorted(folder.rglob("*")), before)
+
+    def test_another_run_inside_the_folder_is_kept(self):
+        for place, name in ((".", "renamed"), ("data", "renamed"), ("data/base", "test-db-other")):
+            with self.subTest(place):
+                other = self.kept(self.finish(self.start("exit 3"), 3)[1]).rename(self.tmp / name)
+                before = sorted(p.relative_to(other) for p in other.rglob("*"))
+                _, err = self.finish(self.start(f"mv {other} $(dirname {DATA})/{place}/"), 1)
+                folder = self.kept(err)
+                inside = folder / place / name
+                self.assertIn("could not be removed", err)
+                self.assertIn(name, self.remove(folder, code=1))
+                self.assertEqual(sorted(p.relative_to(inside) for p in inside.rglob("*")), before)
+                self.assertTrue((folder / "data/PG_VERSION").exists())
+                self.remove(inside)
+                self.remove(folder)
+                self.assertEqual(self.databases(), [])
+
+    def test_a_file_that_the_run_did_not_make_is_kept(self):
+        _, err = self.finish(self.start(f"echo mine > $(dirname {DATA})/notes"), 1)
+        folder = self.kept(err)
+        self.assertEqual((folder / "notes").read_text(), "mine\n")
+        (folder / "notes").unlink()
+        self.remove(folder)
+        self.assertEqual(self.databases(), [])
 
     def test_cancelling_stops_the_command_and_the_database_and_says_what_was_kept(self):
         running = self.start("trap '' HUP; sleep 60 & echo $! > sleeping.part; mv sleeping.part sleeping; wait")
@@ -200,14 +275,12 @@ class Databases(Case):
 
     def test_a_removal_that_failed_halfway_can_be_repeated(self):
         folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
-        stubborn = folder / "stubborn"
+        stubborn = folder / "password"  # goes after the data folder, and a folder in its place cannot be unlinked
+        stubborn.unlink()
         stubborn.mkdir()
-        (stubborn / "file").touch()
-        stubborn.chmod(0)
-        self.addCleanup(lambda: stubborn.exists() and stubborn.chmod(0o700))
         self.assertIn("could not be removed", self.remove(folder, code=1))
         self.assertFalse((folder / "data").exists())
-        stubborn.chmod(0o700)
+        stubborn.rmdir()
         self.remove(folder)
         self.assertEqual(self.databases(), [])
 
@@ -264,20 +337,6 @@ class Databases(Case):
         self.assertEqual(self.databases(), [])
         self.assertEqual((self.tmp / "home/keep").read_text(), "mine")
 
-    def test_databases_are_removed_on_python_before_3_11(self):
-        # There, rmtree has no dir_fd.
-        older = self.tmp / "older"
-        older.mkdir()
-        (older / "sitecustomize.py").write_text(
-            "import shutil\nnew = shutil.rmtree\n"
-            "def rmtree(path, ignore_errors=False, onerror=None):\n    return new(path, ignore_errors, onerror)\n"
-            "rmtree.avoids_symlink_attacks = new.avoids_symlink_attacks\nshutil.rmtree = rmtree\n")
-        self.env["PYTHONPATH"] = str(older)
-        self.finish(self.start("true"))
-        self.assertEqual(self.databases(), [])
-        self.remove(self.kept(self.finish(self.start("exit 3"), 3)[1]))
-        self.assertEqual(self.databases(), [])
-
     def test_the_users_own_server_is_out_of_reach(self):
         self.env.update(PGHOSTADDR="192.0.2.1", PGSERVICE="production", PGPORT="1", DATABASE_URL="postgresql://production")
         out, _ = self.finish(self.start(f"{SQL} 'select 1'; {SQL.replace('-X', '-d $DATABASE_URL -X')} 'select 2'; env"))
@@ -302,6 +361,118 @@ class Places(Case):
                 self.assertIn(why, err)
                 self.assertEqual(out, "")
         self.assertFalse((self.tmp / "missing").exists())
+
+    def test_what_takes_the_place_of_a_new_folder_before_it_is_opened_is_left_alone(self):
+        make = tempfile.mkdtemp
+
+        def files(folder):
+            return {p.relative_to(folder): p.read_text() for p in folder.rglob("*") if p.is_file()}
+        for name, file in (("run", "run.lock"), ("project", "notes"), ("link", "notes"), ("gone", "notes")):
+            with self.subTest(name):
+                theirs, moved, made = self.tmp / name, self.tmp / f"{name}-moved", []
+                (theirs / "data").mkdir(parents=True)
+                (theirs / "data/keep").write_text("mine")
+                (theirs / file).write_text("mine")
+                before = files(theirs)
+
+                def replaced(**options):
+                    new = Path(make(**options))
+                    made.append(new)
+                    new.rename(moved)
+                    if name == "link":
+                        new.symlink_to(theirs)
+                    elif name != "gone":
+                        theirs.rename(new)
+                    return str(new)
+                with mock.patch.dict(os.environ, self.env), mock.patch("tempfile.mkdtemp", replaced):
+                    with self.assertRaises(test_database.Stop):
+                        test_database.own_folder()
+                self.assertEqual(files(theirs if theirs.exists() else made[0]), before)
+                self.assertEqual(list(moved.iterdir()), [])
+
+    def own(self):
+        with mock.patch.dict(os.environ, self.env):
+            owned = test_database.own_folder()
+        for fd in (owned.fd, owned.data, owned.lock):
+            self.addCleanup(os.close, fd)
+        return owned
+
+    def test_what_arrives_after_the_check_for_other_runs_is_not_removed(self):
+        def files(folder):
+            return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        # What moves, where to, and just before which step: the removal as a whole, or that of the first file.
+        removal, unlink = "test_database.empty", "os.unlink"
+        for what, to, step, why in ((".", "base/renamed", removal, "data/base/renamed may belong to another run"),
+                                    (".", "base", removal, "data/base may belong to another run"),
+                                    (".", "test-db-new", removal, "data/test-db-new may belong to another run"),
+                                    ("data", "base", removal, "data/base was put there"),
+                                    (".", "base/renamed", unlink, "not empty")):
+            with self.subTest(what=what, to=to, step=step):
+                mine, other = self.own(), self.own()
+                (mine.path / "data/base").mkdir()
+                (mine.path / "data/base/1").write_text("old")
+                (other.path / "data/keep").write_text("mine")
+                theirs, place, aside = other.path / what, mine.path / "data" / to, self.tmp / "aside"
+                before, came = files(theirs), []
+                real = os.unlink if step == unlink else test_database.empty
+
+                def arrive(*args, **options):
+                    if not came:
+                        came.append(True)
+                        if place.exists():
+                            place.rename(aside)
+                        theirs.rename(place)
+                    return real(*args, **options)
+                with mock.patch(step, arrive):
+                    self.assertIn(why, test_database.delete(mine))
+                self.assertTrue(came)
+                self.assertEqual(files(place), before)
+                place.rename(self.tmp / "theirs")
+                self.assertIsNone(test_database.delete(mine))  # it can be repeated
+                self.assertFalse(mine.path.exists())
+                for left in (aside, self.tmp / "theirs", other.path):
+                    shutil.rmtree(left, ignore_errors=True)
+
+    def test_an_empty_folder_that_is_shared_or_of_someone_else_is_not_taken(self):
+        make = tempfile.mkdtemp
+
+        def shared(**options):
+            folder = make(**options)
+            os.chmod(folder, 0o750)
+            return folder
+        for name, patch in (("shared", mock.patch("tempfile.mkdtemp", shared)),
+                            ("of someone else", mock.patch("os.getuid", return_value=os.getuid() + 1))):
+            with self.subTest(name), mock.patch.dict(os.environ, self.env), patch:
+                with self.assertRaisesRegex(test_database.Stop, "left alone"):
+                    test_database.own_folder()
+                folder, = self.databases()
+                self.assertEqual(list(folder.iterdir()), [])
+                folder.rmdir()
+
+    def test_only_the_start_of_a_lock_that_is_a_file_is_read(self):
+        lock, target = self.scratch / "run.lock", self.tmp / "target"
+        target.write_text(test_database.MARK)
+        for name, put in (("link", lambda: lock.symlink_to(target)), ("pipe", lambda: os.mkfifo(lock))):
+            with self.subTest(name):
+                put()
+                self.assertIsNone(test_database.delete(self.own()))
+                lock.unlink()
+        lock.write_text(test_database.MARK)
+        os.truncate(lock, 1 << 40)  # more than fits in memory, but takes no space on disk
+        with self.assertRaisesRegex(test_database.Stop, "inside the folder of another test database"):
+            self.own()
+
+    def test_a_new_folder_that_cannot_be_set_up_is_removed(self):
+        make = os.mkdir
+
+        def full(path, *args, **options):
+            if path == "data":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            make(path, *args, **options)
+        with mock.patch.dict(os.environ, self.env), mock.patch("os.mkdir", full):
+            with self.assertRaisesRegex(test_database.Stop, "No space left"):
+                test_database.own_folder()
+        self.assertEqual(self.databases(), [])
 
     def test_remove_refuses_what_is_not_a_kept_database(self):
         plain, link = self.scratch / "test-db-plain", self.scratch / "test-db-link"

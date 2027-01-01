@@ -14,7 +14,6 @@ import fcntl
 import os
 import secrets
 import shlex
-import shutil
 import signal
 import socket
 import stat
@@ -30,6 +29,8 @@ import scratch  # noqa: E402
 from ralph import Stop  # noqa: E402
 
 PREFIX, LOCK = "test-db-", "run.lock"  # the lock is held while a run uses the folder, and says which folder it is for
+FILES = ("password", "log", LOCK)  # next to `data`. The lock goes last, so that `remove` still knows the folder if it fails
+MARK = "test_database.py"  # what the lock starts with
 EMPTIED = "emptied"  # what the lock says as well once the data folder has nothing left in it
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GRACE = 10  # seconds a cancelled command gets to end by itself
@@ -68,7 +69,7 @@ class Owned:
 
     def record(self):
         """What the lock says. A copy of the folder, or another folder in its place, does not match it."""
-        return " ".join(["test_database.py", *(str(os.fstat(fd).st_ino) for fd in (self.fd, self.data) if fd is not None)])
+        return " ".join([MARK, *(str(os.fstat(fd).st_ino) for fd in (self.fd, self.data) if fd is not None)])
 
     def is_at(self, path):
         try:
@@ -118,8 +119,8 @@ def stop_server(data, seconds):
         with open("postmaster.pid", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, dir_fd=data)) as file:
             pid = int(file.readline())
         process = os.pidfd_open(pid)
-    except (OSError, ValueError):
-        pass  # it is not running
+    except (OSError, ValueError, OverflowError):
+        pass  # no such process. If a server runs all the same, it is found below
     else:
         try:
             # The file may be old, and its number may belong to something else by now.
@@ -135,32 +136,75 @@ def stop_server(data, seconds):
     return left
 
 
-def empty(folder):
-    """Delete what is in this open folder. Links in it are removed, not followed."""
-    # The lock goes last, so that `remove` still knows the folder if this fails.
-    for name in sorted(os.listdir(folder), key=lambda name: name == LOCK):
-        if stat.S_ISDIR(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
-            shutil.rmtree(f"/proc/self/fd/{folder}/{name}")  # the open folder, wherever it is now. dir_fd needs Python 3.11
+def is_folder(name, parent):
+    return stat.S_ISDIR(os.lstat(name, dir_fd=parent).st_mode)
+
+
+@contextlib.contextmanager
+def opened(name, parent):
+    fd = os.open(name, FOLDER, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def checked(folder, path):
+    """The names in this open folder. Fails if one shows that another run may be there: PostgreSQL uses no such names."""
+    names = os.listdir(folder)
+    for name in names:
+        other = path if name == LOCK else f"{path}/{name}" if name.startswith(PREFIX) and is_folder(name, folder) else None
+        if other:  # one without a lock may not have it yet
+            raise OSError(f"{other} may belong to another run. Remove that or move it elsewhere first")
+    return names
+
+
+def survey(folder, path="data"):
+    """The identities of this open folder and of all folders in it. Fails if another run may be in there."""
+    known = {identity(os.fstat(folder))}
+    for name in checked(folder, path):
+        if is_folder(name, folder):
+            with opened(name, folder) as inner:
+                known |= survey(inner, f"{path}/{name}")
+    return known
+
+
+def empty(folder, known, path="data"):
+    """Delete what is in this open folder. Links in it are removed, not followed. Another run may have been moved in since
+    the survey, so each folder is checked again, and only the names that were checked are deleted."""
+    names = checked(folder, path)
+    if identity(os.fstat(folder)) not in known:
+        raise OSError(f"{path} was put there during the removal. Move it elsewhere first")
+    for name in names:
+        if is_folder(name, folder):
+            with opened(name, folder) as inner:
+                empty(inner, known, f"{path}/{name}")
+            os.rmdir(name, dir_fd=folder)  # takes only an empty folder
         else:
-            os.unlink(name, dir_fd=folder)
+            os.unlink(name, dir_fd=folder)  # does not take a folder
 
 
 def delete(owned):
-    """Returns why it could not be removed, or None."""
+    """Delete what the run made, and only if nothing else is there. Returns why it could not be removed, or None."""
     try:
         if not owned.is_at(owned.path):
             return "the folder was moved or replaced"
+        made = FILES if owned.data is None else ("data", *FILES)
+        if others := sorted(set(os.listdir(owned.fd)) - set(made)):
+            return f"the run did not make {', '.join(others)} in it. Move that elsewhere first"
         if owned.data is not None:
             if identity(os.stat("data", dir_fd=owned.fd, follow_symlinks=False)) != identity(os.fstat(owned.data)):
                 return "its data folder was moved or replaced"
-            empty(owned.data)
+            empty(owned.data, survey(owned.data))
             with contextlib.suppress(OSError):  # without it, `remove` refuses if the rest fails
                 os.pwrite(owned.lock, f"{owned.record()} {EMPTIED}".encode(), 0)
             os.rmdir("data", dir_fd=owned.fd)
-        empty(owned.fd)
+        for name in FILES:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=owned.fd)
         os.rmdir(owned.path)  # takes only an empty folder, so no database if the path changed just now
-    except OSError as error:
-        return error.strerror or str(error)
+    except (OSError, RecursionError) as error:
+        return getattr(error, "strerror", None) or str(error)
 
 
 def report(owned, left, why=None):
@@ -201,19 +245,48 @@ class Cancelled:
                 pass
 
 
+def make_folder(prefix, dir):
+    """A new folder in this one, unless that is part of another run's folder, which goes when that run ends."""
+    for folder in (dir, *dir.parents):
+        # Anyone may have put something else there, so follow no link, wait for no pipe and read no more than the mark.
+        try:
+            if not stat.S_ISREG(os.lstat(folder / LOCK).st_mode):
+                continue
+            lock = os.open(folder / LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        try:
+            start = os.read(lock, len(MARK))
+        finally:
+            os.close(lock)
+        if start == MARK.encode():
+            raise scratch.Invalid(dir, f"it is inside the folder of another test database, {folder}")
+    return tempfile.mkdtemp(prefix=prefix, dir=dir)
+
+
 def own_folder():
     chosen = os.environ.get(scratch.NAME)
     if not chosen:
         raise Stop(f"set {scratch.NAME} to an existing folder on disk, such as ~/.cache/factory-scratch, for its files")
-    owned = Owned(Path(scratch.make_folder(chosen, PREFIX, tempfile.mkdtemp)))
+    path = Path(scratch.make_folder(chosen, PREFIX, make_folder))
     try:
+        # Something else may have taken its place by now. Until the lock is made, nothing in it is known to be of this run.
+        owned = Owned(path)
+        info = os.fstat(owned.fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or os.listdir(owned.fd):
+            raise Stop(f"{path} was replaced while it was being set up. It was left alone")
         owned.lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=owned.fd)
+    except OSError as error:
+        raise scratch.Invalid(chosen, f"{path} could not be set up: {error.strerror}. It was left alone")
+    try:
         fcntl.flock(owned.lock, fcntl.LOCK_EX)
+        os.pwrite(owned.lock, owned.record().encode(), 0)  # before there is a data folder that another run could choose
         os.mkdir("data", mode=0o700, dir_fd=owned.fd)
         owned.open_data()
-        os.write(owned.lock, owned.record().encode())
+        os.pwrite(owned.lock, owned.record().encode(), 0)
     except OSError as error:
-        delete(owned)
+        if why := delete(owned):
+            say(f"{path} was left: {why}")
         raise scratch.Invalid(chosen, error.strerror)
     kind = subprocess.run(["stat", "-f", "-c", "%T", str(owned.path)], capture_output=True, text=True).stdout.strip()
     if kind in ("tmpfs", "ramfs"):

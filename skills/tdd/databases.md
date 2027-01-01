@@ -24,6 +24,7 @@ It needs Linux and PostgreSQL's server programs (`initdb`, `pg_ctl`). Without a 
 | The server does not stop within 60 seconds (`--stop-timeout`) | Left running and kept, and the run fails |
 | The system does not let the script look into a PostgreSQL process of yours | Kept, and the run fails: that process may be this server. The message names it |
 | The run's folder was moved or replaced | Stopped and kept where it is now, and the run fails |
+| The run's folder has something in it that the run did not make, such as another run's folder | Stopped and kept, and the run fails. Move that elsewhere before you use `remove` |
 
 Whenever something is kept, the last line is the command that removes it:
 
