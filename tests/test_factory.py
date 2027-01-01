@@ -3135,6 +3135,56 @@ factory.main()
         self.assertEqual(self.builds(1)[-1]["cli"], "claude")
         self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
 
+    def resumed_with_claude(self):
+        """Settle the handover of an automatic build. While Claude is out of usage it waits, although Codex is not."""
+        self.drop_label("1", HUMAN)
+        (self.fake / "out-claude").write_text("probe build")
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def test_an_automatic_build_keeps_its_builder_and_model_through_a_handover(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.run_with(code=2)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.folder()), "")
+        self.moved_alias()
+        self.resumed_with_claude()
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], ["opus", "claude-opus-5"])
+        self.assertIn("Built by claude-opus-5.", self.github["pr"]["body"])
+
+    def test_an_automatic_build_keeps_its_builder_through_a_handover_without_any_answer(self):
+        self.issues({"1": self.labelled()})
+        self.config(limits={"noOutputMinutes": 0.005, "attemptsPerTicket": 1}, commit=True)
+        self.plan(build=[{"do": "hang"}, {}])
+        self.run_with(code=2)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.config(commit=True)
+        self.resumed_with_claude()
+
+    def test_an_automatic_build_is_not_moved_to_the_other_cli_after_handing_over_a_ticket(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1}, "3": {"title": "Second", "parent": 1}})
+        out = {"do": "crash", "write": {}}  # out of usage, with nothing written
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, out, out, {}])
+        self.run_with(code=1)
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["claude"] * 3)
+
+    def test_unfinished_changes_keep_their_builder_after_their_worktree_was_moved(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "crash"}, {"do": "crash"}, {}])  # each leaves a new file, and is then out of usage
+        self.run_with(code=1)
+        moved = self.folder().with_name("1-moved")
+        self.git("worktree", "move", str(self.folder()), str(moved))
+        (self.fake / "out-claude").write_text("probe build")  # an automatic choice would now be codex
+        self.run_with(code=1)
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({(c["cli"], c["cwd"]) for c in self.calls("build")[2:]}, {("claude", str(moved))})
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
     def test_new_files_count_as_work_where_git_is_set_to_hide_them(self):
         self.issues({"1": self.labelled()})
         self.git("config", "status.showUntrackedFiles", "no")

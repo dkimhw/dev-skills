@@ -133,6 +133,7 @@ class Build(Ralph):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
     fixed = None  # the model that the builder's first answer came from. An alias such as `opus` may stand for another one later
+    settled = False  # whether the builder stays even if the worktree is clean, because it has answered or handed over
 
     @property
     def model(self):
@@ -141,9 +142,14 @@ class Build(Ralph):
     def ask_builder(self, *args, **more):
         answer = super().ask_builder(*args, **more)
         if answer is not None and not self.fixed:
-            self.fixed = self.state["model"]
+            self.fixed, self.settled = self.state["model"], True
             self.chosen()
         return answer
+
+    def set_aside(self, name):
+        self.settled = True
+        self.chosen()  # first, because afterwards the worktree no longer shows that the builder did anything
+        return super().set_aside(name)
 
     @property
     def chosen_model(self):
@@ -151,8 +157,8 @@ class Build(Ralph):
         return self.model or ("opus" if self.builder == "claude" else None)
 
     def chosen(self):
-        """Called when a build is ready to start, when the other CLI took over, and when the exact model is known. The factory
-        replaces it, to record who builds."""
+        """Called when a build is ready to start, when the other CLI took over, when the exact model is known, and before work is
+        set aside. The factory replaces it, to record who builds."""
 
     def choose_builder(self):
         """It is asked again once a build starts. One that took over in the pre-flight stays, if the base still allows it."""
@@ -161,7 +167,7 @@ class Build(Ralph):
 
     def fall_back(self, reason):
         """Only while nothing is built: a branch has one author, or it is unclear who may review it."""
-        if hasattr(self, "work") and (self.commits()[0] or self.dirty()):
+        if self.settled or hasattr(self, "work") and (self.commits()[0] or self.dirty()):
             return False
         if not super().fall_back(reason):
             return False

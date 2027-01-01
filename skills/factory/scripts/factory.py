@@ -42,7 +42,7 @@ from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many,
 from daily import Daily  # noqa: E402
 from schedule import Schedule  # noqa: E402
 from rework import Rework  # noqa: E402
-from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft  # noqa: E402
+from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft, worktree  # noqa: E402
 from ralph import UNATTENDED, HandOver, RemoteError, Stop, agy_builder, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
@@ -350,14 +350,19 @@ class Factory(Rework):
         ralph = self.builder
         self.state["pinned"] = {"builder": ralph.builder, "model": ralph.chosen_model, "effort": getattr(ralph.args, "effort", None),
                                 "resolved": bool(ralph.fixed),  # whether the model is the exact one, and not an alias or a default
-                                "automatic": self.automatic, "base": ralph.base, "branch": ralph.branch, "work": str(ralph.work)}
+                                "automatic": None if ralph.settled else self.automatic, "base": ralph.base, "branch": ralph.branch}
         self.save()
 
     def has_work(self, pin):
         """Whether the build has commits or unfinished changes, which are its builder's. Yes if git cannot tell."""
         if git("rev-list", "-n1", f"{pin['base']}..refs/heads/{pin['branch']}", cwd=self.root, check=False) != "":
             return True
-        return Path(pin["work"]).is_dir() and git("status", "--porcelain", "--untracked-files=normal", cwd=pin["work"], check=False) != ""
+        try:
+            rows = worktree.worktrees(self.root)  # by branch, as the build finds it: the folder may have been moved
+        except worktree.Failure:
+            return True
+        return any(git("status", "--porcelain", "--untracked-files=normal", cwd=row["path"], check=False) != ""
+                   for row in rows if row["branch"] == pin["branch"] and Path(row["path"]).is_dir())
 
     def choice(self):
         """The builder, model and effort for what is about to start, or to go on, on this issue."""
@@ -371,7 +376,7 @@ class Factory(Rework):
             self.automatic = None if builder else {"model": model}
             return {"builder": builder, "model": model, "effort": effort}
         self.automatic = pin.get("automatic")
-        if self.automatic and not self.has_work(pin):  # it may still go to either, as on its first try
+        if self.automatic and not pin.get("resolved") and not self.has_work(pin):  # it may still go to either, as on its first try
             pin = {"builder": None, "model": self.automatic["model"], "effort": pin["effort"]}
         same = builder in (None, pin["builder"])
         if not same or model not in (None, pin["model"]):
