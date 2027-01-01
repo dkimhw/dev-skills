@@ -608,8 +608,10 @@ class Factory(Rework):
         """Handle holds and handovers even under pressure. Release claims before waiting."""
         reason = capacity.shortage()
         if not reason:
-            self.waits.report({})
-            return self.work_on(number, upkeep)
+            try:
+                return self.work_on(number, upkeep)
+            except scratch.Full:
+                reason = scratch.Full.reason
 
         self.blocked = False
         with Claims(self.root, self.args.base) as self.claims:
@@ -625,6 +627,8 @@ class Factory(Rework):
         resumed, self.blocked = marker.exists(), False
         with scratch.job_folder(folder) as self.scratch, marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
             fcntl.flock(file, fcntl.LOCK_EX)
+            if self.args.command != "watch":
+                self.waits.report({})
             code = self.process(number, upkeep)
             # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
             building = self.state.get("building")
@@ -1096,10 +1100,17 @@ class Watch:
         self.dispatch([(n, None) for n in numbers if n not in queued], next(iter(self.delayed.values()), ""))
         factory.waits.report(self.delayed)
 
-    def delay(self, number, job, reason):
+    def delay(self, number, job, reason, *, pressure=False):
+        if pressure:
+            self.delayed[job["id"] if job else number] = reason
+        if job:
+            if job["reason"] != reason or reason == scratch.Full.reason:
+                self.factory.jobs.update(job, reason)
+        elif pressure:
+            self.factory.waits.record(number, reason)
+        else:
+            self.factory.waits.clear({number})
         say(f"#{number} waiting: {reason}")
-        if job and job["reason"] != reason:
-            self.factory.jobs.update(job, reason)
 
     def parent_of(self, number):
         parent = Approved(self.factory.root, number).fetch(number)["parent"]
@@ -1171,21 +1182,22 @@ class Watch:
                 self.cannot_start(number, job, error)
                 continue
             if shortage:
-                self.delayed[job["id"] if job else number] = shortage
-                if not job:
-                    factory.waits.record(number, shortage)
-                self.delay(number, job, shortage)
+                self.delay(number, job, shortage, pressure=True)
                 continue
             if not job and any(j["number"] == number for j in factory.jobs.read()):
                 continue  # a named request arrived during the GitHub poll
             if job and not factory.jobs.update(job, start=True):
                 continue
-            if factory.args.command == "run":
-                # Reconsider older waiting requests after every completed issue.
-                factory.waits.report({})
-                return job, factory.run_job(job)
-            factory.waits.clear({number})
-            self.start(number, parent, job)
+            try:
+                if factory.args.command == "run":
+                    # Reconsider older waiting requests after every completed issue.
+                    factory.waits.report({})
+                    return job, factory.run_job(job)
+                self.start(number, parent, job)
+            except scratch.Full:
+                # Free bytes alone do not guarantee that mkdir can allocate an inode.
+                shortage = scratch.Full.reason
+                self.delay(number, job, shortage, pressure=True)
 
     def cannot_start(self, number, job, error):
         if job:
@@ -1199,8 +1211,11 @@ class Watch:
         try:
             try:
                 folder = scratch.new_folder()  # made and removed here, so that it goes even if the worker is killed
+            except scratch.Full:
+                raise
             except Stop as error:
                 return self.cannot_start(number, job, error)
+            self.factory.waits.clear({number})
             worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number, job, folder))
             worker.start()
             self.running[number, parent] = worker, folder

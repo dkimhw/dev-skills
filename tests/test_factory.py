@@ -3788,3 +3788,83 @@ if (fake / "second").exists() and "number=1" in args:
         self.start_watch("1", "2", "--interval", "120")
         self.until(lambda: "offline" in self.output.read_text())
         self.assertIn("#1 waiting: scratch 30 MiB", self.factory("1", command="status"))
+
+    def full_directory(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(8192, 8192)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    import errno
+    mkdir = os.mkdir
+    def allocate(path, *args, **kwargs):
+        if Path(path).name.startswith("factory-job-") and not (readings.parent / "resume").exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return mkdir(path, *args, **kwargs)
+    os.mkdir = allocate
+""")
+
+    def directory_space(self, *args, queued=False):
+        self.full_directory()
+        if queued:
+            self.factory("retry", "1", command="queue")
+        self.start_pass(*args)
+        self.until(lambda: "0 job directories available" in self.factory(command="status"), timeout=12)
+        self.assertFalse(self.calls("draft"))
+        (self.tmp / "resume").touch()
+        self.assertEqual(self.watcher.wait(45), 2, self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_watch_can_cancel_after_repeated_directory_failures(self):
+        self.full_directory()
+        self.factory("retry", "1", command="queue")
+        self.start_watch("9", scale="0.5")
+        self.until(lambda: self.output.read_text().count("0 job directories available") >= 2, timeout=12)
+        self.factory("retry", command="cancel")
+        self.assertNotIn("retry #1", self.factory("1", command="status"))
+        self.assertFalse(self.calls("draft"))
+
+    def test_run_waits_for_directory_space(self):
+        self.directory_space("run", "1")
+
+    def test_queued_run_waits_for_directory_space(self):
+        self.directory_space("run", "1", queued=True)
+
+    def test_daily_waits_for_directory_space(self):
+        self.directory_space("daily", "run")
+
+    def test_status_replaces_pressure_with_hold_before_failed_fetch(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_second_fetch("echo offline >&2; exit 1")
+        self.start_watch("1", "2")
+        self.until(lambda: "offline" in self.output.read_text())
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", HUMAN)
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.assertIn("it needs you", self.factory("1", command="status"))
+
+    daily, other_work = Daily.daily, Daily.other_work
+
+    def resume_upkeep(self):
+        self.available(30, 2048)
+        self.start_pass("daily", "run")
+        self.until(lambda: "#1 waiting: scratch" in self.output.read_text())
+        self.assertFalse(self.calls("build") or self.calls("triage"))
+        self.available(2048, 2048)
+        self.assertEqual(self.watcher.wait(45), 0, self.output.read_text())
+
+    def test_daily_resumes_a_comment_once(self):
+        self.available(2048, 2048)
+        Daily.commented(self, Daily.words(self, "Why?"))
+        Daily.triaged(self, ("c1", "answer"))
+        self.resume_upkeep()
+        self.assertEqual(len(self.calls("triage")), 1)
+        self.assertEqual(len(Daily.replies(self)), 1)
+
+    def test_daily_resumes_a_conflict_once(self):
+        self.available(2048, 2048)
+        Daily.conflicting(self)
+        self.resume_upkeep()
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "both")

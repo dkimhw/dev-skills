@@ -18,6 +18,10 @@ class Invalid(Stop):
         self.report = f"{NAME} cannot be used: {reason}"
 
 
+class Full(Invalid):
+    reason = "scratch 0 job directories available, 1 required (no space left)"
+
+
 def make_folder(chosen):
     def refuse(why):
         raise Invalid(chosen, why)
@@ -46,6 +50,8 @@ def make_folder(chosen):
             refuse("it is inside a Git repository")
         return containment.ScratchDirectory(prefix="factory-job-", dir=root)
     except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise Full(chosen, error.strerror) from error
         refuse(error.strerror)
 
 
@@ -129,7 +135,7 @@ def check(*, allow_full=False):
     try:
         with job_folder():
             pass
-    except Invalid as error:
+    except Full:
         # A scheduler can wait for disk space before the first job.
-        if not allow_full or getattr(error.__context__, "errno", None) != errno.ENOSPC:
+        if not allow_full:
             raise
