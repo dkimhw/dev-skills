@@ -1835,8 +1835,16 @@ class Ralph:
 
     def run_alone(self, claims=None):
         """`run`, unless another process is working on this spec."""
-        with self.alone(claims):
-            return self.run()
+        # Factory already owns the worker's scratch folder. Standalone runs own their own.
+        folder = scratch.job_folder(prefix="ralph-job-") if claims is None else contextlib.nullcontext(self.scratch)
+        with folder as self.scratch:
+            try:
+                with self.alone(claims):
+                    return self.run()
+            except KeyboardInterrupt:
+                if claims is None:
+                    cross_review.stop_all()  # before removing the folder the agents write to
+                raise
 
     @contextlib.contextmanager
     def alone(self, claims=None):
@@ -1923,12 +1931,7 @@ def main():
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
-        with scratch.job_folder(prefix="ralph-job-") as ralph.scratch:
-            try:
-                code = ralph.run_alone()
-            except KeyboardInterrupt:
-                cross_review.stop_all()  # before the folder they write to is removed
-                raise
+        code = ralph.run_alone()
     except (Busy, Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
