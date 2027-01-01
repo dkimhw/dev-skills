@@ -24,7 +24,9 @@ NETWORK = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE"
 LOGIN = {"claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
                     "CLAUDE_CONFIG_DIR"},
          "codex": {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"},
-         "agy": set()}  # Antigravity uses the saved login under HOME.
+         # Not credentials, but what Antigravity may need to find its own: the way to a desktop's keyring, and whether the session
+         # is remote. SSH_AUTH_SOCK is left out, because it gives the use of the user's keys.
+         "agy": {"DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"}}
 
 
 def clean_env(cli=None):

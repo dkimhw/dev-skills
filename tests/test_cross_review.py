@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,14 +11,17 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import fakes
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills/cross-review/scripts/cross_review.py"
 TEMPLATE = (ROOT / "skills/setup/templates/reviewers.md").read_text()
-sys.path.insert(0, str(SCRIPT.parent))
+sys.path[:0] = [str(SCRIPT.parent), str(ROOT / "skills/setup/scripts")]
+import containment  # noqa: E402
 import cross_review  # noqa: E402
+import sandbox_check  # noqa: E402
 
 # Answers with the next entry of $FAKE/<cli>.json, and logs each call.
 FAKE = r'''#!/usr/bin/env python3
@@ -461,6 +465,110 @@ class Antigravity(CrossReview):
         report = self.diff(author="codex", code=3)
         self.assertIn("no complete structured result", report["results"][0]["reason"])
         self.assertEqual([c["cli"] for c in self.calls()], ["agy", "agy"])
+
+
+# A model of how agy finds its login, not taken from its source: a file in a remote session, and otherwise the desktop's
+# keyring, which it reaches over the session bus.
+AGY_LOGIN = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+env = os.environ
+with open(Path(sys.argv[0]).parent.parent / "fake/agy-env", "a") as log:
+    log.write(json.dumps(dict(env)) + "\n")
+if env.get("SSH_CONNECTION"):
+    signed_in = Path(env["HOME"], "agy-login").exists()
+else:
+    signed_in = bool(env.get("DBUS_SESSION_BUS_ADDRESS")) and Path(env.get("XDG_RUNTIME_DIR", "/missing"), "agy-keyring").exists()
+if sys.argv[1:] == ["login", "--status"]:
+    sys.exit(0 if signed_in else 1)
+sys.stdin.read()
+if not signed_in:
+    sys.exit("not signed in")
+answer = {"action": "run", "content": "python3 probe.py"} if "dev-build" in sys.argv else {"summary": "It does a thing.", "findings": []}
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": answer}}))
+'''
+
+
+class AntigravityLogin(CrossReview):
+    def setUp(self):
+        super().setUp()
+        self.git("config", "--local", "dev.antigravityReviewModel", "gemini-test-high")
+        agy = self.tmp / "bin/agy"
+        agy.write_text(AGY_LOGIN)
+        agy.chmod(0o755)
+        self.runtime = self.tmp / "runtime"
+        self.runtime.mkdir()
+        self.headless = {"SSH_CONNECTION": "192.0.2.1 5000 192.0.2.2 22"}
+        self.desktop = {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.runtime}/bus", "XDG_RUNTIME_DIR": str(self.runtime)}
+        self.private = {"GH_TOKEN": "private", "SSH_AUTH_SOCK": "/private/agent", "AWS_SECRET_ACCESS_KEY": "private"}
+
+    def check_agreement(self, session, signed_in):
+        """The reviewer's preflight, the builder's, the review on its own and the whole command see the same login."""
+        env = {**self.env, **session, **self.private}
+        with mock.patch.dict(os.environ, env, clear=True), tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder, "copy")
+            copy.mkdir()
+            workspace, _ = cross_review.reviewer_workspace("agy", copy)
+            self.assertEqual(cross_review.logged_in("agy"), signed_in)
+            self.assertEqual(sandbox_check.agy_trouble(), None if signed_in else "not logged in. Run agy login")
+            if signed_in:
+                reviewed, _ = cross_review.ask_antigravity("p", "gemini-test-high", workspace)
+                self.assertEqual(reviewed, answer())
+            else:
+                with self.assertRaisesRegex(cross_review.NotRun, "not signed in"):
+                    cross_review.ask_antigravity("p", "gemini-test-high", workspace)
+        result, = self.diff(author="codex", code=0 if signed_in else 3, **session, **self.private)["results"]
+        self.assertEqual(result["status"], "reviewed" if signed_in else "not run")
+        for line in (self.fake / "agy-env").read_text().splitlines():
+            self.assertFalse(set(self.private) & set(json.loads(line)))
+
+    def test_headless_login(self):
+        (self.tmp / "agy-login").touch()
+        self.check_agreement(self.headless, True)
+
+    def test_desktop_login(self):
+        (self.runtime / "agy-keyring").touch()
+        self.check_agreement(self.desktop, True)
+
+    def test_signed_out(self):
+        for session in ({}, self.headless, self.desktop):
+            with self.subTest(session=sorted(session)):
+                self.check_agreement(session, False)
+
+    def scheduled(self, session):
+        """The environment of the nightly run after `daily on` in this session: what the unit sets, and what systemd's user
+        manager gives every service, on a headless server too."""
+        for name, script in (("systemctl", "exit 0"), ("loginctl", "echo yes")):
+            (self.tmp / "bin" / name).write_text(f"#!/bin/sh\n{script}\n")
+            (self.tmp / "bin" / name).chmod(0o755)
+        result = fakes.run_script(ROOT / "skills/factory/scripts/factory.py", ("daily", "on"), self.repo,
+                                  {**self.env, **session, **self.private})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        unit, = (self.tmp / ".config/systemd/user").glob("*.service")
+        settings = [shlex.split(line.split("=", 1)[1])[0] for line in unit.read_text().splitlines() if line.startswith("Environment=")]
+        found = dict(setting.split("=", 1) for setting in settings)
+        self.assertFalse(set(self.private) & set(found))
+        return {**self.desktop, **found}
+
+    def test_nightly_run_turned_on_in_a_headless_session(self):
+        (self.tmp / "agy-login").touch()
+        self.check_agreement(self.scheduled(self.headless), True)
+
+    def test_nightly_run_turned_on_in_a_desktop_session(self):
+        (self.runtime / "agy-keyring").touch()
+        self.check_agreement(self.scheduled(self.desktop), True)
+
+    def test_nightly_run_of_a_signed_out_user(self):
+        for session in (self.headless, self.desktop):
+            with self.subTest(session=sorted(session)):
+                self.check_agreement(self.scheduled(session), False)
+
+    def test_sandboxed_commands_and_other_clis_do_not_get_the_session(self):
+        session = {**self.headless, **self.desktop}
+        with mock.patch.dict(os.environ, {**self.env, **session}, clear=True):
+            for cli in (None, "claude", "codex"):
+                with self.subTest(cli=cli):
+                    self.assertFalse(set(session) & set(containment.clean_env(cli)))
 
 
 class Neon(CrossReview):

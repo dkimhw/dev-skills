@@ -116,7 +116,7 @@ python3 <this skill's folder>/scripts/factory.py daily status
 python3 <this skill's folder>/scripts/factory.py daily off
 ```
 
-**Only the user turns it on**: run `daily on` only when they have just asked for it, having told them what a run does and that it spends plan or API credit each night. It starts at 00:15 unless set otherwise, and a machine that was asleep then starts when it wakes. `daily on` also takes `--builder`, `--model` and `--base`. Run it again after changing the start time, or after updating this plugin, since the timer keeps the path of this script. `daily off` leaves a run that is going. If `status` says it runs only while logged in, pass that on. The next report names any nights that were missed.
+**Only the user turns it on**: run `daily on` only when they have just asked for it, having told them what a run does and that it spends plan or API credit each night. It starts at 00:15 unless set otherwise, and a machine that was asleep then starts when it wakes. `daily on` also takes `--builder`, `--model` and `--base`. Run it again after changing the start time, or after updating this plugin, since the timer keeps the path of this script. If a run uses Antigravity, turn it on from a session where `agy login --status` succeeds: the timer also keeps whether that session came in over SSH, which `agy` may need to find its login. `daily off` leaves a run that is going. If `status` says it runs only while logged in, pass that on. The next report names any nights that were missed.
 
 To make one pass now:
 

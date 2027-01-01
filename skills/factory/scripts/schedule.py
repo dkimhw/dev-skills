@@ -15,7 +15,9 @@ import scratch
 from ralph import Stop, git
 
 # What the CLIs need to be found and to find their logins, and where jobs keep temporary files. Tokens are not copied: the files are readable.
+# The SSH ones tell Antigravity that the login was made in a remote session. systemd itself gives the way to a desktop's keyring.
 CARRIED = ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+           "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
            scratch.NAME, capacity.SCRATCH, capacity.MEMORY)
 MOST_NAMED = 14
 
