@@ -15,6 +15,8 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 For Codex-authored specs and diffs, install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) and run `agy login`. Choose a Gemini ID from `agy models` or select Claude Opus 5.5 High through Antigravity with `git config --local dev.antigravityReviewModel claude-opus-5-5-high`.
 
+If a signed-in reviewer appears unavailable, see [Troubleshooting Antigravity login](../factory/antigravity-login.md).
+
 For Neon-authored work, choose a Codex model with `git config --local dev.neonReviewModel gpt-6.3-astra`. The reviewer runs with high reasoning effort. If Codex cannot confirm the selected model and effort, report the review as `not run`.
 
 To pair Neon High and Astra High with Opus 5.5 High as their quota fallback, run these commands in the target clone.

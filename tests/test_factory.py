@@ -1603,6 +1603,7 @@ class Daily(Factory):
         self.scheduler()
         self.assertIn("is off", self.switch("status"))
         self.config(commit=True, daily={"start": "01:30"})
+        self.env["SSH_TTY"] = "/dev/pts/42"
         output = self.switch("on")
         self.assertIn("Next start: TOMORROW", output)
         self.assertNotIn("logged in", output)
@@ -1610,6 +1611,8 @@ class Daily(Factory):
         self.assertIn("OnCalendar=*-*-* 01:30:00\nPersistent=true", timer.read_text())
         self.assertIn('"daily" "run" "--scheduled"', service.read_text())
         self.assertIn(f"WorkingDirectory={self.repo}\n", service.read_text())
+        self.assertIn('Environment="DEV_FACTORY_SSH=1"', service.read_text())
+        self.assertNotIn("/dev/pts/42", service.read_text())
         self.assertNotIn("gh-secret", service.read_text())
         if shutil.which("systemd-analyze"):
             env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or str(self.tmp)}
@@ -2818,11 +2821,11 @@ if role in DEFAULTS:"""))
         self.assertNotIn("pr", self.github)
         self.assertIn("free", self.claim("status", "312"))
 
-    def start_watch(self, *options, scale="0.05"):
+    def start_watch(self, *options, scale="0.05", builder=("--builder", "codex"), script=SCRIPT):
         self.output = self.tmp / "watch.log"
         env = dict(self.env, DEV_FACTORY_WATCH_SCALE=scale) if scale else self.env
         with self.output.open("w") as log:
-            self.watcher = subprocess.Popen([sys.executable, str(SCRIPT), "watch", "--builder", "codex", "--interval", "1", *options],
+            self.watcher = subprocess.Popen([sys.executable, str(script), "watch", *builder, "--interval", "1", *options],
                                             cwd=self.repo, env=env, stdout=log, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop_watch, self.watcher)
 
@@ -2838,6 +2841,467 @@ if role in DEFAULTS:"""))
                 return
             time.sleep(0.01)
         self.fail(self.output.read_text())
+
+    def hold(self, role, *numbers):
+        """Keep that role's agents waiting in these issues' worktrees until `release`. Drafts have no worktree of their own."""
+        for number in numbers:
+            (self.fake / f"gate-{number}").touch()
+        text = AGENT.replace("if role in DEFAULTS:", f"""gate = fake / f"gate-{{Path.cwd().name.split('-')[0]}}"
+while role == "{role}" and gate.exists(): time.sleep(0.05)
+if role in DEFAULTS:""", 1)
+        for cli in ("claude", "codex"):
+            (self.tools / cli).write_text(text)
+
+    def release(self, number):
+        (self.fake / f"gate-{number}").unlink()
+
+    def switch(self, *args, code=0, cwd=None):
+        result = fakes.run_script(SCRIPT, ("builder", *args), cwd or self.repo, self.env)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def builds(self, number, role="build"):
+        return [c for c in self.calls(role) if Path(c["cwd"]).name.startswith(f"{number}-")]
+
+    def model_of(self, call):
+        return next((call["args"][call["args"].index(key) + 1] for key in ("--model", "-m") if key in call["args"]), None)
+
+    def test_a_switch_while_both_workers_are_busy_applies_to_the_next_issue_only(self):
+        self.issues({str(n): self.labelled() for n in range(1, 4)})
+        self.hold("build", 1, 2)
+        self.start_watch("--workers", "2", builder=("--builder", "claude", "--model", "sonnet"))
+        self.until(lambda: self.builds(1) and self.builds(2))
+        self.assertIn("codex", self.switch("codex", cwd=self.folder()))  # from a linked worktree
+        status = self.factory(command="status")
+        self.assertIn("Builder for new work: codex, its default model", status)
+        for n in (1, 2):
+            self.assertIn(f"#{n} Add sums: running (worker active)\n   Builder: claude, model sonnet", status)
+        self.assertIn("another factory", self.factory(code=1))  # the watcher kept its lock
+        self.release(1)
+        self.until(lambda: self.builds(3))
+        self.assertEqual([c["cli"] for c in self.builds(3)], ["codex"])
+        self.assertIsNone(self.model_of(self.builds(3)[0]))
+        self.assertEqual(len(self.builds(2)), 1)  # still at work
+        self.switch("claude", "--model", "opus")
+        self.assertIn("Builder for new work: claude, model opus", self.factory(command="status"))
+        self.release(2)
+        self.until(lambda: len(self.github.get("prs", [])) == 3)
+        for n, cli in ((1, "claude"), (2, "claude"), (3, "codex")):
+            self.assertEqual([c["cli"] for c in self.builds(n)], [cli])
+        self.assertEqual({self.model_of(c) for n in (1, 2) for c in self.builds(n)}, {"sonnet"})
+        self.assertEqual(sorted(c["cli"] for c in self.calls("cross")), ["claude", "codex", "codex"])
+        self.assertIsNone(self.watcher.poll())
+        self.never_approves()
+
+    def test_a_paused_build_keeps_its_builder_through_a_restart_while_other_work_uses_the_new_one(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "out-claude").write_text("review")
+        self.start_watch("--workers", "2", builder=("--builder", "claude", "--model", "sonnet"))
+        self.until(lambda: "retry in 2s" in self.output.read_text())
+        self.switch("codex")
+        self.change("1", lambda _, github: github["issues"].update({"2": self.labelled()}))
+        self.until(lambda: len(self.github.get("prs", [])) == 1)
+        self.assertEqual({c["cli"] for c in self.builds(2)}, {"codex"})
+        self.stop_watch(self.watcher)
+        status = self.factory("1", command="status")
+        self.assertRegex(status, r"#1 Add sums: stopped .*\n   Builder: claude, model claude-sonnet-5")
+        self.assertIn("usage limit", status)
+        self.start_watch(builder=("--builder", "codex", "--model", "other"))
+        (self.fake / "out-claude").unlink()
+        self.until(lambda: len(self.github["prs"]) == 2)
+        first, *later = [(c["cli"], self.model_of(c)) for c in self.builds(1)]
+        self.assertEqual((first, set(later)), (("claude", "sonnet"), {("claude", "claude-sonnet-5")}))
+        self.assertEqual(sorted(c["cli"] for c in self.calls("cross")), ["claude", "codex"])  # never the builder's own provider
+        self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def moved_alias(self):
+        """After a build that Claude did, and a new release of the model that its alias stands for."""
+        (self.fake / "alias-version").write_text("6")
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], ["opus"])
+
+    def kept_its_model(self):
+        self.until(lambda: "pr" in self.github)
+        self.assertGreater(len(self.calls("build")), 1)
+        self.assertEqual({self.model_of(c) for c in self.calls("build")[1:]}, {"claude-opus-5"})
+        self.assertIn("Built by claude-opus-5.", self.github["pr"]["body"])
+
+    def test_a_restarted_build_keeps_the_model_that_its_alias_stood_for(self):
+        self.issues({"1": self.labelled()})
+        self.plan(review=[{"findings": [finding()]}, {}])
+        (self.fake / "out-claude").write_text("review")
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        self.moved_alias()
+        self.assertIn("Builder: claude, model claude-opus-5", self.factory("1", command="status"))
+        (self.fake / "out-claude").unlink()
+        self.start_watch(builder=())
+        self.kept_its_model()
+        self.assertEqual({self.model_of(c) for c in self.calls("review")}, {"claude-opus-5"})
+
+    def test_a_running_build_keeps_the_model_that_its_alias_stood_for(self):
+        self.issues({"1": self.labelled()})
+        self.plan(review=[{"do": "hang", "seconds": 2, "findings": [finding()]}, {}])
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: self.calls("review"))
+        self.moved_alias()
+        self.kept_its_model()
+
+    def test_an_automatic_builder_out_of_usage_is_not_replaced_once_it_has_built_something(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "out-claude").write_text("review")
+        self.start_watch(builder=())
+        self.until(lambda: "retry in 2s" in self.output.read_text() or "pr" in self.github)
+        self.assertNotIn("pr", self.github)
+        self.assertIn("Builder: claude, model claude-opus-5", self.factory("1", command="status"))
+        (self.fake / "out-claude").unlink()
+        self.until(lambda: "pr" in self.github)
+        self.assertEqual({c["cli"] for role in ("build", "review") for c in self.calls(role)}, {"claude"})
+
+    def test_a_handed_over_build_resumes_with_its_builder_whatever_the_command_asks_for(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.start_watch(builder=("--builder", "claude", "--model", "sonnet"))
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.switch("codex")
+        self.assertRegex(self.factory(command="status"), r"#1 Add sums: stopped .*\n   Builder: claude, model claude-sonnet-5")
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.assertEqual(len(self.calls("build")), 1)
+        self.stop_watch(self.watcher)
+        self.drop_label("1", HUMAN)
+        self.assertIn("Going on with claude", self.factory())  # which asks for codex
+        self.assertEqual([(c["cli"], self.model_of(c)) for c in self.calls("build")], [("claude", "sonnet"), ("claude", "claude-sonnet-5")])
+
+    def test_a_running_draft_keeps_its_builder_and_the_approved_build_uses_the_new_one(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.plan(review=[{"findings": [finding()]}, {}])
+        self.hold("draft", "repo")
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: self.calls("draft"))
+        self.switch("codex")
+        self.assertRegex(self.factory(command="status"), r"#1 Add sums: running .*\n   Builder: claude, model opus")
+        self.release("repo")
+        self.until(lambda: "the draft waits for your approval" in self.output.read_text())
+        self.assertEqual([c["cli"] for c in self.calls("draft")], ["claude"] * 2)
+        self.switch("claude", "--model", "sonnet")
+        self.switch("codex")
+        self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])  # switching approves nothing
+        self.assertFalse(self.calls("build"))
+        # Serialize the approval with the fake GitHub server's read-modify-write.
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", AGENT_LABEL)
+        self.until(lambda: "pr" in self.github)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"codex"})
+        self.assertEqual({self.model_of(c) for c in self.calls("build")}, {None, "gpt-x"})  # the default, by name once it is known
+        self.never_approves()
+
+    def test_a_restart_uses_the_saved_choice_unless_a_builder_is_named(self):
+        self.issues({str(n): self.labelled(SPEC) for n in range(1, 4)})
+        for n in (2, 3):
+            self.change(str(n), lambda issue, _: issue["labels"].clear())
+        self.switch("claude", "--model", "sonnet")
+        def started(n):
+            # Wait for the worker to finish saving the draft before stopping the watcher.
+            self.until(lambda: f"#{n} waiting: the draft waits for your approval" in self.output.read_text())
+            self.assertIn(APPROVAL, self.github["issues"][str(n)]["labels"])
+
+        self.start_watch(builder=())
+        started(1)
+        self.stop_watch(self.watcher)
+        self.add_label("2", SPEC)
+        self.start_watch(builder=("--builder", "codex"))
+        started(2)
+        self.stop_watch(self.watcher)
+        self.add_label("3", SPEC)
+        self.start_watch(builder=())
+        started(3)
+        self.assertEqual([(c["cli"], self.model_of(c)) for c in self.calls("draft")], [("claude", "sonnet"), ("codex", None), ("codex", None)])
+
+    def test_a_single_run_does_not_use_the_choice_for_watch(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.switch("codex")
+        result = fakes.run_script(SCRIPT, ("run",), self.repo, self.env)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual([c["cli"] for c in self.calls("draft")], ["claude"])
+        self.assertIn("Builder for new work: codex", self.factory(command="status"))
+
+    def test_a_switch_that_fails_says_why_and_changes_nothing(self):
+        self.issues({})
+        self.assertIn("automatic", self.factory(command="status"))
+        (self.fake / "no-codex-sandbox").touch()
+        self.assertRegex(self.switch("codex", code=1), "sandbox for codex does not work")
+        self.assertIn("automatic", self.factory(command="status"))
+        self.switch("claude", "--model", "sonnet")
+        self.assertRegex(self.switch("codex", code=1), "still goes to: claude, model sonnet.*sandbox for codex does not work")
+        (self.fake / "no-codex-sandbox").unlink()
+        tool = self.tools / "codex"
+        working = tool.read_text()
+        tool.write_text(AGENT.replace("    sys.exit(0)\n", "    sys.exit(1)\n", 1))
+        self.assertIn("codex is not logged in", self.switch("codex", code=1))
+        self.assertIn("Builder for new work: claude, model sonnet", self.factory(command="status"))
+        tool.write_text(working)
+        self.switch("codex")  # checked afresh, and without the earlier model
+        self.assertIn("Builder for new work: codex, its default model", self.factory(command="status"))
+
+    def test_a_second_watch_that_cannot_start_leaves_the_choice_alone(self):
+        self.issues({})
+        self.start_watch()
+        self.until(lambda: "No open issue" in self.output.read_text())
+        self.assertIn("another factory", self.factory("--builder", "claude", command="watch", code=1))
+        self.assertIn("Builder for new work: codex", self.factory(command="status"))
+
+    def test_concurrent_switches_and_dispatch_never_mix_a_builder_with_the_model_of_another(self):
+        self.issues({str(n): self.labelled(SPEC) for n in range(1, 7)})
+        self.hold("draft", "repo")
+        self.start_watch("--workers", "2", builder=("--builder", "claude", "--model", "sonnet"))
+        self.until(lambda: len(self.calls("draft")) == 2)
+        self.switch("codex", "--model", "gpt-y")
+        self.release("repo")
+        self.until(lambda: len(self.calls("draft")) >= 3)
+        third = self.calls("draft")[2]
+        self.assertEqual((third["cli"], self.model_of(third)), ("codex", "gpt-y"))
+        for _ in range(3):
+            clients = [subprocess.Popen([sys.executable, str(SCRIPT), "builder", *choice], cwd=self.repo, env=self.env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                       for choice in (("codex",), ("claude", "--model", "sonnet"), ("codex", "--model", "gpt-y"))]
+            for client in clients:
+                self.addCleanup(client.kill)
+                out = client.communicate(timeout=30)[0]
+                self.assertEqual(client.returncode, 0, out)
+        self.until(lambda: all(APPROVAL in i["labels"] for i in self.github["issues"].values()))
+        calls = self.calls("draft")
+        self.assertEqual(len(calls), 6)  # each issue once
+        self.assertLessEqual({(c["cli"], self.model_of(c)) for c in calls}, {("claude", "sonnet"), ("codex", None), ("codex", "gpt-y")})
+        self.assertIsNone(self.watcher.poll())
+        self.never_approves()
+
+    def test_a_switch_while_a_watcher_with_only_a_model_starts_is_not_undone(self):
+        self.issues({})
+        self.switch("claude")
+        script = self.tmp / "watch.py"
+        # Another terminal switches right after the watcher has read the choice. It may have to wait for the watcher.
+        script.write_text(f"""import subprocess, sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import factory
+original = factory.Selection.read
+def read(self):
+    factory.Selection.read = original
+    found = original(self)
+    client = subprocess.Popen([sys.executable, {str(SCRIPT)!r}, "builder", "codex"])
+    try:
+        client.wait(4)
+    except subprocess.TimeoutExpired:
+        pass
+    return found
+factory.Selection.read = read
+factory.main()
+""")
+        self.start_watch(builder=("--model", "sonnet"), script=script)
+        self.until(lambda: "What has started keeps its builder" in self.output.read_text()
+                   and "No open issue" in self.output.read_text())
+        self.assertIn("Builder for new work: codex, its default model", self.factory(command="status"))
+
+    def test_switching_neither_reopens_finished_work_nor_outlives_a_withdrawn_approval(self):
+        self.issues({"1": self.labelled(), "2": {"title": "Second", "body": "b", "labels": []}})
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: "it is built" in self.output.read_text())
+        built = len(self.calls("build"))
+        self.hold("build", 2)
+        self.add_label("2", AGENT_LABEL)
+        self.until(lambda: self.builds(2))
+        self.switch("codex")
+        self.drop_label("2", AGENT_LABEL)
+        self.release(2)
+        self.until(lambda: "Not worked on" in self.output.read_text())
+        self.assertEqual(len(self.github["prs"]), 1)
+        self.assertEqual(len(self.calls("build")), built + 1)
+        self.assertIsNone(self.watcher.poll())
+        self.never_approves()
+
+    def test_a_stop_signal_that_lands_in_a_finalizer_still_stops_the_watcher(self):
+        # Python discards what is raised there, such as while a finished worker is forgotten.
+        self.issues({})
+        script = self.tmp / "watch.py"
+        script.write_text(f"""import signal, sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import factory
+class Dropped:
+    def __del__(self): signal.raise_signal(signal.SIGTERM)
+original = factory.Factory.candidates
+def candidates(self):
+    factory.Factory.candidates = original
+    Dropped()
+    return original(self)
+factory.Factory.candidates = candidates
+factory.main()
+""")
+        self.start_watch(script=script)
+        try:
+            code = self.watcher.wait(20)
+        except subprocess.TimeoutExpired:
+            self.fail(self.output.read_text())
+        self.assertEqual(code, 130, self.output.read_text())
+        self.assertIn("Exception ignored in", self.output.read_text())
+
+    def test_a_build_started_over_uses_the_current_choice(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        branch = self.git("branch", "--show-current", cwd=self.folder()).strip()
+        self.git("worktree", "remove", "--force", str(self.folder()))
+        self.git("branch", "-D", branch)
+        self.drop_label("1", HUMAN)
+        self.factory()
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["claude", "codex"])
+
+    def run_with(self, *options, code=0):
+        result = fakes.run_script(SCRIPT, ("run", *options), self.repo, self.env)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.never_approves()
+        return result.stdout + result.stderr
+
+    def test_a_build_that_never_got_ready_does_not_keep_its_builder(self):
+        self.issues({"1": self.labelled()})
+        self.config(["false"], commit=True)
+        self.assertIn("checks already fail", self.run_with("--builder", "claude", code=1))
+        self.assertNotIn("Builder: claude", self.factory("1", command="status"))
+        self.config(commit=True)
+        self.run_with("--builder", "codex")
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"codex"})
+
+    def test_a_build_started_over_that_does_not_get_ready_at_first_forgets_its_old_builder(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.run_with("--builder", "claude", code=2)
+        branch = self.git("branch", "--show-current", cwd=self.folder()).strip()
+        self.git("worktree", "remove", "--force", str(self.folder()))
+        self.git("branch", "-D", branch)
+        self.drop_label("1", HUMAN)
+        self.config(["false"], commit=True)
+        self.assertIn("checks already fail", self.run_with("--builder", "codex", code=1))
+        self.config(commit=True)
+        self.run_with("--builder", "codex")
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["claude", "codex"])
+
+    def test_an_automatic_build_with_nothing_built_goes_on_with_whichever_has_usage(self):
+        self.issues({"1": self.labelled()})
+        for cli in ("claude", "codex"):
+            (self.fake / f"out-{cli}").write_text("build")
+        self.run_with(code=1)
+        self.assertIn("Builder: codex", self.factory("1", command="status"))  # the last one that tried
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual(self.builds(1)[-1]["cli"], "claude")
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def resumed_with_claude(self):
+        """Settle the handover of an automatic build. While Claude is out of usage it waits, although Codex is not."""
+        self.drop_label("1", HUMAN)
+        (self.fake / "out-claude").write_text("probe build")
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def test_scenario_handover_keeps_automatic_builder(self):
+        self.issues({"1": self.labelled()})
+        self.plan(scenarios=[{"answer": {"scenarios": []}}] * 4 + [{}])
+        self.run_with(code=1)
+        self.run_with(code=1)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.drop_label("1", HUMAN)
+        (self.fake / "out-claude").write_text("probe build")
+        self.run_with(code=1)
+        self.assertFalse(self.calls("build"))
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+
+    def test_invalid_answer_keeps_the_reported_model(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "invalid"}}, {}])
+        self.run_with("--builder", "codex")
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], [None, "gpt-x"])
+
+    def test_an_automatic_build_keeps_its_builder_and_model_through_a_handover(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.run_with(code=2)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.folder()), "")
+        self.moved_alias()
+        self.resumed_with_claude()
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], ["opus", "claude-opus-5"])
+        self.assertIn("Built by claude-opus-5.", self.github["pr"]["body"])
+
+    def test_an_automatic_build_keeps_its_builder_through_a_handover_without_any_answer(self):
+        self.issues({"1": self.labelled()})
+        self.config(limits={"noOutputMinutes": 0.005, "attemptsPerTicket": 1}, commit=True)
+        self.plan(build=[{"do": "hang"}, {}])
+        self.run_with(code=2)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.config(commit=True)
+        self.resumed_with_claude()
+
+    def test_an_automatic_build_is_not_moved_to_the_other_cli_after_handing_over_a_ticket(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1}, "3": {"title": "Second", "parent": 1}})
+        out = {"do": "crash", "write": {}}  # out of usage, with nothing written
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, out, out, {}])
+        self.run_with(code=1)
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["claude"] * 3)
+
+    def test_unfinished_changes_keep_their_builder_after_their_worktree_was_moved(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "crash"}, {"do": "crash"}, {}])  # each leaves a new file, and is then out of usage
+        self.run_with(code=1)
+        moved = self.folder().with_name("1-moved")
+        self.git("worktree", "move", str(self.folder()), str(moved))
+        (self.fake / "out-claude").write_text("probe build")  # an automatic choice would now be codex
+        self.run_with(code=1)
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({(c["cli"], c["cwd"]) for c in self.calls("build")[2:]}, {("claude", str(moved))})
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def test_new_files_count_as_work_where_git_is_set_to_hide_them(self):
+        self.issues({"1": self.labelled()})
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.plan(build=[{"do": "crash"}, {"do": "crash"}, {}])  # each leaves a new file, and is then out of usage
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").write_text("probe build")  # an automatic choice would now be codex
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+
+    def test_a_builder_replaced_in_preflight_stays_replaced(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}])
+        (self.fake / "out-claude").write_text("preflight")  # which has usage for everything after it
+        self.run_with("--model", "sonnet", code=2)
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["codex"])
+        self.assertIn("Builder: codex", self.factory("1", command="status"))
+
+    def test_a_build_from_before_builders_were_recorded_goes_on_with_its_author(self):
+        self.issues({"1": self.labelled()})
+        (self.fake / "out-claude").write_text("review")
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        for name, key in (("dev-factory/1.json", "pinned"), ("dev-ralph/1/state.json", "branch")):
+            path = self.repo / ".git" / name
+            state = json.loads(path.read_text())
+            del state[key]
+            path.write_text(json.dumps(state))
+        (self.fake / "out-claude").unlink()
+        self.assertIn("Going on with claude", self.factory())
+        self.assertEqual({c["cli"] for role in ("build", "review") for c in self.calls(role)}, {"claude"})
 
     def test_picks_up_a_later_request_then_waits_for_manual_approval(self):
         self.issues({})

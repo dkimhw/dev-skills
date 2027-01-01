@@ -551,7 +551,8 @@ class Ralph:
     # --- the worktree ---------------------------------------------------------
 
     def dirty(self):
-        return bool(git("status", "--porcelain", cwd=self.work))
+        # The user's git may be set to leave out new files, which `stage` would still commit.
+        return bool(git("status", "--porcelain", "--untracked-files=normal", cwd=self.work))
 
     def head(self):
         return containment.git_ref(self.work, "HEAD") or git("rev-parse", "HEAD", cwd=self.work)
@@ -847,6 +848,7 @@ class Ralph:
                     outcome = json.loads(answer.read_text())
                 except (OSError, ValueError):
                     outcome = None
+        self.reported_model = used
         if code or not used or not valid(outcome):
             self.problem = cross_review.last_line(out if code == 0 or not err.strip() else err)
             return None

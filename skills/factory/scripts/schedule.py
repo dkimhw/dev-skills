@@ -42,6 +42,9 @@ class Schedule:
         for option in ("builder", "model", "base"):
             command += [f"--{option}", value] if (value := getattr(args, option)) else []
         environment = "".join(f"Environment={quoted(f'{name}={os.environ[name]}')}\n" for name in CARRIED if os.environ.get(name))
+        # Antigravity needs to know whether the session was remote. Keep addresses, ports and terminal names out of the unit.
+        if any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+            environment += 'Environment="DEV_FACTORY_SSH=1"\n'
         self.units.mkdir(parents=True, exist_ok=True)
         (self.units / f"{self.name}.service").write_text(
             f"[Unit]\nDescription=Factory daily run in {escaped(self.factory.root.name)}\n\n[Service]\nType=oneshot\n"

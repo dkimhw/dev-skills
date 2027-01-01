@@ -16,6 +16,7 @@ import ralph  # noqa: E402  (first: it adds the folders the next two are in)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 from approval import Approved, Withdrawn  # noqa: E402
+from issue_claim import worktree  # noqa: E402
 from tracker import HUMAN  # noqa: E402
 from ralph import UNATTENDED, HandOver, Ralph, RemoteError, Stop, TimedOut, git, outage, plain, say, tail  # noqa: E402
 
@@ -132,6 +133,63 @@ class Build(Ralph):
             if opened.is_relative_to(private) or private.is_relative_to(opened):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
+    fixed = None  # the model that the builder's first answer came from. An alias such as `opus` may stand for another one later
+    settled = False  # whether the builder stays even if the worktree is clean, because it has answered or handed over
+
+    @property
+    def model(self):
+        return self.fixed or super().model
+
+    def ask_builder(self, *args, **more):
+        self.reported_model = None
+        answer = super().ask_builder(*args, **more)
+        # A failed command may already have written work under the model named in its header.
+        if not self.fixed and (answer is not None or self.reported_model and self.has_work(self.root, self.base, self.branch)):
+            self.fixed, self.settled = self.state["model"] if answer is not None else self.reported_model, True
+            self.chosen()
+        return answer
+
+    def set_aside(self, name):
+        self.settled = True
+        self.chosen()  # first, because afterwards the worktree no longer shows that the builder did anything
+        return super().set_aside(name)
+
+    @property
+    def chosen_model(self):
+        """The model its builder is started with, or None for Codex's own default."""
+        return self.model or ("opus" if self.builder == "claude" else None)
+
+    def chosen(self):
+        """Called when a build is ready to start, when the other CLI took over, when the exact model is known, and before work is
+        set aside. The factory replaces it, to record who builds."""
+
+    def choose_builder(self):
+        """It is asked again once a build starts. One that took over in the pre-flight stays, if the base still allows it."""
+        if not self.spent or not self.may_switch_to(self.builder):
+            super().choose_builder()
+
+    @staticmethod
+    def has_work(root, base, branch):
+        """Whether the build has commits or unfinished changes, which are its builder's. Yes if git cannot tell."""
+        if git("rev-list", "-n1", f"{base}..refs/heads/{branch}", cwd=root, check=False) != "":
+            return True
+        try:
+            rows = worktree.worktrees(root)  # by branch, as the build finds it: the folder may have been moved
+        except worktree.Failure:
+            return True
+        return any(git("status", "--porcelain", "--untracked-files=normal", cwd=row["path"], check=False) != ""
+                   for row in rows if row["branch"] == branch and Path(row["path"]).is_dir())
+
+    def fall_back(self, reason):
+        """Only while nothing is built: a branch has one author, or it is unclear who may review it."""
+        if self.settled or hasattr(self, "work") and self.has_work(self.root, self.base, self.branch):
+            return False
+        if not super().fall_back(reason):
+            return False
+        self.fixed = None  # it was the other CLI's
+        self.chosen()
+        return True
+
     def consult(self, prompt, schema, folder, good=lambda answer: True):
         """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
         if self.builder == "agy":  # another process may have fetched a newer base before this checkout was made
@@ -184,7 +242,14 @@ class Build(Ralph):
                                f"`{self.branch}` and its worktree.")
 
     def prepare(self):
+        if not git("for-each-ref", f"refs/heads/{self.state.get('branch') or self.id + '-*'}", cwd=self.root):
+            # Started over. Said now, because a branch of the same name may be made without getting any further.
+            self.state.update(branch=None, author=None, model=None)
+            self.save()
         super().prepare()
+        self.state["branch"] = self.branch  # once it is gone, the next build is a new one
+        self.save()
+        self.chosen()  # only now: what never got this far has nothing that ties it to a builder
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()
