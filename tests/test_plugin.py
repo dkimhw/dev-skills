@@ -1,6 +1,8 @@
-"""Checks that every skill is packaged correctly for both Claude Code and Codex."""
+"""Checks that every skill is packaged correctly for Claude Code, Codex and Antigravity."""
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -28,15 +30,29 @@ def skill_dirs():
 
 
 class Manifests(unittest.TestCase):
-    def test_both_manifests_describe_the_same_plugin(self):
+    def test_manifests_describe_the_same_plugin(self):
         claude, codex = load(".claude-plugin/plugin.json"), load(".codex-plugin/plugin.json")
+        agy = load(".antigravity-plugin/plugin.json")
         for field in ("name", "version", "description"):
             self.assertEqual(claude[field], codex[field], field)
+            self.assertEqual(claude[field], agy[field], field)
 
-    def test_both_manifests_use_the_shared_skills_folder(self):
+    def test_manifests_use_the_shared_skills_folder(self):
         # Claude Code discovers skills/ when the manifest names no other folder.
         self.assertIn(load(".claude-plugin/plugin.json").get("skills", "./skills/"), ("./skills/", "./skills"))
         self.assertEqual(load(".codex-plugin/plugin.json")["skills"], "./skills/")
+        self.assertEqual(load(".antigravity-plugin/plugin.json")["skills"], "./skills/")
+
+    @unittest.skipUnless(shutil.which("agy"), "agy CLI not installed")
+    def test_agy_loads_every_skill(self):
+        result = subprocess.run(
+            ["agy", "plugin", "validate", ".", "--strict", "--json"],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["manifest"], ".antigravity-plugin/plugin.json")
+        self.assertEqual(report["components"]["skills"], len(skill_dirs()), result.stdout)
 
     def test_both_marketplaces_offer_the_plugin(self):
         for path in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):

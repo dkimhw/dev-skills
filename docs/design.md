@@ -2,7 +2,7 @@
 
 Status: agreed 2026-12-22. Steps 1 to 3 are built; step 4 is not. Terms are defined in [CONTEXT.md](../CONTEXT.md).
 
-A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code or Codex can drive, and each can call the other as a reviewer.
+A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code, Codex and Antigravity CLI can load the skills. Claude Code and Codex can also run unattended builds.
 
 ## Flow
 
@@ -133,7 +133,7 @@ It is a dispatcher. It runs `ralph` in its own process, with a few parts replace
 
 ## Implementation choices
 
-- One `skills/` folder with a manifest each for Claude Code and Codex.
+- One `skills/` folder with a manifest each for Claude Code, Codex and Antigravity CLI.
 - Scripts in Python 3, standard library only.
 - Each skill stays short; detail goes in files read only when needed.
 

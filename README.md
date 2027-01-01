@@ -1,6 +1,6 @@
 # Dev skills
 
-Software engineering skills that take work from idea to reviewed code. One plugin, `dev`, works in both Claude Code and Codex.
+Software engineering skills that take work from idea to reviewed code. One plugin, `dev`, works in Claude Code, Codex and Antigravity CLI.
 
 ## Skills
 
@@ -53,9 +53,18 @@ Run a skill with `$dev:tdd`.
 
 If you also have mattpocock-skills installed, the two overlap: both offer `tdd`, `code-review`, `implement` and others. Use the `dev:` names, or remove the older set.
 
-**Antigravity CLI (cross-review only)**
+**Antigravity CLI (`agy`)**
 
-To run cross-review from Antigravity, copy `skills/cross-review/` into `~/.gemini/antigravity-cli/skills/cross-review/`. Copy both `containment.py` and `guard.py` from `skills/setup/scripts/` into `~/.gemini/antigravity-cli/skills/setup/scripts/`. Follow the [pairing instructions](skills/cross-review/SKILL.md#pairing-antigravity-and-codex) in each clone where you want Neon and Codex to review each other's work.
+From the root of a local clone, run:
+
+```sh
+agy plugin install .
+agy plugin list
+```
+
+Restart `agy` and run `/start` or `/tdd`. Antigravity uses [skill names directly](https://antigravity.google/docs/slash-commands/). If you previously copied `cross-review` and its setup helpers into `~/.gemini/antigravity-cli/skills/`, move those copies outside the skills directory to avoid loading stale instructions.
+
+All 16 skills are included. For Neon and Codex to review each other's work, follow the [pairing instructions](skills/cross-review/SKILL.md#pairing-antigravity-and-codex). Ralph and Factory still need Claude Code or Codex for unattended builds. Use `/worktree` to create a worktree in the standard location.
 
 ## Update
 
@@ -63,6 +72,7 @@ To run cross-review from Antigravity, copy `skills/cross-review/` into `~/.gemin
 |---|---|
 | Claude Code | `claude plugin marketplace update dev-skills && claude plugin update dev@dev-skills` |
 | Codex | `codex plugin marketplace upgrade dev-skills && codex plugin add dev@dev-skills` |
+| Antigravity CLI | Update your local clone and rerun `agy plugin install .` from its root |
 
 Restart the CLI afterwards.
 
@@ -72,6 +82,7 @@ Restart the CLI afterwards.
 |---|---|
 | Claude Code | `claude plugin uninstall dev@dev-skills && claude plugin marketplace remove dev-skills` |
 | Codex | `codex plugin remove dev@dev-skills && codex plugin marketplace remove dev-skills` |
+| Antigravity CLI | `agy plugin uninstall dev` |
 
 ## Develop
 
@@ -81,7 +92,7 @@ Run the tests: `python3 tests/run.py`
 
 Three evals call paid models: `evals/reviews/run.py` measures the reviewers, and `evals/ralph/run.py` and `evals/factory/run.py` run the whole Ralph loop and the factory on synthetic projects.
 
-Bump `version` in both `plugin.json` files when you release, or installed copies will not update.
+Bump `version` in all three `plugin.json` files when you release, or installed copies will not update.
 
 ## Licences
 

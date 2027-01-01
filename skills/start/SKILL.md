@@ -43,7 +43,7 @@ Answer in this form, then stop:
 > Type `<command>`.
 > <One alternative, if it is a close call.>
 
-Write the command as this CLI needs it: `/dev:ideate` in Claude Code, `$dev:ideate` in Codex.
+Write the command as this CLI needs it: `/dev:ideate` in Claude Code, `$dev:ideate` in Codex, `/ideate` in Antigravity CLI.
 
 `setup`, `ideate`, `ralph` and `factory` can only be started by the user, so give them the command to type. For the others, offer to run it.
 
