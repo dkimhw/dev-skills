@@ -132,13 +132,27 @@ class Build(Ralph):
             if opened.is_relative_to(private) or private.is_relative_to(opened):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
+    fixed = None  # the model that the builder's first answer came from. An alias such as `opus` may stand for another one later
+
+    @property
+    def model(self):
+        return self.fixed or super().model
+
+    def ask_builder(self, *args, **more):
+        answer = super().ask_builder(*args, **more)
+        if answer is not None and not self.fixed:
+            self.fixed = self.state["model"]
+            self.chosen()
+        return answer
+
     @property
     def chosen_model(self):
         """The model its builder is started with, or None for Codex's own default."""
         return self.model or ("opus" if self.builder == "claude" else None)
 
     def chosen(self):
-        """Called when a build is ready to start, and when the other CLI took over. The factory replaces it, to record who builds."""
+        """Called when a build is ready to start, when the other CLI took over, and when the exact model is known. The factory
+        replaces it, to record who builds."""
 
     def choose_builder(self):
         """It is asked again once a build starts. One that took over in the pre-flight stays, if the base still allows it."""
@@ -151,6 +165,7 @@ class Build(Ralph):
             return False
         if not super().fall_back(reason):
             return False
+        self.fixed = None  # it was the other CLI's
         self.chosen()
         return True
 

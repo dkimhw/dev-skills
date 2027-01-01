@@ -180,12 +180,18 @@ class Selection:
         return saved["builder"], saved["model"]
 
     def save(self, builder, model):
-        # Replaced in one step, so that a reader never sees a builder with the model of another.
+        self.edit(lambda *_: (builder, model))
+
+    def edit(self, change):
+        """Save what `change` makes of the builder and model that are saved now, and return it. No other choice comes in between."""
         with self.path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            builder, model = change(*self.read())
+            # Replaced in one step, so that a reader never sees a builder with the model of another.
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"builder": builder, "model": model}))
             tmp.replace(self.path)
+        return builder, model
 
 
 def in_words(builder, model):
@@ -332,15 +338,18 @@ class Factory(Rework):
             return None  # the check of who owns the issue says so
         if branch and git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=self.root, check=False) is None:
             return None  # it was deleted to start over
-        if pin and branch:  # Codex names its default model only once it has run
-            return {**pin, "model": pin["model"] or (used if author == pin["builder"] else None)}
+        if pin and branch:
+            if not pin.get("resolved") and used and author == pin["builder"]:  # what ralph recorded is exact, and an alias is not
+                return {**pin, "model": used, "resolved": True}
+            return pin
         if author and (branch or git("for-each-ref", f"refs/heads/{number}-*", cwd=self.root)):  # started by ralph, or before pins
-            return {"builder": author, "model": used, "effort": None}
+            return {"builder": author, "model": used, "effort": None, "resolved": bool(used)}
         return None
 
     def pin(self):
         ralph = self.builder
         self.state["pinned"] = {"builder": ralph.builder, "model": ralph.chosen_model, "effort": getattr(ralph.args, "effort", None),
+                                "resolved": bool(ralph.fixed),  # whether the model is the exact one, and not an alias or a default
                                 "automatic": self.automatic, "base": ralph.base, "branch": ralph.branch, "work": str(ralph.work)}
         self.save()
 
@@ -348,7 +357,7 @@ class Factory(Rework):
         """Whether the build has commits or unfinished changes, which are its builder's. Yes if git cannot tell."""
         if git("rev-list", "-n1", f"{pin['base']}..refs/heads/{pin['branch']}", cwd=self.root, check=False) != "":
             return True
-        return Path(pin["work"]).is_dir() and git("status", "--porcelain", cwd=pin["work"], check=False) != ""
+        return Path(pin["work"]).is_dir() and git("status", "--porcelain", "--untracked-files=normal", cwd=pin["work"], check=False) != ""
 
     def choice(self):
         """The builder, model and effort for what is about to start, or to go on, on this issue."""
@@ -367,7 +376,8 @@ class Factory(Rework):
         same = builder in (None, pin["builder"])
         if not same or model not in (None, pin["model"]):
             say(f"  Going on with {in_words(pin['builder'], pin['model'])}, which this build started with")
-        return {"builder": pin["builder"], "model": pin["model"], "effort": effort if effort and same else pin["effort"]}
+        return {"builder": pin["builder"], "model": pin["model"], "effort": effort if effort and same else pin["effort"],
+                "resolved": pin.get("resolved", False)}
 
     def note_builder(self):
         """For `status`, in the file whose lock says that this worker is alive."""
@@ -704,15 +714,19 @@ class Factory(Rework):
 
     def start_selection(self):
         """What `watch` was started with becomes the choice, until `builder` changes it. Without that the saved one stands."""
-        builder, model = self.selection.read()
-        if self.args.builder:
-            builder, model = self.args.builder, self.args.model
-        elif self.args.model:
-            model = self.args.model
-        if problem := agy_builder.refused(argparse.Namespace(**{**vars(self.args), "builder": builder, "model": model})):
-            raise Stop(problem)
+        def started_with(builder, model):
+            if self.args.builder:
+                builder, model = self.args.builder, self.args.model
+            elif self.args.model:
+                model = self.args.model
+            if problem := agy_builder.refused(argparse.Namespace(**{**vars(self.args), "builder": builder, "model": model})):
+                raise Stop(problem)
+            return builder, model
+
         if self.args.builder or self.args.model:
-            self.selection.save(builder, model)
+            builder, model = self.selection.edit(started_with)
+        else:
+            builder, model = started_with(*self.selection.read())
         say(f"Builder for new work: {in_words(builder, model)}")
 
     def wait_for_capacity(self, delayed, changed):
@@ -856,8 +870,11 @@ class Factory(Rework):
 
     def ralph(self):
         """Ralph for this issue, with the base branch, its config and a builder settled."""
-        options = {**vars(self.args), **self.choice(), "spec": self.number, "ticket": None}
+        choice = self.choice()
+        resolved = choice.pop("resolved", False)
+        options = {**vars(self.args), **choice, "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
+        self.builder.fixed = choice["model"] if resolved else None
         self.builder.scratch = self.scratch
         if self.remote_timeout:
             self.builder.remote_timeout = self.remote_timeout

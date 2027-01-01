@@ -2856,14 +2856,48 @@ if role in DEFAULTS:""", 1)
         self.assertEqual({c["cli"] for c in self.builds(2)}, {"codex"})
         self.stop_watch(self.watcher)
         status = self.factory("1", command="status")
-        self.assertRegex(status, r"#1 Add sums: stopped .*\n   Builder: claude, model sonnet")
+        self.assertRegex(status, r"#1 Add sums: stopped .*\n   Builder: claude, model claude-sonnet-5")
         self.assertIn("usage limit", status)
         self.start_watch(builder=("--builder", "codex", "--model", "other"))
         (self.fake / "out-claude").unlink()
         self.until(lambda: len(self.github["prs"]) == 2)
-        self.assertEqual({(c["cli"], self.model_of(c)) for role in ("build", "review") for c in self.builds(1, role)}, {("claude", "sonnet")})
+        first, *later = [(c["cli"], self.model_of(c)) for c in self.builds(1)]
+        self.assertEqual((first, set(later)), (("claude", "sonnet"), {("claude", "claude-sonnet-5")}))
         self.assertEqual(sorted(c["cli"] for c in self.calls("cross")), ["claude", "codex"])  # never the builder's own provider
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
+
+    def moved_alias(self):
+        """After a build that Claude did, and a new release of the model that its alias stands for."""
+        (self.fake / "alias-version").write_text("6")
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], ["opus"])
+
+    def kept_its_model(self):
+        self.until(lambda: "pr" in self.github)
+        self.assertGreater(len(self.calls("build")), 1)
+        self.assertEqual({self.model_of(c) for c in self.calls("build")[1:]}, {"claude-opus-5"})
+        self.assertIn("Built by claude-opus-5.", self.github["pr"]["body"])
+
+    def test_a_restarted_build_keeps_the_model_that_its_alias_stood_for(self):
+        self.issues({"1": self.labelled()})
+        self.plan(review=[{"findings": [finding()]}, {}])
+        (self.fake / "out-claude").write_text("review")
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: "retry in 1s" in self.output.read_text())
+        self.stop_watch(self.watcher)
+        self.moved_alias()
+        self.assertIn("Builder: claude, model claude-opus-5", self.factory("1", command="status"))
+        (self.fake / "out-claude").unlink()
+        self.start_watch(builder=())
+        self.kept_its_model()
+        self.assertEqual({self.model_of(c) for c in self.calls("review")}, {"claude-opus-5"})
+
+    def test_a_running_build_keeps_the_model_that_its_alias_stood_for(self):
+        self.issues({"1": self.labelled()})
+        self.plan(review=[{"do": "hang", "seconds": 2, "findings": [finding()]}, {}])
+        self.start_watch(builder=("--builder", "claude"))
+        self.until(lambda: self.calls("review"))
+        self.moved_alias()
+        self.kept_its_model()
 
     def test_an_automatic_builder_out_of_usage_is_not_replaced_once_it_has_built_something(self):
         self.issues({"1": self.labelled()})
@@ -2871,7 +2905,7 @@ if role in DEFAULTS:""", 1)
         self.start_watch(builder=())
         self.until(lambda: "retry in 2s" in self.output.read_text() or "pr" in self.github)
         self.assertNotIn("pr", self.github)
-        self.assertIn("Builder: claude, model opus", self.factory("1", command="status"))
+        self.assertIn("Builder: claude, model claude-opus-5", self.factory("1", command="status"))
         (self.fake / "out-claude").unlink()
         self.until(lambda: "pr" in self.github)
         self.assertEqual({c["cli"] for role in ("build", "review") for c in self.calls(role)}, {"claude"})
@@ -2882,13 +2916,13 @@ if role in DEFAULTS:""", 1)
         self.start_watch(builder=("--builder", "claude", "--model", "sonnet"))
         self.until(lambda: "it needs you" in self.output.read_text())
         self.switch("codex")
-        self.assertRegex(self.factory(command="status"), r"#1 Add sums: stopped .*\n   Builder: claude, model sonnet")
+        self.assertRegex(self.factory(command="status"), r"#1 Add sums: stopped .*\n   Builder: claude, model claude-sonnet-5")
         self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
         self.assertEqual(len(self.calls("build")), 1)
         self.stop_watch(self.watcher)
         self.drop_label("1", HUMAN)
         self.assertIn("Going on with claude", self.factory())  # which asks for codex
-        self.assertEqual([(c["cli"], self.model_of(c)) for c in self.calls("build")], [("claude", "sonnet")] * 2)
+        self.assertEqual([(c["cli"], self.model_of(c)) for c in self.calls("build")], [("claude", "sonnet"), ("claude", "claude-sonnet-5")])
 
     def test_a_running_draft_keeps_its_builder_and_the_approved_build_uses_the_new_one(self):
         self.issues({"1": self.labelled(SPEC)})
@@ -2908,7 +2942,7 @@ if role in DEFAULTS:""", 1)
         self.add_label("1", AGENT_LABEL)
         self.until(lambda: "pr" in self.github)
         self.assertEqual({c["cli"] for c in self.calls("build")}, {"codex"})
-        self.assertEqual({self.model_of(c) for c in self.calls("build")}, {None})
+        self.assertEqual({self.model_of(c) for c in self.calls("build")}, {None, "gpt-x"})  # the default, by name once it is known
         self.never_approves()
 
     def test_a_restart_uses_the_saved_choice_unless_a_builder_is_named(self):
@@ -2979,6 +3013,32 @@ if role in DEFAULTS:""", 1)
         self.assertLessEqual({(c["cli"], self.model_of(c)) for c in calls}, {("claude", "sonnet"), ("codex", None), ("codex", "gpt-y")})
         self.assertIsNone(self.watcher.poll())
         self.never_approves()
+
+    def test_a_switch_while_a_watcher_with_only_a_model_starts_is_not_undone(self):
+        self.issues({})
+        self.switch("claude")
+        script = self.tmp / "watch.py"
+        # Another terminal switches right after the watcher has read the choice. It may have to wait for the watcher.
+        script.write_text(f"""import subprocess, sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import factory
+original = factory.Selection.read
+def read(self):
+    factory.Selection.read = original
+    found = original(self)
+    client = subprocess.Popen([sys.executable, {str(SCRIPT)!r}, "builder", "codex"])
+    try:
+        client.wait(4)
+    except subprocess.TimeoutExpired:
+        pass
+    return found
+factory.Selection.read = read
+factory.main()
+""")
+        self.start_watch(builder=("--model", "sonnet"), script=script)
+        self.until(lambda: "What has started keeps its builder" in self.output.read_text()
+                   and "No open issue" in self.output.read_text())
+        self.assertIn("Builder for new work: codex, its default model", self.factory(command="status"))
 
     def test_switching_neither_reopens_finished_work_nor_outlives_a_withdrawn_approval(self):
         self.issues({"1": self.labelled(), "2": {"title": "Second", "body": "b", "labels": []}})
@@ -3074,6 +3134,19 @@ factory.main()
         self.run_with()
         self.assertEqual(self.builds(1)[-1]["cli"], "claude")
         self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def test_new_files_count_as_work_where_git_is_set_to_hide_them(self):
+        self.issues({"1": self.labelled()})
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.plan(build=[{"do": "crash"}, {"do": "crash"}, {}])  # each leaves a new file, and is then out of usage
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").write_text("probe build")  # an automatic choice would now be codex
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
 
     def test_a_builder_replaced_in_preflight_stays_replaced(self):
         self.issues({"1": self.labelled()})
