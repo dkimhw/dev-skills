@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
+import capacity  # noqa: E402
 import scratch  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
@@ -173,6 +174,7 @@ class Factory(Rework):
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
         self.jobs = Jobs(self.folder)
+        self.waits = capacity.Waits(self.folder)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
         self.held = {}  # pull requests that rework was not allowed to touch, and why
         self.busy = {}  # issues this process stopped on because someone else has them, and why
@@ -480,6 +482,10 @@ class Factory(Rework):
         jobs = self.jobs.show(self.args.issues)
         named = {job["number"] for job in jobs}
         running = {job["number"] for job in jobs if "started" in job}
+        delayed = self.waits.current()
+        for number, (since, reason) in delayed.items():
+            if not self.args.issues or number in {n.lstrip("#0") for n in self.args.issues}:
+                print(f"#{number} waiting: {reason}, waited {int(time.time() - since)}s")
         code = 0
         try:
             numbers = self.candidates()
@@ -490,7 +496,7 @@ class Factory(Rework):
                     print(f"#{number}: {state} (local status only)")
             return 1
         for number in numbers:
-            if number in running or (number in named and self.worker_status(number) != "running"):
+            if number in delayed or number in running or (number in named and self.worker_status(number) != "running"):
                 continue
             try:
                 self.look(number)
@@ -508,12 +514,13 @@ class Factory(Rework):
             private = Path.home() / ".local/state/dev-factory"
             if found := list(private.glob(f"{self.root.name}-*/{number}/scenarios.json")):
                 print(f"   Acceptance scenarios: {found[0]}")
-        if not numbers and not named:
+        if not numbers and not named and not delayed:
             print("No open issue has a label that asks for work")
         return code
 
     def run(self):
-        scratch.check()
+        scratch.check(allow_full=True)
+        capacity.budgets()
         with open(self.folder / "lock", "w") as lock, self.jobs.activity.open("a") as activity:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -538,20 +545,30 @@ class Factory(Rework):
             attempted = set()
             while True:
                 jobs = self.jobs.read()
+                self.waits.clear({j["number"] for j in jobs})
                 pending = [(j["number"], j) for j in jobs if j["id"] not in attempted]
                 result = scheduler.dispatch(pending)
                 if result is None:
                     # A queued request only shadows a run target while it exists.
                     # Submissions and cancellations can race the GitHub checks.
-                    current = self.jobs.read()
-                    if [j["id"] for j in current] != [j["id"] for j in jobs]:
+                    ids = [j["id"] for j in jobs]
+
+                    def queue_changed():
+                        return [j["id"] for j in self.jobs.read()] != ids
+
+                    if queue_changed():
                         continue
-                    queued = {j["number"] for j in current}
+                    if scheduler.delayed:
+                        self.wait_for_capacity(scheduler.delayed, queue_changed)
+                        continue
+                    queued = {j["number"] for j in jobs}
                     number = next((n for n in numbers if n not in queued), None)
                     if number is None:
                         break
+                    code = self.try_work(number, queue_changed)
+                    if code is None:
+                        continue
                     numbers.remove(number)
-                    code = self.work_on(number)
                 else:
                     job, code = result
                     attempted.add(job["id"])
@@ -560,6 +577,19 @@ class Factory(Rework):
                 if code == 1:  # the cause is likely to stop the next one too
                     return 1
             return worst
+
+    def wait_for_capacity(self, delayed, changed):
+        def refresh(reason):
+            self.waits.report(dict.fromkeys(self.waits.waiting, reason))
+            if all(previous == reason for previous in delayed.values()):
+                return
+            with self.jobs.edit() as jobs:
+                for job in jobs:
+                    if job["id"] in delayed:
+                        job["reason"] = delayed[job["id"]] = reason
+        reason = next(iter(delayed.values()))
+        refresh(reason)
+        capacity.pause(reason, changed, refresh)
 
     def run_job(self, job, folder=None):
         # A fresh Factory keeps a one-shot run's defaults intact for the next issue.
@@ -575,11 +605,31 @@ class Factory(Rework):
         self.jobs.update(job, "awaiting retry", done=finished)
         return code
 
+    def try_work(self, number, changed, upkeep=None):
+        """Handle holds and handovers even under pressure. Release claims before waiting."""
+        reason = capacity.shortage()
+        if not reason:
+            try:
+                return self.work_on(number, upkeep)
+            except scratch.Full:
+                reason = scratch.Full.reason
+
+        self.blocked = False
+        with Claims(self.root, self.args.base) as self.claims:
+            code = self.process(number, upkeep, check_only=True)
+        if code is None:
+            self.waits.defer(number, reason, changed)
+        else:
+            self.waits.report({})
+        return code
+
     def work_on(self, number, upkeep=None, folder=None):
         marker = self.folder / f"{number}.running"
         resumed, self.blocked = marker.exists(), False
         with scratch.job_folder(folder) as self.scratch, marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
             fcntl.flock(file, fcntl.LOCK_EX)
+            if self.args.command != "watch":
+                self.waits.report({})
             code = self.process(number, upkeep)
             # Unfinished work that someone else has for now keeps its place at the front of the daily queue.
             building = self.state.get("building")
@@ -588,8 +638,8 @@ class Factory(Rework):
                 marker.unlink()
             return code
 
-    def process(self, number, upkeep=None):
-        """Returns 0, 2 if it now needs a person, or 1 if something outside the issue stopped it."""
+    def process(self, number, upkeep=None, *, check_only=False):
+        """Return the issue exit code, or None if ready but waiting for capacity."""
         try:
             try:
                 self.look(number)
@@ -603,11 +653,15 @@ class Factory(Rework):
                     self.held[request["url"]] = why
                     say(f"  Not touched: {why}")
                     return 0
+                if check_only:
+                    return None
                 self.step = "rework"
                 say(f"  Rework: {len(found)} comment(s) on {request['url']}" if found else f"  Merge the base into {request['url']}")
                 code = self.rework(request, found) if found else self.merge(request)
             else:
                 step, why = self.next_step(self.claims)
+                if check_only and step != "wait":
+                    return None
                 self.step = step
                 say(f"  {step.capitalize()}: {why}")
                 code = {"wait": lambda: 0, "deliver": lambda: self.deliver() or 2, "draft": self.draft, "relabel": self.relabel,
@@ -1033,24 +1087,72 @@ class Watch:
             return
         self.seen = {j["id"] for j in jobs}
         queued = {j["number"] for j in jobs}
+        factory.waits.clear(queued)
         self.dispatch([(j["number"], j) for j in jobs if "started" not in j])
         numbers = factory.candidates()
         if not factory.args.issues:
             # Only a complete poll can tell which issues left the queue.
+            factory.waits.clear(factory.waits.waiting.keys() - set(numbers))
             active = {n for n, _ in self.running}
             for number in set(factory.marked()) - set(numbers) - active - queued:
                 (factory.folder / f"{number}.running").unlink(missing_ok=True)
                 self.retries.pop(number, None)
         if not numbers and not jobs:
             say("No open issue has a label that asks for work")
-        self.dispatch([(n, None) for n in numbers if n not in queued])
+        self.dispatch([(n, None) for n in numbers if n not in queued], next(iter(self.delayed.values()), ""))
+        factory.waits.report(self.delayed)
 
-    def delay(self, number, job, reason):
+    def delay(self, number, job, reason, *, pressure=False):
+        key = job["id"] if job else number
+        if pressure:
+            self.delayed[key] = reason
+        else:
+            self.delayed.pop(key, None)
+        if job:
+            if job["reason"] != reason or reason == scratch.Full.reason:
+                self.factory.jobs.update(job, reason)
+        elif pressure:
+            self.factory.waits.record(number, reason)
+        else:
+            self.factory.waits.clear({number})
         say(f"#{number} waiting: {reason}")
-        if job and job["reason"] != reason:
-            self.factory.jobs.update(job, reason)
 
-    def dispatch(self, requests):
+    @staticmethod
+    def parent_of(issue):
+        return str(issue["parent"]["number"]) if issue["parent"] else None
+
+    def eligible(self, number, job, active_parent=None):
+        factory = self.factory
+        try:
+            factory.look(number)
+            parent = self.parent_of(factory.issue)
+            if number == active_parent or (parent and parent == active_parent) or any(
+                    number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
+                self.delay(number, job, "work on the same spec is running")
+                return False
+            step, why = factory.next_step()
+            if step != "wait":
+                return True
+            if job and factory.complete:
+                factory.jobs.update(job, done=True)
+                say(f"#{number} skipped: {why}")
+            else:
+                self.delay(number, job, why)
+        except (Missing, Withdrawn) as error:
+            self.delay(number, job, str(error))
+        except TROUBLE as error:
+            if isinstance(error, TrackerError) and factory.issue is not None and not outage(error):
+                # Let work_on recheck a permanent problem and use the usual handover policy.
+                return True
+            if job:
+                self.delay(number, job, str(error))
+            if factory.args.command == "run":
+                raise
+            self.back_off(number, f"#{number} stopped: {error}")
+        return False
+
+    def dispatch(self, requests, shortage=""):
+        self.delayed = {}
         factory = self.factory
         for number, job in requests:
             if len(self.running) == getattr(factory.args, "workers", 1):
@@ -1066,42 +1168,51 @@ class Watch:
                 if job:
                     self.delay(number, job, "retry backoff")
                 continue
-            try:
-                factory.look(number)
-                parent = str(factory.issue["parent"]["number"]) if factory.issue["parent"] else None
-                if any(number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
-                    self.delay(number, job, "work on the same spec is running")
-                    continue
-                step, why = factory.next_step()
-                if step == "wait":
-                    if job and factory.complete:
-                        factory.jobs.update(job, done=True)
-                        say(f"#{number} skipped: {why}")
-                        continue
-                    self.delay(number, job, why)
-                    continue
-            except (Missing, Withdrawn) as error:
-                self.delay(number, job, str(error))
+            if not self.eligible(number, job):
                 continue
-            except TROUBLE as error:
-                if not isinstance(error, TrackerError) or factory.issue is None or outage(error):
-                    if job:
-                        self.delay(number, job, str(error))
-                    if factory.args.command == "run":
-                        return job, 1
-                    self.back_off(number, f"#{number} stopped: {error}")
-                    continue
-                # A permanent problem with this issue (including Untrusted).
-                # Let work_on recheck it and use the usual handover policy.
             git("fetch", "--quiet", "origin", cwd=factory.root, timeout=REMOTE_TIMEOUT)
+            try:
+                # Every job needs the same budget. Once one cannot fit, retry
+                # from the front next poll so a later job cannot jump the queue.
+                shortage = shortage or capacity.shortage(len(self.running))
+                if not shortage:
+                    # Either issue may have changed during the fetch. Protect
+                    # the original reservation as well as the current parent.
+                    current = None
+                    if self.running:  # at most one other worker
+                        active, _ = next(iter(self.running))
+                        current = self.parent_of(Approved(factory.root, active).fetch(active))
+                    if not self.eligible(number, job, current):
+                        continue
+                    # GitHub lookups can outlast the free space we measured.
+                    shortage = capacity.shortage(len(self.running))
+            except scratch.Invalid as error:
+                if factory.args.command == "run":
+                    raise
+                self.cannot_start(number, job, error)
+                continue
+            if shortage:
+                self.delay(number, job, shortage, pressure=True)
+                continue
             if not job and any(j["number"] == number for j in factory.jobs.read()):
                 continue  # a named request arrived during the GitHub poll
             if job and not factory.jobs.update(job, start=True):
                 continue
-            if factory.args.command == "run":
-                # Reconsider older waiting requests after every completed issue.
-                return job, factory.run_job(job)
-            self.start(number, parent, job)
+            try:
+                if factory.args.command == "run":
+                    # Reconsider older waiting requests after every completed issue.
+                    factory.waits.report({})
+                    return job, factory.run_job(job)
+                self.start(number, self.parent_of(factory.issue), job)
+            except scratch.Full:
+                # Free bytes alone do not guarantee that mkdir can allocate an inode.
+                shortage = scratch.Full.reason
+                self.delay(number, job, shortage, pressure=True)
+
+    def cannot_start(self, number, job, error):
+        if job:
+            self.factory.jobs.update(job, str(error))
+        self.back_off(number, f"#{number} stopped: {error}")
 
     def start(self, number, parent, job):
         # Defer shutdown until the child and its folder are registered for cleanup.
@@ -1110,10 +1221,11 @@ class Watch:
         try:
             try:
                 folder = scratch.new_folder()  # made and removed here, so that it goes even if the worker is killed
+            except scratch.Full:
+                raise
             except Stop as error:
-                if job:
-                    self.factory.jobs.update(job, str(error))
-                return self.back_off(number, f"#{number} stopped: {error}")
+                return self.cannot_start(number, job, error)
+            self.factory.waits.clear({number})
             worker = multiprocessing.get_context("fork").Process(target=work, args=(self.factory, number, job, folder))
             worker.start()
             self.running[number, parent] = worker, folder

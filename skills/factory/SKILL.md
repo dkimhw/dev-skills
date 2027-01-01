@@ -57,6 +57,19 @@ Each job gets a private `factory-job-*` directory. Each sandboxed check sees its
 
 Factory removes the job directory on success, failure and cancellation. The watcher also cleans up after a killed worker. If cleanup fails, a warning names the directory. A power loss or forced shutdown can leave files without a warning. Before deleting leftovers, verify that no running job uses them.
 
+## When a worker can start
+
+Before each start, Factory checks free space on the filesystem containing `DEV_FACTORY_SCRATCH` (or Python’s default temporary directory) and Linux `MemAvailable` from `/proc/meminfo`. Swap does not count. Set these positive whole numbers of MiB in the scheduler’s environment. Run `daily on` again after changing them.
+
+| Per worker | Default | Setting |
+|---|---:|---|
+| Scratch space | 1536 MiB | `DEV_FACTORY_SCRATCH_MIB` |
+| Available memory | 1024 MiB | `DEV_FACTORY_MEMORY_MIB` |
+
+Choose enough for a temporary checkout, tests and their output. These are estimates for deciding when to start. They do not limit what a worker can use. Factory keeps a full allowance for each active worker until it finishes, even during review or CI and even if some of its use already shows in the readings. With one worker active, the defaults require 3072 MiB of free scratch space and 2048 MiB of available memory to start another.
+
+If either reading is too low or unavailable, active jobs continue. Factory also waits if the scratch filesystem runs out of space to create a job directory, even when it reports enough free bytes. `status` shows the last reading, the required amount and elapsed wait. `watch` checks again on its next poll or when a worker finishes. During a delay, `run` and `daily run` check locally every two seconds and revisit the queue at least once a minute. Scheduled stop times still apply. Recovery goes through the usual approval, hold and ownership checks.
+
 ## Queue a job or retry
 
 From another terminal in any linked worktree, submit a unique name and one issue number. Use the same command to retry an issue once you have resolved the cause of the stop.

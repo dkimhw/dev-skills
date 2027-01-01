@@ -507,6 +507,8 @@ def _fake_systemctl(call):
 class Factory(test_ralph.Ralph):
     def setUp(self):
         super().setUp()
+        # Fake workers in unrelated tests must fit even on small CI machines.
+        self.env.update(DEV_FACTORY_SCRATCH_MIB="1", DEV_FACTORY_MEMORY_MIB="1")
         self.plan()
 
     def install_fakes(self):
@@ -3357,10 +3359,13 @@ os.fork = fork
             self.assertNotIn(location, report)
 
     def test_the_scheduled_run_gets_the_folder_and_a_bad_one_is_refused(self):
+        self.env.update(DEV_FACTORY_SCRATCH_MIB="96", DEV_FACTORY_MEMORY_MIB="768")
         self.scheduler()
         self.switch("on")
         [service] = self.units("service")
         self.assertIn(f'Environment="DEV_FACTORY_SCRATCH={self.scratch}"\n', service.read_text())
+        self.assertIn('Environment="DEV_FACTORY_SCRATCH_MIB=96"', service.read_text())
+        self.assertIn('Environment="DEV_FACTORY_MEMORY_MIB=768"', service.read_text())
         self.switch("off")
         self.env["DEV_FACTORY_SCRATCH"] = "disk"
         self.assertIn("absolute", self.switch("on", code=1))
@@ -3432,3 +3437,498 @@ atexit.register(note)
         self.assertEqual((self.fake / "after").read_text().splitlines(), [f"None {default}", f"{usual} {usual}"])
         self.assertEqual(len({self.job_of(call) for call in self.calls("draft")}), len(self.calls("draft")))
         self.only_unrelated_is_left()
+
+
+class Capacity(Factory):
+    start_watch, stop_watch, until = Watch.start_watch, Watch.stop_watch, Watch.until
+
+    def setUp(self):
+        super().setUp()
+        del self.env["DEV_FACTORY_SCRATCH_MIB"], self.env["DEV_FACTORY_MEMORY_MIB"]
+        self.disk = self.tmp / "scratch"
+        self.disk.mkdir()
+        self.env.update(DEV_FACTORY_SCRATCH=str(self.disk), PYTHONPATH=str(self.tools))
+        # Supply changing OS readings only to the Factory CLI. A check of the
+        # wrong filesystem would see the real free space instead.
+        (self.tools / "sitecustomize.py").write_text(r"""
+import os, shutil, sys
+from pathlib import Path
+if sys.argv[0].endswith("factory.py"):
+    readings = Path(__file__).parent.parent / "available"
+    usage, read = shutil.disk_usage, Path.read_text
+    def disk(path):
+        actual = usage(path)
+        if Path(path) == readings.parent / "scratch":
+            return actual._replace(free=int(read(readings).split()[0]) * 1024**2)
+        return actual
+    def memory(path, *args, **kwargs):
+        if str(path) == "/proc/meminfo":
+            return "MemAvailable: %d kB\n" % (int(read(readings).split()[1]) * 1024)
+        return read(path, *args, **kwargs)
+    shutil.disk_usage, Path.read_text = disk, memory
+""")
+
+    def available(self, disk, memory):
+        stage = self.tmp / "new"
+        stage.write_text(f"{disk} {memory}")
+        stage.replace(self.tmp / "available")
+
+    def test_waits_for_both_resources_on_the_selected_disk(self):
+        self.issues({"1": self.labelled(SPEC), "9": self.labelled(HUMAN)})
+        self.available(80, 512)
+        self.factory("retry", "1", command="queue")
+        self.start_watch("9")
+        self.until(lambda: "80 MiB" in self.factory(command="status") or self.calls("draft"))
+        status = self.factory(command="status")
+        self.assertIn("retry #1 waiting, position 1", status)
+        self.assertIn("scratch 80 MiB available, 1536 MiB required", status)
+        self.assertIn("memory 512 MiB available, 1024 MiB required", status)
+        self.available(1536, 511)
+        self.until(lambda: "memory 511 MiB" in self.output.read_text())
+        self.available(79, 1024)
+        self.until(lambda: "scratch 79 MiB" in self.output.read_text())
+        self.until(lambda: re.search(r"waited [1-9]\d*s", self.factory(command="status")))
+        self.assertFalse(self.calls("draft"))
+        self.available(1536, 1024)
+        self.until(lambda: APPROVAL in self.github["issues"]["1"]["labels"])
+        self.until(lambda: "retry #1" not in self.factory(command="status"))
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_accounts_for_both_workers(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(3071, 2047)
+        clients = []
+        for number in ("1", "2"):
+            client = subprocess.Popen([sys.executable, str(SCRIPT), "queue", "try" + number, number],
+                                      cwd=self.repo, env=self.env, stdout=subprocess.PIPE)
+            self.addCleanup(client.kill)
+            clients.append(client)
+        for client in clients:
+            self.assertEqual(client.wait(30), 0)
+            client.stdout.close()
+        self.start_watch("--workers", "2")
+        self.until(lambda: self.calls("draft") and ("3072 MiB" in self.factory(command="status") or len(self.calls("draft")) > 1))
+        status = self.factory(command="status")
+        self.assertIn("scratch 3071 MiB available, 3072 MiB required", status)
+        self.assertIn("memory 2047 MiB available, 2048 MiB required", status)
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.available(3072, 2048)
+        self.until(lambda: any(APPROVAL in issue["labels"] for issue in self.github["issues"].values()))
+        self.assertIn("running", self.factory(command="status"))
+        self.assertEqual(len(self.calls("draft")), 2)
+
+    def start_pass(self, *args):
+        self.output = self.tmp / "pass.log"
+        with self.output.open("w") as log:
+            self.watcher = subprocess.Popen([sys.executable, str(SCRIPT), *args, "--builder", "codex"],
+                                            cwd=self.repo, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop_watch, self.watcher)
+
+    def test_run_rechecks_the_queue_after_pressure(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(), "3": self.labelled(SPEC)})
+        self.available(30, 0)
+        for number in ("1", "2", "3"):
+            self.factory("job" + number, number, command="queue")
+        self.start_pass("run", "3")
+        self.until(lambda: "#3 waiting: scratch" in self.output.read_text())
+        time.sleep(1)
+        self.assertIsNone(self.watcher.poll())
+        self.factory("job1", command="cancel")
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.drop_label("2", AGENT_LABEL)
+        self.available(3000, 3000)
+        self.assertEqual(self.watcher.wait(45), 2, self.output.read_text())
+        status = self.factory(command="status")
+        self.assertNotIn("job1", status)
+        self.assertIn("job2 #2 waiting, position 1, it has no label", status)
+        self.assertNotIn("job3", status)
+        self.assertIn(APPROVAL, self.github["issues"]["3"]["labels"])
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertFalse(self.calls("preflight"))
+
+    def test_status_shows_pressure_for_watched_labels(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(600, 2048)
+        self.start_watch()
+        self.until(lambda: "scratch 600 MiB" in self.factory(command="status"))
+        self.assertRegex(self.factory(command="status"),
+                         r"#1 .*waiting.*scratch 600 MiB available, 1536 MiB required, waited \d+s")
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", HUMAN)
+        self.available(2048, 2048)
+        self.until(lambda: "it needs you" in self.factory(command="status"))
+        status = self.factory(command="status")
+        self.assertNotIn("scratch", status)
+        self.assertIn("it needs you", status)
+        self.assertFalse(self.calls("draft"))
+
+    def test_explicit_run_uses_the_configured_budgets(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.env.update(DEV_FACTORY_SCRATCH_MIB="96", DEV_FACTORY_MEMORY_MIB="768")
+        self.available(95, 767)
+        self.start_pass("run", "1")
+        self.until(lambda: "waiting" in self.output.read_text() or self.calls("draft"))
+        status = self.factory(command="status")
+        self.assertIn("scratch 95 MiB available, 96 MiB required", status)
+        self.assertIn("memory 767 MiB available, 768 MiB required", status)
+        self.assertFalse(self.calls("draft"))
+        self.available(96, 768)
+        self.assertEqual(self.watcher.wait(30), 2, self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+        self.assertNotIn("scratch", self.factory(command="status"))
+
+    def test_daily_rechecks_before_work(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(8000, 100)
+        self.start_pass("daily", "run")
+        self.until(lambda: "#1 waiting" in self.output.read_text() or self.calls("draft"))
+        self.assertIn("memory 100 MiB available", self.factory(command="status"))
+        self.assertFalse(self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", HUMAN)
+        self.available(8000, 4096)
+        self.assertEqual(self.watcher.wait(45), 0, self.output.read_text())
+        self.assertFalse(self.calls("draft"))
+
+    def test_rejects_invalid_budgets_before_polling(self):
+        self.issues({})
+        for value in ("0", "many", "-1"):
+            self.env["DEV_FACTORY_MEMORY_MIB"] = value
+            self.assertIn("DEV_FACTORY_MEMORY_MIB", self.factory(code=1))
+
+    def test_full_scratch_at_startup(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(0, 2048)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    import errno
+    mkdir = os.mkdir
+    def allocate(path, *args, **kwargs):
+        if Path(path).name.startswith("factory-job-") and read(readings).startswith("0 "):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return mkdir(path, *args, **kwargs)
+    os.mkdir = allocate
+""")
+        self.start_watch("1")
+        self.until(lambda: "scratch 0 MiB" in self.output.read_text())
+        self.available(2048, 2048)
+        self.until(lambda: APPROVAL in self.github["issues"]["1"]["labels"])
+
+    def test_waits_on_unknown_memory_and_rechecks_ownership(self):
+        self.issues({"1": self.labelled(SPEC), "9": self.labelled(HUMAN)})
+        self.available(6000, "missing")
+        self.factory("retry", "1", command="queue")
+        self.start_watch("9")
+        self.until(lambda: "memory unavailable" in self.output.read_text())
+        token = self.claim("claim", "1")
+        self.addCleanup(self.claim, "release", "1", token)
+        self.available(6000, 2048)
+        self.until(lambda: "claim" in self.factory(command="status"), timeout=12)
+        self.assertFalse(self.calls("draft"))
+
+    def test_daily_refreshes_room_after_a_waiting_issue(self):
+        self.config(commit=True, daily={"review_cap": 1})
+        self.issues({"1": self.labelled(created="2025-01", blockers=[9]),
+                     "2": self.labelled(created="2025-02"), "9": {"title": "Blocked"}})
+        self.available(6000, 0)
+        self.start_pass("daily", "run")
+        self.until(lambda: "waiting: memory" in self.output.read_text())
+        self.assertIn("#2 waiting", self.output.read_text())
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.change("2", lambda _, db: db.update(prs=[{"number": 5, "head": "old", "isDraft": False,
+                                                          "url": "https://github.com/me/r/pull/5",
+                                                          "body": "<!-- dev-factory:pr -->"}]))
+        self.available(6000, 2048)
+        self.assertEqual(self.watcher.wait(45), 0, self.output.read_text())
+        self.assertIn("review cap is full", self.output.read_text())
+        self.assertFalse(self.calls("preflight"))
+
+    def test_pass_updates_readings_without_restarting_the_wait(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.factory("job", "1", command="queue")
+        self.start_pass("run", "1")
+        self.until(lambda: "scratch 30 MiB" in self.output.read_text())
+        self.available(2048, 42)
+        self.until(lambda: "memory 42 MiB" in self.factory(command="status"), timeout=6)
+        self.assertRegex(self.factory(command="status"), r"waited [1-9]\d*s")
+        self.assertFalse(self.calls("draft"))
+
+    def test_recovery_mid_poll_respects_submission_order(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(30, 4096)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    def recover(path):
+        result = disk(path)
+        readings.write_text("6000 4096")
+        return result
+    shutil.disk_usage = recover
+""")
+        self.factory("first", "1", "--builder", "claude", command="queue")
+        self.factory("later", "1", "--builder", "codex", command="queue")
+        self.start_watch("1")
+        self.until(lambda: self.calls("draft"))
+        self.assertEqual(self.calls("draft")[0]["cli"], "claude")
+
+    def test_invalid_daily_budget_is_reported(self):
+        self.issues({})
+        self.env["DEV_FACTORY_MEMORY_MIB"] = "-1"
+        Daily.daily(self, code=1)
+        self.assertIn("**Failed:** DEV_FACTORY_MEMORY_MIB", Daily.report(self)[1][0])
+
+    def test_explicit_run_skips_held_and_missing_issues_even_under_pressure(self):
+        self.issues({"1": self.labelled(HUMAN), "2": {"title": "Withdrawn", "labels": []}})
+        self.available(0, 0)
+        self.start_pass("run", "1", "2", "3")
+        self.assertEqual(self.watcher.wait(15), 2, self.output.read_text())
+        self.assertIn("it needs you", self.output.read_text())
+        self.assertIn("no label", self.output.read_text())
+        self.assertIn("skipped", self.output.read_text())
+        self.assertFalse(self.calls("preflight"))
+
+    def test_untrusted_edit_does_not_abort_a_delayed_pass(self):
+        self.issues({"1": self.labelled(edits=[["2026-01-02", "stranger"]]), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.start_pass("run", "1", "2")
+        self.until(lambda: "#2 waiting: scratch" in self.output.read_text(), timeout=12)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.available(2048, 2048)
+        self.assertEqual(self.watcher.wait(30), 2, self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_rechecks_active_worker_parent_on_recovery(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC, parent=9), "9": {"title": "Spec"}})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(2048, 2048)
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: "#2 waiting: scratch" in self.output.read_text() and self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.change("1", lambda issue, _: issue.update(parent=9))
+        self.available(4096, 4096)
+        self.until(lambda: "same spec" in self.output.read_text() or len(self.calls("draft")) > 1, timeout=12)
+        self.assertIn("same spec", self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_started_worker_clears_its_wait_before_next_fetch(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}])
+        self.available(30, 2048)
+        # Both issues wait during the first poll. Let only the first fetch
+        # of the next poll succeed, regardless of how quickly watch polls.
+        self.on_fetch(f"""
+        if [ "$count" -gt 3 ]; then echo offline >&2; exit 1; fi
+        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done
+        """, first=3)
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: "#2 waiting: scratch" in self.factory(command="status"))
+        self.available(4096, 4096)
+        (self.tmp / "resume").touch()
+        self.until(lambda: self.calls("draft") and "offline" in self.output.read_text(), timeout=12)
+        self.assertIn("#1 Add sums: running", self.factory("1", command="status"))
+
+    def test_named_request_replaces_the_unnamed_wait(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.start_pass("run", "1")
+        self.until(lambda: "#1 waiting: scratch" in self.factory(command="status"))
+        self.factory("retry", "1", command="queue")
+        self.available(2048, 20)
+        self.until(lambda: "retry #1 waiting, position 1, memory" in self.factory(command="status"), timeout=12)
+        self.assertNotIn("scratch", self.factory(command="status"))
+
+    def on_fetch(self, action, *, first=2):
+        git = self.tools / "git"
+        git.write_text(f"""#!/bin/sh
+if echo " $* " | grep -q " fetch "; then
+    echo fetch >> "{self.tmp}/fetches"
+    count=$(wc -l < "{self.tmp}/fetches")
+    if [ "$count" -ge {first} ]; then
+        {action}
+    fi
+fi
+exec "{shutil.which("git")}" "$@"
+""")
+        git.chmod(0o755)
+
+    def test_capacity_drops_during_active_parent_lookup(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(4096, 4096)
+        self.on_fetch(f'touch "{self.fake}/second"')
+        (self.tools / "gh").write_text(GH.replace('issues = db["issues"]', '''
+issues = db["issues"]
+if (fake / "second").exists() and "number=1" in args:
+    (fake.parent / "available").write_text("16 32")
+'''))
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: self.calls("draft") and ("#2 waiting: scratch 16 MiB" in self.output.read_text()
+                                                    or len(self.calls("draft")) > 1))
+        self.assertIn("#2 waiting: scratch 16 MiB", self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_waiting_issue_moves_under_active_spec_during_fetch(self):
+        self.issues({"1": self.labelled(SPEC, parent=9), "2": self.labelled(SPEC), "9": {"title": "Spec"}})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(4096, 4096)
+        self.on_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: (self.tmp / "second").exists() and self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.change("2", lambda issue, _: issue.update(parent=9))
+        (self.tmp / "resume").touch()
+        self.until(lambda: "same spec" in self.output.read_text() or len(self.calls("draft")) > 1)
+        self.assertIn("same spec", self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_status_keeps_a_new_wait_when_the_next_fetch_fails(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_fetch("echo offline >&2; exit 1")
+        self.start_watch("1", "2", "--interval", "120")
+        self.until(lambda: "offline" in self.output.read_text())
+        self.assertIn("#1 waiting: scratch 30 MiB", self.factory("1", command="status"))
+
+    def full_directory(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(8192, 8192)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    import errno
+    mkdir = os.mkdir
+    def allocate(path, *args, **kwargs):
+        if Path(path).name.startswith("factory-job-") and not (readings.parent / "resume").exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return mkdir(path, *args, **kwargs)
+    os.mkdir = allocate
+""")
+
+    def directory_space(self, *args, queued=False):
+        self.full_directory()
+        if queued:
+            self.factory("retry", "1", command="queue")
+        self.start_pass(*args)
+        self.until(lambda: "0 job directories available" in self.factory(command="status"), timeout=12)
+        self.assertFalse(self.calls("draft"))
+        (self.tmp / "resume").touch()
+        self.assertEqual(self.watcher.wait(45), 2, self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_watch_can_cancel_after_repeated_directory_failures(self):
+        self.full_directory()
+        self.factory("retry", "1", command="queue")
+        self.start_watch("9", scale="0.5")
+        self.until(lambda: self.output.read_text().count("0 job directories available") >= 2, timeout=12)
+        self.factory("retry", command="cancel")
+        self.assertNotIn("retry #1", self.factory("1", command="status"))
+        self.assertFalse(self.calls("draft"))
+
+    def test_run_waits_for_directory_space(self):
+        self.directory_space("run", "1")
+
+    def test_queued_run_waits_for_directory_space(self):
+        self.directory_space("run", "1", queued=True)
+
+    def test_daily_waits_for_directory_space(self):
+        self.directory_space("daily", "run")
+
+    def test_status_replaces_pressure_with_hold_before_failed_fetch(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_fetch("echo offline >&2; exit 1")
+        self.start_watch("1", "2")
+        self.until(lambda: "offline" in self.output.read_text())
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", HUMAN)
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.assertIn("it needs you", self.factory("1", command="status"))
+
+    daily, other_work = Daily.daily, Daily.other_work
+
+    def resume_upkeep(self):
+        self.available(30, 2048)
+        self.start_pass("daily", "run")
+        self.until(lambda: "#1 waiting: scratch" in self.output.read_text())
+        self.assertFalse(self.calls("build") or self.calls("triage"))
+        self.available(2048, 2048)
+        self.assertEqual(self.watcher.wait(45), 0, self.output.read_text())
+
+    def test_daily_resumes_a_comment_once(self):
+        self.available(2048, 2048)
+        Daily.commented(self, Daily.words(self, "Why?"))
+        Daily.triaged(self, ("c1", "answer"))
+        self.resume_upkeep()
+        self.assertEqual(len(self.calls("triage")), 1)
+        self.assertEqual(len(Daily.replies(self)), 1)
+
+    def test_daily_resumes_a_conflict_once(self):
+        self.available(2048, 2048)
+        Daily.conflicting(self)
+        self.resume_upkeep()
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "both")
+
+    def test_hold_during_fetch_prevents_worker_start(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}])
+        self.available(4096, 4096)
+        self.on_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: (self.tmp / "second").exists() and self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("2", HUMAN)
+        (self.tmp / "resume").touch()
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.assertIn("#2 waiting: it needs you", self.output.read_text())
+        self.assertNotIn("#2 Add sums", self.output.read_text())
+
+    def test_removed_candidate_clears_wait_before_failed_fetch(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_fetch("echo offline >&2; exit 1")
+        self.start_watch()
+        self.until(lambda: "offline" in self.output.read_text())
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.drop_label("1", SPEC)
+        before = self.output.read_text().count("offline")
+        self.until(lambda: self.output.read_text().count("offline") >= before + 2)
+        self.assertNotIn("#1 waiting", self.factory(command="status"))
+
+    def test_directory_retry_stays_local(self):
+        self.full_directory()
+        self.start_pass("run", "1")
+        self.until(lambda: "0 job directories available" in self.output.read_text())
+        before = self.lines("gh-log")
+        time.sleep(3)
+        self.assertEqual(self.lines("gh-log"), before)
+        (self.tmp / "resume").touch()
+        self.assertEqual(self.watcher.wait(30), 2, self.output.read_text())
+
+    def test_repeated_target_does_not_restore_stale_wait(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(30, 2048)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    import json
+    def hold(path):
+        result = disk(path)
+        github = readings.parent / "fake/github.json"
+        data = json.loads(read(github))
+        data["issues"]["1"]["labels"] = ["ready-for-human"]
+        github.write_text(json.dumps(data))
+        return result
+    shutil.disk_usage = hold
+""")
+        self.start_watch("1", "1", "--interval", "120")
+        self.until(lambda: "it needs you" in self.output.read_text(), timeout=12)
+        self.assertIn("it needs you", self.factory("1", command="status"))

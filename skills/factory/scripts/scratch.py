@@ -1,5 +1,6 @@
 """Where a job's temporary checkouts and test files go, if the operator chose a folder for them."""
 import contextlib
+import errno
 import os
 import signal
 import tempfile
@@ -15,6 +16,10 @@ class Invalid(Stop):
     def __init__(self, chosen, reason):
         super().__init__(f"{NAME}={chosen} cannot be used: {reason}")
         self.report = f"{NAME} cannot be used: {reason}"
+
+
+class Full(Invalid):
+    reason = "scratch 0 job directories available, 1 required (no space left)"
 
 
 def make_folder(chosen):
@@ -45,6 +50,8 @@ def make_folder(chosen):
             refuse("it is inside a Git repository")
         return containment.ScratchDirectory(prefix="factory-job-", dir=root)
     except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise Full(chosen, error.strerror) from error
         refuse(error.strerror)
 
 
@@ -123,7 +130,12 @@ def job_folder(given=None):
                 remove(job)
 
 
-def check():
+def check(*, allow_full=False):
     """Raise if a folder was chosen that no job could use."""
-    with job_folder():
-        pass
+    try:
+        with job_folder():
+            pass
+    except Full:
+        # A scheduler can wait for disk space before the first job.
+        if not allow_full:
+            raise

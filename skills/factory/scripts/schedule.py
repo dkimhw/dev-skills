@@ -10,11 +10,13 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import agenda
+import capacity
 import scratch
 from ralph import Stop, git
 
 # What the CLIs need to be found and to find their logins, and where jobs keep temporary files. Tokens are not copied: the files are readable.
-CARRIED = ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", scratch.NAME)
+CARRIED = ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+           scratch.NAME, capacity.SCRATCH, capacity.MEMORY)
 MOST_NAMED = 14
 
 
@@ -33,6 +35,7 @@ class Schedule:
         if args.dangerously_skip_sandbox:
             raise Stop("a scheduled run is never started without its sandbox")
         scratch.check()
+        capacity.budgets()
         git("fetch", "--quiet", "origin", cwd=self.factory.root, check=False, timeout=self.factory.remote_timeout)
         times = agenda.settings(self.factory.root, self.base())  # refuses a setting that makes no sense
         command = [sys.executable, str(Path(__file__).resolve().parent / "factory.py"), "daily", "run", "--scheduled"]
