@@ -3720,10 +3720,16 @@ if sys.argv[0].endswith("factory.py"):
         self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
         self.plan(draft=[{"do": "hang", "seconds": 120}])
         self.available(30, 2048)
+        # Both issues wait during the first poll. Let only the first fetch
+        # of the next poll succeed, regardless of how quickly watch polls.
+        self.on_fetch(f"""
+        if [ "$count" -gt 3 ]; then echo offline >&2; exit 1; fi
+        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done
+        """, first=3)
         self.start_watch("1", "2", "--workers", "2")
         self.until(lambda: "#2 waiting: scratch" in self.factory(command="status"))
-        self.on_second_fetch("echo offline >&2; exit 1")
         self.available(4096, 4096)
+        (self.tmp / "resume").touch()
         self.until(lambda: self.calls("draft") and "offline" in self.output.read_text(), timeout=12)
         self.assertIn("#1 Add sums: running", self.factory("1", command="status"))
 
@@ -3737,14 +3743,15 @@ if sys.argv[0].endswith("factory.py"):
         self.until(lambda: "retry #1 waiting, position 1, memory" in self.factory(command="status"), timeout=12)
         self.assertNotIn("scratch", self.factory(command="status"))
 
-    def on_second_fetch(self, action):
+    def on_fetch(self, action, *, first=2):
         git = self.tools / "git"
         git.write_text(f"""#!/bin/sh
 if echo " $* " | grep -q " fetch "; then
-    if [ -f "{self.tmp}/fetched" ]; then
+    echo fetch >> "{self.tmp}/fetches"
+    count=$(wc -l < "{self.tmp}/fetches")
+    if [ "$count" -ge {first} ]; then
         {action}
     fi
-    touch "{self.tmp}/fetched"
 fi
 exec "{shutil.which("git")}" "$@"
 """)
@@ -3754,7 +3761,7 @@ exec "{shutil.which("git")}" "$@"
         self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
         self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
         self.available(4096, 4096)
-        self.on_second_fetch(f'touch "{self.fake}/second"')
+        self.on_fetch(f'touch "{self.fake}/second"')
         (self.tools / "gh").write_text(GH.replace('issues = db["issues"]', '''
 issues = db["issues"]
 if (fake / "second").exists() and "number=1" in args:
@@ -3770,7 +3777,7 @@ if (fake / "second").exists() and "number=1" in args:
         self.issues({"1": self.labelled(SPEC, parent=9), "2": self.labelled(SPEC), "9": {"title": "Spec"}})
         self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
         self.available(4096, 4096)
-        self.on_second_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
+        self.on_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
         self.start_watch("1", "2", "--workers", "2")
         self.until(lambda: (self.tmp / "second").exists() and self.calls("draft"))
         with (self.fake / "github.lock").open("a") as lock:
@@ -3784,7 +3791,7 @@ if (fake / "second").exists() and "number=1" in args:
     def test_status_keeps_a_new_wait_when_the_next_fetch_fails(self):
         self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
         self.available(30, 2048)
-        self.on_second_fetch("echo offline >&2; exit 1")
+        self.on_fetch("echo offline >&2; exit 1")
         self.start_watch("1", "2", "--interval", "120")
         self.until(lambda: "offline" in self.output.read_text())
         self.assertIn("#1 waiting: scratch 30 MiB", self.factory("1", command="status"))
@@ -3835,7 +3842,7 @@ if (fake / "second").exists() and "number=1" in args:
     def test_status_replaces_pressure_with_hold_before_failed_fetch(self):
         self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
         self.available(30, 2048)
-        self.on_second_fetch("echo offline >&2; exit 1")
+        self.on_fetch("echo offline >&2; exit 1")
         self.start_watch("1", "2")
         self.until(lambda: "offline" in self.output.read_text())
         with (self.fake / "github.lock").open("a") as lock:
@@ -3868,3 +3875,60 @@ if (fake / "second").exists() and "number=1" in args:
         self.resume_upkeep()
         self.assertEqual(len(self.calls("build")), 1)
         self.assertEqual(self.git("show", "1-add-sums:shared.py", cwd=self.tmp / "origin"), "both")
+
+    def test_hold_during_fetch_prevents_worker_start(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}])
+        self.available(4096, 4096)
+        self.on_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: (self.tmp / "second").exists() and self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("2", HUMAN)
+        (self.tmp / "resume").touch()
+        self.until(lambda: "it needs you" in self.output.read_text())
+        self.assertIn("#2 waiting: it needs you", self.output.read_text())
+        self.assertNotIn("#2 Add sums", self.output.read_text())
+
+    def test_removed_candidate_clears_wait_before_failed_fetch(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_fetch("echo offline >&2; exit 1")
+        self.start_watch()
+        self.until(lambda: "offline" in self.output.read_text())
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.drop_label("1", SPEC)
+        before = self.output.read_text().count("offline")
+        self.until(lambda: self.output.read_text().count("offline") >= before + 2)
+        self.assertNotIn("#1 waiting", self.factory(command="status"))
+
+    def test_directory_retry_stays_local(self):
+        self.full_directory()
+        self.start_pass("run", "1")
+        self.until(lambda: "0 job directories available" in self.output.read_text())
+        before = self.lines("gh-log")
+        time.sleep(3)
+        self.assertEqual(self.lines("gh-log"), before)
+        (self.tmp / "resume").touch()
+        self.assertEqual(self.watcher.wait(30), 2, self.output.read_text())
+
+    def test_repeated_target_does_not_restore_stale_wait(self):
+        self.issues({"1": self.labelled(SPEC)})
+        self.available(30, 2048)
+        with (self.tools / "sitecustomize.py").open("a") as setup:
+            setup.write("""
+    import json
+    def hold(path):
+        result = disk(path)
+        github = readings.parent / "fake/github.json"
+        data = json.loads(read(github))
+        data["issues"]["1"]["labels"] = ["ready-for-human"]
+        github.write_text(json.dumps(data))
+        return result
+    shutil.disk_usage = hold
+""")
+        self.start_watch("1", "1", "--interval", "120")
+        self.until(lambda: "it needs you" in self.output.read_text(), timeout=12)
+        self.assertIn("it needs you", self.factory("1", command="status"))

@@ -61,12 +61,21 @@ def shortage(active=0):
     return ", ".join(reasons)
 
 
-def pause(changed, refresh):
+def pause(initial, changed, refresh):
     """Poll locally between GitHub checks. Always return to dispatch for a fresh decision."""
     end = time.monotonic() + 60
     while time.monotonic() < end:
         time.sleep(2)
-        if changed() or not (reason := shortage()):
+        if changed():
+            break
+        reason = shortage()
+        if not reason and initial == scratch.Full.reason:
+            # Sufficient bytes do not mean the filesystem can allocate an inode.
+            try:
+                scratch.check()
+            except scratch.Full:
+                reason = scratch.Full.reason
+        if not reason:
             break
         refresh(reason)
 
@@ -115,7 +124,7 @@ class Waits:
     def defer(self, number, reason, changed):
         self.report({number: reason})
         say(f"#{number} waiting: {reason}")
-        pause(changed, lambda reading: self.report({number: reading}))
+        pause(reason, changed, lambda reading: self.report({number: reading}))
 
     def current(self):
         try:

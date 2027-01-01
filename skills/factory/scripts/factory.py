@@ -587,8 +587,9 @@ class Factory(Rework):
                 for job in jobs:
                     if job["id"] in delayed:
                         job["reason"] = delayed[job["id"]] = reason
-        refresh(next(iter(delayed.values())))
-        capacity.pause(changed, refresh)
+        reason = next(iter(delayed.values()))
+        refresh(reason)
+        capacity.pause(reason, changed, refresh)
 
     def run_job(self, job, folder=None):
         # A fresh Factory keeps a one-shot run's defaults intact for the next issue.
@@ -1091,6 +1092,7 @@ class Watch:
         numbers = factory.candidates()
         if not factory.args.issues:
             # Only a complete poll can tell which issues left the queue.
+            factory.waits.clear(factory.waits.waiting.keys() - set(numbers))
             active = {n for n, _ in self.running}
             for number in set(factory.marked()) - set(numbers) - active - queued:
                 (factory.folder / f"{number}.running").unlink(missing_ok=True)
@@ -1101,8 +1103,11 @@ class Watch:
         factory.waits.report(self.delayed)
 
     def delay(self, number, job, reason, *, pressure=False):
+        key = job["id"] if job else number
         if pressure:
-            self.delayed[job["id"] if job else number] = reason
+            self.delayed[key] = reason
+        else:
+            self.delayed.pop(key, None)
         if job:
             if job["reason"] != reason or reason == scratch.Full.reason:
                 self.factory.jobs.update(job, reason)
@@ -1112,9 +1117,39 @@ class Watch:
             self.factory.waits.clear({number})
         say(f"#{number} waiting: {reason}")
 
-    def parent_of(self, number):
-        parent = Approved(self.factory.root, number).fetch(number)["parent"]
-        return str(parent["number"]) if parent else None
+    @staticmethod
+    def parent_of(issue):
+        return str(issue["parent"]["number"]) if issue["parent"] else None
+
+    def eligible(self, number, job, active_parent=None):
+        factory = self.factory
+        try:
+            factory.look(number)
+            parent = self.parent_of(factory.issue)
+            if number == active_parent or (parent and parent == active_parent) or any(
+                    number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
+                self.delay(number, job, "work on the same spec is running")
+                return False
+            step, why = factory.next_step()
+            if step != "wait":
+                return True
+            if job and factory.complete:
+                factory.jobs.update(job, done=True)
+                say(f"#{number} skipped: {why}")
+            else:
+                self.delay(number, job, why)
+        except (Missing, Withdrawn) as error:
+            self.delay(number, job, str(error))
+        except TROUBLE as error:
+            if isinstance(error, TrackerError) and factory.issue is not None and not outage(error):
+                # Let work_on recheck a permanent problem and use the usual handover policy.
+                return True
+            if job:
+                self.delay(number, job, str(error))
+            if factory.args.command == "run":
+                raise
+            self.back_off(number, f"#{number} stopped: {error}")
+        return False
 
     def dispatch(self, requests, shortage=""):
         self.delayed = {}
@@ -1133,46 +1168,21 @@ class Watch:
                 if job:
                     self.delay(number, job, "retry backoff")
                 continue
-            try:
-                factory.look(number)
-                parent = str(factory.issue["parent"]["number"]) if factory.issue["parent"] else None
-                if any(number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
-                    self.delay(number, job, "work on the same spec is running")
-                    continue
-                step, why = factory.next_step()
-                if step == "wait":
-                    if job and factory.complete:
-                        factory.jobs.update(job, done=True)
-                        say(f"#{number} skipped: {why}")
-                        continue
-                    self.delay(number, job, why)
-                    continue
-            except (Missing, Withdrawn) as error:
-                self.delay(number, job, str(error))
+            if not self.eligible(number, job):
                 continue
-            except TROUBLE as error:
-                if not isinstance(error, TrackerError) or factory.issue is None or outage(error):
-                    if job:
-                        self.delay(number, job, str(error))
-                    if factory.args.command == "run":
-                        return job, 1
-                    self.back_off(number, f"#{number} stopped: {error}")
-                    continue
-                # A permanent problem with this issue (including Untrusted).
-                # Let work_on recheck it and use the usual handover policy.
             git("fetch", "--quiet", "origin", cwd=factory.root, timeout=REMOTE_TIMEOUT)
             try:
                 # Every job needs the same budget. Once one cannot fit, retry
                 # from the front next poll so a later job cannot jump the queue.
                 shortage = shortage or capacity.shortage(len(self.running))
-                if not shortage and self.running:
-                    # Either issue may have moved during the fetch. Keep the
-                    # original reservation and check both current parents too.
-                    active, original = next(iter(self.running))  # at most two workers
-                    current = self.parent_of(active)
-                    parent = self.parent_of(number)
-                    if number == current or (parent and parent in (active, original, current)):
-                        self.delay(number, job, "work on the same spec is running")
+                if not shortage:
+                    # Either issue may have changed during the fetch. Protect
+                    # the original reservation as well as the current parent.
+                    current = None
+                    if self.running:  # at most one other worker
+                        active, _ = next(iter(self.running))
+                        current = self.parent_of(Approved(factory.root, active).fetch(active))
+                    if not self.eligible(number, job, current):
                         continue
                     # GitHub lookups can outlast the free space we measured.
                     shortage = capacity.shortage(len(self.running))
@@ -1193,7 +1203,7 @@ class Watch:
                     # Reconsider older waiting requests after every completed issue.
                     factory.waits.report({})
                     return job, factory.run_job(job)
-                self.start(number, parent, job)
+                self.start(number, self.parent_of(factory.issue), job)
             except scratch.Full:
                 # Free bytes alone do not guarantee that mkdir can allocate an inode.
                 shortage = scratch.Full.reason
