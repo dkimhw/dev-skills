@@ -10,6 +10,7 @@ import threading
 import time
 
 import agenda
+import capacity
 import scratch
 from approval import AGENT, APPROVAL, MARK, SPEC, Approved, Missing, Untrusted, Withdrawn, login
 from build import PR_MARK
@@ -61,7 +62,8 @@ class Daily:
                           + "".join(f"\n## {name}\n\nCould not be read: the run was killed before it got to this.\n" for name in SECTIONS))
                 try:
                     with self.alarm():
-                        scratch.check()
+                        scratch.check(allow_full=True)
+                        capacity.budgets()
                         outcome, why = self.work()
                 except KeyboardInterrupt:
                     cross_review.stop_all()
@@ -154,7 +156,15 @@ class Daily:
                     return late
                 number, request, comments = found
                 factory.stopped = None
-                if factory.work_on(number, (request, comments)) != 1:
+                code = factory.try_work(number, self.too_late, (request, comments))
+                if code is None:
+                    changed = True
+                    continue
+                if comments:
+                    self.passed.setdefault(request["url"], set()).update(c["id"] for c in comments)
+                else:
+                    self.merged.add(request["url"])  # GitHub can take a while to see a conflict is gone
+                if code != 1:
                     self.last = None
                 else:
                     self.failed.add(request["url"])  # a merge would only meet the same trouble
@@ -168,9 +178,12 @@ class Daily:
                 return "Finished", ""
             if late := self.too_late():
                 return late
-            taken.add(number)
             factory.stopped = factory.step = None
-            code = factory.work_on(number)
+            code = factory.try_work(number, self.too_late)
+            if code is None:
+                changed = True
+                continue
+            taken.add(number)
             changed = factory.step != "wait"
             if code == 1:
                 if outcome := self.ends_run(number):
@@ -247,11 +260,9 @@ class Daily:
         for number, request, comments in self.commented():
             ids = {c["id"] for c in comments}
             if request["url"] not in held and request["url"] not in self.failed and not ids <= self.passed.get(request["url"], set()):
-                self.passed.setdefault(request["url"], set()).update(ids)
                 return number, request, comments
         for number, request in self.conflicting():  # asked again, since a comment pass may have merged one
             if request["url"] not in held and request["url"] not in self.failed | self.merged:
-                self.merged.add(request["url"])  # once: GitHub can take a while to see that a conflict is gone
                 return number, request, []
         return None
 

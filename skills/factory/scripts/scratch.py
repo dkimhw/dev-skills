@@ -1,5 +1,6 @@
 """Where a job's temporary checkouts and test files go, if the operator chose a folder for them."""
 import contextlib
+import errno
 import os
 import signal
 import tempfile
@@ -123,7 +124,12 @@ def job_folder(given=None):
                 remove(job)
 
 
-def check():
+def check(*, allow_full=False):
     """Raise if a folder was chosen that no job could use."""
-    with job_folder():
-        pass
+    try:
+        with job_folder():
+            pass
+    except Invalid as error:
+        # A scheduler can wait for disk space before the first job.
+        if not allow_full or getattr(error.__context__, "errno", None) != errno.ENOSPC:
+            raise
