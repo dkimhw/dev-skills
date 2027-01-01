@@ -31,7 +31,7 @@ AGY_OPUS = "claude-opus-5-5-high"
 MAX_ROUNDS = 3
 BLIND = "COULD NOT READ THE REPOSITORY"
 MAX_DIFF = 400_000  # characters
-TIMEOUT = int(os.environ.get("DEV_REVIEW_TIMEOUT", 900))
+TIMEOUT = float(os.environ.get("DEV_REVIEW_TIMEOUT", 900))
 SEVERITIES = ["blocker", "should-fix", "minor"]
 TEXT = {"type": "string"}
 FINDING = {"severity": {"type": "string", "enum": SEVERITIES}, "location": TEXT, "problem": TEXT,
@@ -205,7 +205,7 @@ def run(command, prompt, cwd):
     try:
         out, err = process.communicate(prompt, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise NotRun(f"no answer after {TIMEOUT} seconds")
+        raise NotRun(f"no answer after {TIMEOUT:g} seconds")
     finally:
         process.stop()
         RUNNING.discard(process)

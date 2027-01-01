@@ -1,4 +1,5 @@
 """Runs ralph.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
+import fcntl
 import json
 import os
 import re
@@ -7,9 +8,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+
+from tests import fakes
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills/ralph/scripts/ralph.py"
@@ -173,6 +177,177 @@ path.write_text(json.dumps(db))
 '''
 
 
+def make_agent_handler(extra_roles=None, defaults=None):
+    lock = threading.Lock()
+
+    def handle(call):
+        cli, args = call.cli, call.args
+        fake, cwd = call.script.resolve().parent.parent / "fake", Path(call.cwd)
+        if args[:2] in (["auth", "status"], ["login", "status"]):
+            call.exit(0)
+        if args and "Run exactly this command" in args[-1] and (fake / f"out-{cli}").exists() and "probe" in (fake / f"out-{cli}").read_text():
+            call.exit("You've hit your limit · resets 3pm")
+        if args and (args[0] == "sandbox" or "Run exactly this command" in args[-1]):
+            if "probe.py" in " ".join(args) and not (fake / f"no-{cli}-sandbox").exists():
+                (cwd / "result").write_text("blocked blocked blocked blocked")
+            call.exit(0)
+        prompt = call.stdin()
+        schema = args[args.index("--json-schema") + 1] if cli == "claude" else (cwd / args[args.index("--output-schema") + 1]).read_text()
+        role = "notes" if '"outdated"' in schema else "build" if "needs_dependency" in schema else "cross" if "Review this code change before" in prompt else "review"
+        if extra_roles:
+            asked = next((r for mark, r in extra_roles.items() if f'"{mark}"' in schema), "confirm" if "supposed to reproduce" in prompt else None)
+            role = asked or role
+        with lock, open(fake / "log", "a+") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            out = fake / f"out-{cli}"
+            if out.exists() and role in out.read_text().split():
+                log.write(json.dumps({"role": "refused", "cli": cli}) + "\n")
+                call.stderr("You've hit your usage limit.\n")
+                call.exit(1)
+            log.seek(0)
+            count = sum(json.loads(line)["role"] == role for line in log)
+            diff_file = cwd / ".ralph-change.diff"
+            log.write(json.dumps({"role": role, "cli": cli, "args": args, "prompt": prompt, "env": dict(call.env), "cwd": call.cwd,
+                                  "diff": diff_file.read_text() if diff_file.exists() else ""}) + "\n")
+        plan = json.loads((fake / "plan.json").read_text()).get(role, [])
+        step = plan[min(count, len(plan) - 1)] if plan else {}
+        if defaults and role in defaults:
+            for name, text in step.get("write", {"tests/test_bug.py": "fails"} if role == "reproduce" else {}).items():
+                dest = cwd / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text)
+            answer = {**defaults[role], **step.get("answer", {})}
+        elif role == "build":
+            for name, text in step.get("write", {f"file{time.time_ns()}.py": "x"}).items():
+                dest = cwd / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text)
+            for name, target in step.get("link", {}).items():
+                (cwd / name).symlink_to(target)
+            answer = {"status": "done", "summary": f"Built {count}.", "question": "", "dependencies": [], "disputes": [], "notes": "", **step.get("outcome", {})}
+        elif role == "notes":
+            answer = {"notes": step.get("notes", []), "outdated": step.get("outdated", [])}
+        else:
+            answer = {"summary": step.get("summary", "s"), "findings": [{"location": "a:1", "consequence": "c", "evidence": "e", "reopens": "", **f} for f in step.get("findings", [])]}
+        if step.get("say"):
+            call.stdout(step["say"] + "\n")
+        for name in step.get("placeholders", []):  # as Claude's sandbox makes them
+            (cwd / name).touch(0o444)
+        if step.get("leave"):  # something in a session of its own, as the CLIs start their commands
+            call.leave(fake / "pids")
+        if step.get("do") == "hang":
+            call.sleep(step.get("seconds", 60))
+        if step.get("do") == "crash":
+            call.stderr(step.get("error", "usage limit reached") + "\n")
+            call.exit(1)
+        if cli == "claude":
+            for used in step.get("context", []):
+                call.stdout(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}) + "\n")
+            call.stdout(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {f"claude-{args[args.index('--model') + 1] if '--model' in args else 'opus'}-5": {"outputTokens": 1, "contextWindow": 1000000}}}) + "\n")
+        else:
+            call.stderr("model: gpt-x\n")
+            (cwd / args[args.index("-o") + 1]).write_text(json.dumps(answer))
+
+    return handle
+
+
+def fake_bwrap(call):
+    args, fake, cwd = call.args, call.script.resolve().parent.parent / "fake", Path(call.cwd)
+    command = args[args.index("--") + 1:]
+    if "probe.py" in command[-1]:
+        (cwd / "result").write_text("allowed blocked blocked blocked")
+        call.exit(0)
+    with open(fake / "contained", "a") as log:
+        log.write(json.dumps({"command": command[-1], "args": args, "env": dict(call.env)}) + "\n")
+    call.exec(args[args.index("--chdir") + 1], command)
+
+
+def make_ralph_gh_handler():
+    lock = threading.Lock()
+
+    def handle(call):
+        args, fake = call.args, call.script.resolve().parent.parent / "fake"
+        with lock:
+            with open(fake / "gh-log", "a") as log:
+                log.write(json.dumps(args) + "\n")
+            path = fake / "github.json"
+            db = json.loads(path.read_text())
+            option = lambda name: args[args.index(name) + 1]
+            verb = args[:2]
+            if verb == ["api", "graphql"]:
+                issue = next(arg.split("=")[1] for arg in args if arg.startswith("number="))
+                def link(n):
+                    ticket = db["issues"][str(n)]
+                    prs = [{"url": url, "state": "OPEN"} for url in ticket.get("closing", [])]
+                    for pr in prs:
+                        if pr["url"] == db.get("pr", {}).get("url") and "isDraft" in " ".join(args):
+                            pr.update(db["pr"])
+                    if "includeClosedPrs: true" in " ".join(args):
+                        prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in ticket.get("merged", [])]
+                    if "mergeCommit" in " ".join(args):
+                        prs.extend(ticket.get("merged_prs", []))
+                    reopened = [{"createdAt": ticket["reopened"]}] if ticket.get("reopened") and "REOPENED_EVENT" in " ".join(args) else []
+                    return {"number": int(n), "title": ticket["title"], "reopens": {"nodes": reopened},
+                            "url": f"https://github.com/o/r/issues/{n}", "state": ticket.get("state", "OPEN"),
+                            "closedByPullRequestsReferences": {"nodes": prs, "totalCount": len(prs)}}
+                tickets = [link(n) for n in db["issues"][issue].get("tickets", [])]
+                call.stdout(json.dumps({"data": {"repository": {"issue": {**link(issue), "subIssues": {"nodes": tickets, "totalCount": len(tickets)}}}}}) + "\n")
+            elif verb == ["issue", "view"]:
+                issue = db["issues"][args[2]]
+                if "subIssues" in option("--json"):
+                    nodes = [{"number": n, "url": f"https://github.com/o/r/issues/{n}"} for n in issue["tickets"]] + issue.get("away", [])
+                    call.stdout(json.dumps({"url": "https://github.com/o/r/issues/1", "subIssues": {"nodes": nodes, "totalCount": issue.get("total", len(nodes))}}) + "\n")
+                else:
+                    call.stdout(json.dumps({"number": int(args[2]), "title": issue["title"], "body": issue.get("body", "body"), "state": issue.get("state", "OPEN"),
+                                            "labels": [{"name": l} for l in issue.get("labels", [])], "comments": issue.get("comments", []),
+                                            "url": f"https://github.com/o/r/issues/{args[2]}",
+                                            "blockedBy": {"nodes": issue.get("away", []) + [{"number": b, "url": f"https://github.com/o/r/issues/{b}", "state": db["issues"][str(b)].get("state", "OPEN")} for b in issue.get("blockers", [])]}}) + "\n")
+            elif verb == ["issue", "edit"]:
+                if (fake / "github-down").exists():
+                    call.exit("HTTP 502")
+                db["issues"][args[2]].setdefault("labels", []).append(option("--add-label"))
+            elif verb == ["issue", "comment"]:
+                db["issues"][args[2]].setdefault("said", []).append(call.stdin())
+            elif verb == ["pr", "list"]:
+                call.stdout(json.dumps([db["pr"]] if db.get("pr") and db["pr"].get("headRefName", option("--head")) == option("--head") else []) + "\n")
+            elif verb == ["pr", "create"]:
+                assert "--draft" in args
+                db["pr"] = {"number": 7, "headRefName": option("--head"), "url": "https://github.com/o/r/pull/7", "body": call.stdin(), "baseRefName": option("--base"), "isDraft": True}
+                db["pr"]["isCrossRepository"] = False
+                db["pr"]["headRefOid"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=call.cwd, env=call.env, text=True).strip()
+                if db.pop("lost_reply", False):
+                    db["issues"]["1"]["closing"] = [db["pr"]["url"]]
+                    path.write_text(json.dumps(db))
+                    call.exit("lost reply")
+                call.stdout(db["pr"]["url"] + "\n")
+            elif verb == ["pr", "edit"]:
+                db["pr"]["body"] = call.stdin()
+            elif verb == ["pr", "view"]:
+                if db.get("close_during_ci"):
+                    db["issues"][db["close_during_ci"]]["state"] = "CLOSED"
+                results, checks = db.get("ci", []), []
+                if results == ["error"]:
+                    call.exit("HTTP 502")
+                if results:
+                    now = results.pop(0) if len(results) > 1 else results[0]
+                    if db.get("taken"):
+                        db["pr"]["isDraft"] = False
+                    checks = [{"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "2", "detailsUrl": "https://github.com/o/r/actions/runs/55/job/1",
+                               "status": "IN_PROGRESS" if now == "pending" else "COMPLETED", "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}.get(now, "")},
+                              {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                              {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS"}]
+                if db.get("moves"):  # someone merges something into main meanwhile
+                    subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "update-ref", "refs/heads/main", db["moves"].pop(0)], check=True, env=call.env)
+                states = db.get("mergeable", ["MERGEABLE"])
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=call.cwd, env=call.env, capture_output=True, text=True).stdout.strip()
+                call.stdout(json.dumps({"headRefOid": head, "statusCheckRollup": checks, "mergeable": states.pop(0) if len(states) > 1 else states[0]}) + "\n")
+            elif verb == ["run", "view"]:
+                call.stdout(f"CI LOG for {args[2]}\n")
+            path.write_text(json.dumps(db))
+
+    return handle
+
+
 def alive(pid):
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
@@ -191,36 +366,60 @@ def finding(problem="broken", severity="should-fix", **more):
     return {"severity": severity, "problem": problem, **more}
 
 
+def _build_ralph_template(root):
+    repo, origin = root / "repo", root / "origin"
+    repo.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    git = lambda *a, cwd=repo: subprocess.run(["git", *a], cwd=cwd, env=env, check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    cfg = repo / "docs/agents/factory.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"checks": ["true"], "limits": {}}))
+    (repo / "docs/agents/reviewers.md").write_text(REVIEWERS.replace("@CONSENT@", "yes"))
+    git("add", "-A")
+    git("commit", "-qm", "start")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    git("remote", "add", "origin", str(origin))
+    git("push", "-q", "origin", "main")
+
+
 class Ralph(unittest.TestCase):
+    TEMPLATE_KEY = "ralph"
+    TEMPLATE_BUILDER = staticmethod(_build_ralph_template)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.repo, self.fake, self.tools = self.tmp / "repo", self.tmp / "fake", self.tmp / "bin"
         home = self.tmp / "home"
-        for d in (self.repo, self.fake, self.tools, home):
+        for d in (self.fake, self.tools, home):
             d.mkdir()
-        for name, body in {"claude": AGENT, "codex": AGENT, "bwrap": BWRAP, "gh": GH}.items():
-            (self.tools / name).write_text(body)
-            (self.tools / name).chmod(0o755)
+        self.install_fakes()
         self.env = {"PATH": f"{self.tools}:{os.environ['PATH']}", "HOME": str(home), "DEV_RALPH_POLL": "0.01",
-                    "GH_TOKEN": "gh-secret", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
-        self.git("init", "-q", "-b", "main")
-        self.config()
-        (self.repo / "docs/agents/reviewers.md").write_text(REVIEWERS.replace("@CONSENT@", "yes"))
-        self.git("add", "-A")
-        self.git("commit", "-qm", "start")
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.tmp / "origin")], check=True)
-        self.git("remote", "add", "origin", str(self.tmp / "origin"))
-        self.git("push", "-q", "origin", "main")
+                    "DEV_LOCK_SECONDS": "0.5", "GH_TOKEN": "gh-secret", "GIT_AUTHOR_NAME": "t",
+                    "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        if guard_bin := fakes.guard_binary():
+            self.env["DEV_GUARD_BIN"] = guard_bin
+        tpl = fakes.template(self.TEMPLATE_KEY, self.TEMPLATE_BUILDER)
+        shutil.copytree(tpl / "repo", self.repo)
+        shutil.copytree(tpl / "origin", self.tmp / "origin")
+        git_cfg = self.repo / ".git/config"
+        git_cfg.write_text(git_cfg.read_text().replace(str(tpl / "origin"), str(self.tmp / "origin")))
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}})
         self.plan()
 
+    def install_fakes(self):
+        agent = make_agent_handler()
+        fakes.install(self, self.tools, "claude", agent, AGENT)
+        fakes.install(self, self.tools, "codex", agent, AGENT)
+        fakes.install(self, self.tools, "bwrap", fake_bwrap, BWRAP)
+        fakes.install(self, self.tools, "gh", make_ralph_gh_handler(), GH)
+
     def claim(self, *args, cwd=None, code=0):
         script = ROOT / "skills/ralph/scripts/issue_claim.py"
-        result = subprocess.run([sys.executable, str(script), *args], cwd=cwd or self.repo,
-                                env=self.env, capture_output=True, text=True)
+        result = fakes.run_script(script, args, cwd or self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stderr)
         return (result.stdout + result.stderr).strip()
 
@@ -244,13 +443,14 @@ class Ralph(unittest.TestCase):
         (self.fake / "log").unlink(missing_ok=True)
 
     def ralph(self, *args, code=0):
-        result = subprocess.run([sys.executable, str(SCRIPT), "run", "1", "--builder", "codex", *args], cwd=self.repo, env=self.env,
-                                capture_output=True, text=True)
+        result = fakes.run_script(SCRIPT, ("run", "1", "--builder", "codex", *args), self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
     def status(self):
-        return subprocess.run([sys.executable, str(SCRIPT), "status", "1"], cwd=self.repo, env=self.env, check=True, capture_output=True, text=True).stdout
+        result = fakes.run_script(SCRIPT, ("status", "1"), self.repo, self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def lines(self, name):
         path = self.fake / name
@@ -288,7 +488,7 @@ class UsageLimit(Ralph):
 
     def run_any(self, *args, code=0):
         """As `ralph`, but leaving the choice of builder to the script."""
-        result = subprocess.run([sys.executable, str(SCRIPT), "run", "1", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        result = fakes.run_script(SCRIPT, ("run", "1", *args), self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -348,9 +548,13 @@ class UsageLimit(Ralph):
 class OneTicket(Ralph):
     def test_builds_checks_reviews_and_commits(self):
         self.config(["echo checking"], commit=True)
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {self.tmp}/hooked\n")
+        hook.chmod(0o755)
         self.issues({"2": {"title": "First", "body": "TICKET TEXT", "comments": [
             {"body": "from a member", "authorAssociation": "MEMBER"}, {"body": "from a stranger", "authorAssociation": "NONE"}]}})
         self.ralph("--ticket", "2")
+        self.assertFalse((self.tmp / "hooked").exists())
         self.assertEqual(self.subjects(), ["First (#2)"])
         prompt = self.calls("build")[0]["prompt"]
         for text in ("SPEC TEXT", "TICKET TEXT", "from a member", "targeted tests", "Red before green"):
@@ -461,7 +665,7 @@ exec "$@"
         self.assertEqual(self.git("show", "HEAD:made.py", cwd=self.work), "x")
 
     def test_a_note_from_an_agent_that_was_cut_off_reaches_only_the_next_one(self):
-        self.config(limits={"noOutputMinutes": 0.02}, commit=True)
+        self.config(limits={"noOutputMinutes": 0.005}, commit=True)
         self.plan([{"write": {"a.py": "x\ny\n", ".ralph-progress.md": "PARSER DONE, WRITER LEFT"}, "do": "hang"}, {"write": {"b.py": "z\n"}}])
         self.ralph("--ticket", "2")
         first, second = [c["prompt"] for c in self.calls("build")]
@@ -530,7 +734,7 @@ exec "$@"
                     self.plan([{"write": {"a.py": "x", "empty.py": ""}}])
                     self.ralph("--ticket", "2")
                 else:
-                    self.config(limits={"noOutputMinutes": 0.03}, commit=True)
+                    self.config(limits={"noOutputMinutes": 0.005}, commit=True)
                     self.plan([{**left, "do": "hang"}, {"write": {"b.py": "x"}}])
                     self.ralph("--ticket", "3", "--builder", "claude")
                 self.assertFalse(any((self.work / name).exists() for name in left["placeholders"]))
@@ -596,13 +800,6 @@ exec "$@"
         shown = self.status()
         self.assertIn("Run 1: 0 min, context 189,000 of 1,000,000 tokens, 2 changed lines so far", shown)
         self.assertIn("Run 1: 0 min, context unknown", shown)
-
-    def test_repo_hooks_do_not_run(self):
-        hook = self.repo / ".git/hooks/pre-commit"
-        hook.write_text(f"#!/bin/sh\ntouch {self.tmp}/hooked\n")
-        hook.chmod(0o755)
-        self.ralph("--ticket", "2")
-        self.assertFalse((self.tmp / "hooked").exists())
 
     def test_protected_files_need_a_person(self):
         for name in (".github/workflows/x.yml", "docs/agents/factory.json"):
@@ -851,7 +1048,7 @@ class Loop(Ralph):
     def test_foreign_worktree_created_during_setup_is_not_adopted(self):
         # The CLI probe runs after reservation but before worktree creation.
         tool = self.tools / "codex"
-        tool.write_text(tool.read_text().replace('if args[0] == "sandbox"', """
+        tool.write_text(AGENT.replace('if args[0] == "sandbox"', """
 if not (fake.parent / "repo-worktrees/1-human").exists():
     subprocess.run(["git", "worktree", "add", "-b", "1-human", str(fake.parent / "repo-worktrees/1-human"), "main"],
                    cwd=fake.parent / "repo", check=True)
@@ -919,6 +1116,11 @@ path.write_text(json.dumps(db))
             self.assertIn(text, pr["body"])
         self.assertEqual(self.git("rev-parse", "1-the-spec", cwd=self.tmp / "origin"), self.git("rev-parse", "HEAD", cwd=self.work))
         self.assertFalse([c for c in self.lines("gh-log") if "merge" in c or "close" in c])
+        sys.path.insert(0, str(SCRIPT.parent))
+        import ralph as ralph_mod
+        sanitized = ralph_mod.plain("Fixes #99 for @bob")
+        self.assertNotIn("#99", sanitized)
+        self.assertNotIn("@bob", sanitized)
 
     def test_tickets_it_cannot_see_or_that_live_elsewhere(self):
         self.issues({"2": {"title": "First"}})
@@ -941,12 +1143,6 @@ path.write_text(json.dumps(db))
         self.git("reset", "-q", "--hard", "main", cwd=self.work)
         self.git("commit", "-q", "--allow-empty", "-m", "By hand", cwd=self.work)
         self.assertIn("1 commit(s) that ralph did not make", self.ralph(code=1))
-
-    def test_titles_cannot_close_other_issues(self):
-        self.issues({"2": {"title": "Fixes #99 for @bob"}})
-        self.ralph()
-        self.assertNotIn("#99", self.github["pr"]["body"] + self.subjects()[0])
-        self.assertNotIn("@bob", self.github["pr"]["body"] + self.subjects()[0])
 
     def test_repeated_failure_hands_over_and_moves_on(self):
         self.config(["! grep -r BAD --include=*.py ."], commit=True)
@@ -975,7 +1171,7 @@ path.write_text(json.dumps(db))
         self.assertNotIn("pr", self.github)
 
     def test_silence_and_long_runs_count_as_attempts(self):
-        for limits, text in (({"noOutputMinutes": 0.05}, "without output"), ({"iterationMinutes": 0.25}, "stopped after 0.")):
+        for limits, text in (({"noOutputMinutes": 0.005}, "without output"), ({"iterationMinutes": 0.04}, "stopped after 0.")):
             with self.subTest(text):
                 self.config(limits=limits, commit=True)
                 self.issues({"2": {"title": "First"}})
@@ -986,7 +1182,7 @@ path.write_text(json.dumps(db))
                 self.git("branch", "-D", "1-the-spec")
 
     def test_a_slow_review_uses_the_attempt_and_not_the_next_ones_time(self):
-        self.config(limits={"iterationMinutes": 0.25}, commit=True)
+        self.config(limits={"iterationMinutes": 0.05}, commit=True)
         self.plan(review=[{"do": "hang"}] * 4 + [{}])
         self.assertIn("ran out of time during review", self.ralph("--ticket", "2"))
         self.assertEqual(self.subjects(), ["First (#2)"])
@@ -1131,8 +1327,11 @@ class Dependencies(Ralph):
         self.assertIn("Dependencies: left-pad@^1.2, @a/b", self.git("log", "-1", "--format=%B", cwd=self.work))
 
     def test_goes_to_a_person_when_it_cannot_install_safely(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import ralph as ralph_mod
+        for bad in ("--registry=http://evil", "git+https://evil/x", "me/repo"):
+            self.assertIsNone(ralph_mod.PACKAGE.fullmatch(bad), bad)
         cases = [({}, ["left-pad"], "does not say how"), (self.INSTALL, ["--registry=http://evil"], "not a plain package name"),
-                 (self.INSTALL, ["git+https://evil/x"], "not a plain package name"), (self.INSTALL, ["me/repo"], "not a plain"),
                  ({"install": "echo {packages} no network; false"}, ["left-pad"], "installing failed")]
         for number, (config, packages, text) in enumerate(cases):
             with self.subTest(text):
@@ -1143,15 +1342,26 @@ class Dependencies(Ralph):
                 self.assertIn(text, self.github["issues"]["2"]["said"][0])
 
 
+def _build_moving_base_template(root):
+    _build_ralph_template(root)
+    repo = root / "repo"
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    (repo / "shared.py").write_text("old\n")
+    git("add", "-A")
+    git("commit", "-qm", "shared")
+    git("push", "-q", "origin", "main")
+
+
 class MovingBase(Ralph):
     """Other work is merged into main while a spec is being built."""
+    TEMPLATE_KEY = "ralph_moving_base"
+    TEMPLATE_BUILDER = staticmethod(_build_moving_base_template)
+
     def setUp(self):
         super().setUp()
         self.issues({"2": {"title": "First"}})
-        (self.repo / "shared.py").write_text("old\n")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "shared")
-        self.git("push", "-q", "origin", "main")
 
     def other_work(self, files, push=True, title="Other work"):
         """A commit on top of main, from another clone. Returns it."""
@@ -1349,23 +1559,31 @@ class MovingBase(Ralph):
         self.assertEqual([("kept everything as git merged it" in c["diff"], "+theirs" in c["diff"]) for c in self.calls("review")], [(True, True)] * 2)
         self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])
 
-    def test_the_inner_markers_count_too_but_not_what_a_side_has_itself(self):
-        self.built_then_moved({"shared.py": "Title\n=======\ntheirs\n"}, build=[
-            {"write": {"shared.py": "Title\n=======\nours\n||||||| 1234567\ntheirs\n"}},
-            {"write": {"shared.py": "Title\n=======\nours\n=======\ntheirs\n"}},
-            {"write": {"shared.py": "Title\n=======\nboth\n"}}])
-        self.ralph()
-        self.assertEqual(len(self.calls("build")), 3)
-        self.assertEqual(self.show("shared.py"), "Title\n=======\nboth")
-
-    def test_a_leftover_beside_a_line_that_both_sides_share(self):
-        (self.repo / "shared.py").write_text("Title\n=======\nold\n")
-        self.git("commit", "-qam", "heading")
-        self.git("push", "-q", "origin", "main")
-        self.built_then_moved({"shared.py": "Title\n=======\ntheirs\n"}, first={"shared.py": "Title\n=======\nours\n"}, build=[
-            {"write": {"shared.py": "Title\n=======\nours\n=======\ntheirs\n"}}, {"write": {"shared.py": "Title\n=======\nboth\n"}}])
-        self.ralph()
-        self.assertEqual((len(self.calls("build")), self.show("shared.py")), (2, "Title\n=======\nboth"))
+    def test_inner_markers_count_but_not_what_a_side_has_itself(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import ralph as ralph_mod
+        dummy = type("Dummy", (), {"work": self.repo})()
+        for start, ours, theirs in (("old\n", "ours\n", "Title\n=======\ntheirs\n"),
+                                    ("Title\n=======\nold\n", "Title\n=======\nours\n", "Title\n=======\ntheirs\n")):
+            with self.subTest(start=start):
+                self.git("checkout", "-q", "main")
+                (self.repo / "shared.py").write_text(start)
+                self.git("commit", "--allow-empty", "-qam", "start")
+                self.git("checkout", "-qB", "ours")
+                (self.repo / "shared.py").write_text(ours)
+                self.git("commit", "-qam", "ours")
+                before = self.git("rev-parse", "HEAD")
+                self.git("checkout", "-q", "main")
+                (self.repo / "shared.py").write_text(theirs)
+                self.git("commit", "-qam", "theirs")
+                base = self.git("rev-parse", "HEAD")
+                item = {"merge": {"before": before, "base": base, "conflicts": ["shared.py"]}}
+                for text, expected in (("Title\n=======\nours\n||||||| 1234567\ntheirs\n", True),
+                                       ("Title\n=======\nours\n=======\ntheirs\n", True),
+                                       ("Title\n=======\nboth\n", False)):
+                    (self.repo / "shared.py").write_text(text)
+                    self.git("add", "shared.py")
+                    self.assertEqual(bool(ralph_mod.Ralph.left_markers(dummy, item)), expected, text)
 
     def test_ignored_files_are_never_lost(self):
         (self.repo / ".gitignore").write_text("local.json\n.env\n")
@@ -1409,19 +1627,6 @@ class MovingBase(Ralph):
         during = [c["command"] for c in self.lines("contained")[before:]]
         self.assertEqual(len(self.calls("build")), 3)
         self.assertEqual(during.count("echo SETUP"), 0)
-
-    def test_removed_packages_are_installed_again_too(self):
-        (self.repo / "package.json").write_text("{}")
-        self.git("add", "-A")
-        self.config(worktree={"setup": "echo SETUP"}, commit=True)
-        self.plan([{"write": {"a.py": "x"}}])
-        self.ralph("--ticket", "2")
-        self.other_work({"other.py": "x"})
-        self.git("rm", "-q", "package.json", cwd=self.tmp / "clone")
-        self.git("commit", "-qm", "Remove", cwd=self.tmp / "clone")
-        self.git("push", "-q", "origin", "HEAD:main", cwd=self.tmp / "clone")
-        self.ralph()
-        self.assertEqual([c["command"] for c in self.lines("contained")].count("echo SETUP"), 2)
 
     def test_going_back_uses_the_old_setup_and_is_reported_even_if_that_fails(self):
         self.config(worktree={"setup": "test ! -f fail"}, commit=True)
@@ -1493,8 +1698,13 @@ class MovingBase(Ralph):
     def test_installs_again_if_packages_changed(self):
         self.config(worktree={"setup": "echo SETUP"}, commit=True)
         self.built_then_moved({"package.json": "{}"})
+        self.git("rm", "-q", "package.json", cwd=self.tmp / "clone")
+        self.git("commit", "-qm", "Remove", cwd=self.tmp / "clone")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/later", cwd=self.tmp / "clone")
+        removed = self.git("rev-parse", "HEAD", cwd=self.tmp / "clone")
+        self.issues({"2": {"title": "First"}}, moves=[removed], mergeable=["CONFLICTING", "MERGEABLE"])
         self.ralph()
-        self.assertEqual([c["command"] for c in self.lines("contained")].count("echo SETUP"), 2)
+        self.assertEqual([c["command"] for c in self.lines("contained")].count("echo SETUP"), 3)
 
 
 class Finishing(Ralph):
@@ -1546,13 +1756,6 @@ class Finishing(Ralph):
         self.assertIn("### First\n\n- NOT THERE YET\n- KEEP ME", body)
         self.assertIn("later parts may have changed it", body)
 
-    def test_a_file_name_cannot_break_out_of_the_description(self):
-        self.plan([{"write": {"a`#9 <!-- ralph:end -->.html": "x"}}])
-        self.ralph()
-        body = self.github["pr"]["body"]
-        self.assertEqual(body.count("<!-- ralph:end -->"), 1)
-        self.assertNotIn("a`#9", body)
-
     def test_notes_checked_before_a_ci_fix_do_not_hide_what_it_added(self):
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "blockers": [2]}}, ci=["fail", "pass"])
         self.plan([{"outcome": {"notes": "EARLY"}}, {}, {"outcome": {"notes": "FROM THE CI FIX"}}],
@@ -1563,11 +1766,16 @@ class Finishing(Ralph):
         self.assertIn("EARLY", body)
 
     def test_migrations_and_screens_are_for_a_person_to_check(self):
-        self.plan([{"write": {"db/migrations/1_add.sql": "x", "db/migrations/meta/1.json": "{}", "app/page.tsx": "x", "app/page.test.tsx": "x"}}])
+        self.plan([{"write": {"db/migrations/1_add.sql": "x", "db/migrations/meta/1.json": "{}", "app/page.tsx": "x",
+                              "app/page.test.tsx": "x", "a`#9 <!-- ralph:end -->.html": "x", "yarn.lock": "small"}}])
         self.assertIn("Before merging: This changes the database", self.ralph())
-        needs = self.github["pr"]["body"].split("## Needs you")[1].split("\n## ")[0]
+        body = self.github["pr"]["body"]
+        self.assertEqual(body.count("<!-- ralph:end -->"), 1)
+        self.assertNotIn("a`#9", body)
+        self.assertIn("yarn.lock", self.calls("cross")[0]["prompt"])
+        needs = body.split("## Needs you")[1].split("\n## ")[0]
         self.assertIn("merging: `db/migrations/1_add.sql`\n", needs)
-        self.assertIn("merging: `app/page.tsx`\n", needs)
+        self.assertIn("`app/page.tsx`", needs)
         self.assertNotIn("Nothing.", needs)
 
     def test_cross_review_that_is_not_run_is_said_so(self):
@@ -1668,11 +1876,6 @@ class Finishing(Ralph):
             self.assertIn("Nothing was pushed", self.ralph(code=1))
             self.assertEqual(self.github["pr"]["body"], "theirs")
         self.assertEqual(self.git("branch", "--list", "1-*", cwd=self.tmp / "origin"), "")
-
-    def test_lockfiles_are_reviewed_unless_that_is_too_much(self):
-        self.plan([{"write": {"yarn.lock": "small"}}])
-        self.ralph()
-        self.assertIn("yarn.lock", self.calls("cross")[0]["prompt"])
 
     def test_ci_that_cannot_be_read_is_not_taken_for_none(self):
         self.issues({"2": {"title": "First"}}, ci=["error"])

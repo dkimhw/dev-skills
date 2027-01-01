@@ -31,7 +31,7 @@ import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
 from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
-                         recover_draft, save_draft, spec_slug)
+                         recover_draft, save_draft, spec_slug, worktree)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
@@ -175,7 +175,10 @@ def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=
                 raise TimedOut(f"it was stopped after {limit / 60:g} minutes")
             if silent and now - last > silent:
                 raise TimedOut(f"it was stopped after {silent / 60:g} minutes without output")
-            time.sleep(0.05)
+            try:
+                process.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         process.stop()  # also whatever it left running
     for thread in readers:
@@ -351,17 +354,17 @@ class Ralph:
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
         slug = spec_slug(spec["title"], self.state.get("after_pr"))
-        options = []
+        fresh = False
         if self.tracker.kind == "github":
             self.claims.base = self.base
             self.claims.check_worktrees(self.id)
             if not self.claims.checkout:
-                options.append("--fresh")
-        made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug, *options,
-                               "--no-setup", "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
-        if made.returncode:
+                fresh = True
+        try:
+            self.work = Path(worktree.create(self.id, slug, self.base, str(self.root), setup=False, fresh=fresh))
+        except worktree.Failure as error:
+            print(f"worktree: {error}", file=sys.stderr)
             raise Stop("the worktree could not be made")
-        self.work = Path(made.stdout.strip())
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
@@ -509,10 +512,25 @@ class Ralph:
         return bool(git("status", "--porcelain", cwd=self.work))
 
     def head(self):
-        return git("rev-parse", "HEAD", cwd=self.work)
+        return containment.git_ref(self.work, "HEAD") or git("rev-parse", "HEAD", cwd=self.work)
 
     def done(self):
         """Tickets committed on this branch. Git is the record, so a lost state file repeats nothing."""
+        head = self.head()
+        base = containment.git_ref(self.work, self.base)
+        if base:
+            if head == base:
+                return set()
+            cache = getattr(self, "_done_cache", None)
+            if cache is None:
+                cache = self._done_cache = {}
+            key = (base, head)
+            if key in cache:
+                return set(cache[key])
+            out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{base}..{head}", cwd=self.work)
+            found = frozenset(out.split())
+            cache[key] = found
+            return set(found)
         out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{self.base}..HEAD", cwd=self.work)
         return set(out.split())
 

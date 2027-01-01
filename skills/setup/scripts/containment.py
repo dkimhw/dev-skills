@@ -74,8 +74,10 @@ class Guarded(subprocess.Popen):
             env[MARK] = self.lock
         theirs, ours = os.pipe()
         self.pipe = [ours]
+        guard_bin = os.environ.get("DEV_GUARD_BIN")
+        launcher = [guard_bin] if guard_bin else [sys.executable, "-I", "-S", str(Path(__file__).with_name("guard.py"))]
         try:
-            super().__init__([sys.executable, "-I", "-S", str(Path(__file__).with_name("guard.py")), str(theirs), ",".join(map(str, hold)),
+            super().__init__([*launcher, str(theirs), ",".join(map(str, hold)),
                               *command], pass_fds=(theirs, *hold), start_new_session=True, **{**options, "env": env})
         except BaseException:
             self.let_go()
@@ -109,9 +111,11 @@ def run_guarded(command, cwd, hold=()):
 
 
 @contextlib.contextmanager
-def only_one(path, seconds=5):
+def only_one(path, seconds=None):
     """Take the lock in `path` and give its open file, or None if something still has it after `seconds`. Commands that
     were given the file count as having it too, so after a `kill -9` it is free only when they are gone."""
+    if seconds is None:
+        seconds = float(os.environ.get("DEV_LOCK_SECONDS", "5"))
     file = os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)
     try:
         end = time.monotonic() + seconds
@@ -129,13 +133,77 @@ def only_one(path, seconds=5):
         os.close(file)
 
 
+def git_dir(root):
+    """The per-worktree .git directory for `root`, or None if uncertain/not in git."""
+    if not any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")):
+        try:
+            cur = Path(root).resolve()
+            for folder in (cur, *cur.parents):
+                dot = folder / ".git"
+                if dot.is_dir() and (dot / "HEAD").is_file():
+                    return dot.resolve()
+                if dot.is_file():
+                    lines = dot.read_text(errors="replace").splitlines()
+                    if lines and lines[0].startswith("gitdir: "):
+                        return (folder / lines[0][8:].strip()).resolve()
+                    break
+                if (folder / "HEAD").is_file() and (folder / "objects").is_dir():
+                    return folder.resolve()
+            return None
+        except OSError:
+            pass
+    return None
+
+
 def git_folder(root):
     """The repo's shared git data, which a worktree needs to read, or None outside git."""
     if not shutil.which("git"):
         return None
+    if not any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")):
+        gd = git_dir(root)
+        if gd is None:
+            return None
+        try:
+            common = gd / "commondir"
+            if common.is_file():
+                return (gd / common.read_text().strip()).resolve()
+            return gd
+        except OSError:
+            pass
     result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root,
                             capture_output=True, text=True)
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
+
+
+def git_ref(root, ref):
+    """Fast-path loose ref resolution for HEAD, refs/*, or origin/*; returns None to fall back to git."""
+    gd = git_dir(root)
+    if gd is None:
+        return None
+    try:
+        common = gd / "commondir"
+        common = (gd / common.read_text().strip()).resolve() if common.is_file() else gd
+
+        def read_ref(name, depth=0):
+            if depth > 5:
+                return None
+            path = (gd / name) if name == "HEAD" else (common / name)
+            if not path.is_file():
+                return None
+            val = path.read_text().strip()
+            if val.startswith("ref: "):
+                return read_ref(val[5:].strip(), depth + 1)
+            if len(val) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in val):
+                return val.lower()
+            return None
+
+        if ref == "HEAD" or ref.startswith("refs/"):
+            return read_ref(ref)
+        if ref.startswith("origin/") and not (common / "refs/heads" / ref).exists():
+            return read_ref(f"refs/remotes/{ref}")
+    except OSError:
+        return None
+    return None
 
 
 class ScratchDirectory(tempfile.TemporaryDirectory):
@@ -144,7 +212,9 @@ class ScratchDirectory(tempfile.TemporaryDirectory):
     def cleanup(self):
         try:
             super().cleanup()
-        except RecursionError:
+        except (RecursionError, OSError) as error:
+            if isinstance(error, OSError) and error.errno != errno.EMFILE:
+                raise
             # Like rmtree, rm does not follow symlinks. Only use the directory
             # allocated by TemporaryDirectory, never the configured parent.
             if subprocess.run(["/bin/rm", "-rf", "--", self.name], capture_output=True).returncode:

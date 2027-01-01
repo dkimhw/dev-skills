@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import fakes
+
 SCRIPT = Path(__file__).resolve().parent.parent / "skills/setup/scripts/setup_repo.py"
 WRITE = ("write", "--tracker", "github", "--second-provider", "no", "--check", "make lint", "--check", "make test")
 
@@ -23,8 +25,7 @@ class Setup(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
 
     def run_script(self, *args, path=None):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True,
-                              env=dict(os.environ, PATH=path or os.environ["PATH"]))
+        return fakes.run_script(SCRIPT, args, self.repo, dict(os.environ, PATH=path or os.environ["PATH"]))
 
     def files(self):
         return {str(p.relative_to(self.repo)): p.read_text()
@@ -94,9 +95,8 @@ class Sandbox(unittest.TestCase):
             tools.mkdir()
             (tools / "codex").write_text(f"#!/bin/sh\n{body}\n")
             (tools / "codex").chmod(0o755)
-            result = subprocess.run([sys.executable, str(SCRIPT.parent / "sandbox_check.py"), "codex"],
-                                    env=dict(os.environ, HOME=str(home), PATH=f"{tools}:{os.environ['PATH']}"),
-                                    capture_output=True, text=True)
+            result = fakes.run_script(SCRIPT.parent / "sandbox_check.py", ("codex",), tmp,
+                                      dict(os.environ, HOME=str(home), PATH=f"{tools}:{os.environ['PATH']}"))
             self.assertEqual([p for p in home.rglob("*") if p.is_file()], [], "left files behind")
             return result.returncode, result.stdout
 
