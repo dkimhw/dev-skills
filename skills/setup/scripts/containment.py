@@ -302,6 +302,66 @@ def claude_run(root, readable=(), tmp=None):
             "--settings", json.dumps(claude_settings(root, readable, tmp))]
 
 
+AGY_MODEL = "gemini-4-neon-high"  # the only one that builds; its effort is part of the name
+AGY_DENY = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
+AGY_STEP = {"type": "object", "additionalProperties": False, "required": ["action", "content"],
+            "properties": {"action": {"type": "string", "enum": ["run", "finish"]}, "content": {"type": "string"}}}
+
+
+class NoAnswer(Exception):
+    """agy gave nothing usable."""
+
+
+def agy_workspace(folder):
+    """A workspace in the empty `folder` with nothing to read, for an agent that can only answer. Returns (workspace, settings).
+
+    Antigravity has no sandbox that fits `bwrap`'s rules, so a builder gets no tools: it proposes a command, and the script runs it.
+    """
+    workspace, settings = Path(folder).resolve() / "empty", Path(folder).resolve() / "permissions.json"
+    agents = workspace / ".agents/agents"
+    agents.mkdir(parents=True)
+    # `finish` only hands in the answer.
+    (agents / "dev-build.md").write_text("""---
+name: dev-build
+description: Proposes one step at a time
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+tools: ["finish"]
+---
+Answer with one step in the required format. You have no other tools.
+""")
+    settings.write_text(json.dumps({"agentMode": "", "toolPermission": "request-review",
+                                    "permissions": {"allow": [], "deny": [*AGY_DENY, "read_file(*)"]}}))
+    return workspace, settings
+
+
+def agy_run(agent, settings, model, schema):
+    """One turn, with the prompt on stdin: see `agy_message`. It can exceed the OS limit for a single argument."""
+    return ["agy", "--no-server", "--agent", agent, "--sandbox", "--disable-slash-commands", "--settings", str(settings),
+            "--model", model, "--json-schema", json.dumps(schema), "--input-format", "stream-json", "--output-format", "stream-json"]
+
+
+def agy_message(prompt):
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
+def agy_answer(code, out, err):
+    """The structured answer at the end of agy's event stream."""
+    lines, reason = err.strip().splitlines(), None
+    try:
+        event = json.loads(out.strip().splitlines()[-1])
+        if event["event"] == "result" and isinstance(event["result"], dict):
+            result = event["result"]
+            if result.get("error"):
+                reason = str(result["error"])
+            elif not code and result.get("status") == "SUCCESS":
+                return result["structured_output"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        pass
+    raise NoAnswer((reason or (lines[-1] if lines else "no complete structured result"))[:300])
+
+
 def bwrap(command, root, readable=(), network=False, masked=(), tmp=None):
     """Contain a shell command that an agent may have had a hand in, such as the repo's own tests. Linux only. Its /tmp is
     in memory, or the folder `tmp`, which it sees only as /tmp."""

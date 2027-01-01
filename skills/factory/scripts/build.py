@@ -72,18 +72,29 @@ def checkout(root, commit):
             git("worktree", "remove", "--force", "--force", str(place), cwd=root, check=False)
 
 
+@contextlib.contextmanager
+def readable_by(cli, folder):
+    """Where a read-only agent starts to read `folder`, and what to add to its prompt. agy gets a copy it cannot leave."""
+    if cli != "agy":
+        yield folder, ""
+        return
+    with tempfile.TemporaryDirectory(prefix="factory-agy-") as tmp:
+        place, repo = cross_review.reviewer_workspace(cli, cross_review.copy_tracked(folder, tmp))
+        yield place, f"\n\nThe copy of the repository is {cross_review.location(repo)}."
+
+
 def ask(cli, model, prompt, schema, folder, good=lambda answer: True, *, effort=None):
     """One read-only agent, asked again once. Returns (answer, the model that gave it)."""
     model = model or ("opus" if cli == "claude" else None)
-    for _attempt in range(2):
-        try:
-            consult = cross_review.ask_claude if cli == "claude" else cross_review.ask_codex
-            answer, used = consult(prompt, model, folder, schema, effort=effort)
-            if fits(answer, schema) and good(answer):
-                return answer, used
-            reason = f"{cli} did not answer in the required form"
-        except cross_review.NotRun as error:
-            reason = str(error)
+    with readable_by(cli, folder) as (place, where):
+        for _attempt in range(2):
+            try:
+                answer, used = cross_review.asker(cli)(prompt + where, model, place, schema, effort=effort)
+                if fits(answer, schema) and good(answer):
+                    return answer, used
+                reason = f"{cli} did not answer in the required form"
+            except cross_review.NotRun as error:
+                reason = str(error)
     raise RemoteError(f"{reason} (tried twice)")
 
 
@@ -309,13 +320,14 @@ class Build(Ralph):
 
     def doubts(self, item, command, output, why):
         """What a fresh read-only agent has against the reproduction, or an empty string."""
-        prompt = "\n\n".join(((PROMPTS / "confirm-bug.md").read_text(), (cross_review.PROMPTS / "common.md").read_text()))
-        prompt += cross_review.access(True) + cross_review.fenced("The bug report", super().material(item))
+        rules = "\n\n".join(((PROMPTS / "confirm-bug.md").read_text(), (cross_review.PROMPTS / "common.md").read_text()))
+        prompt = cross_review.fenced("The bug report", super().material(item))
         prompt += cross_review.fenced("The test that was added", git("diff", "--cached", "--no-ext-diff", "--no-color", cwd=self.work))
         prompt += cross_review.fenced(f"The output of `{command}`", output) + cross_review.fenced("What its author says", why)
         with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
-            result = cross_review.review("confirm-bug", prompt, (self.builder, self.model or (
-                "opus" if self.builder == "claude" else None), "code-review", ""), "", cross_review.copy_tracked(self.work, tmp))
+            copy, repo = cross_review.reviewer_workspace(self.builder, cross_review.copy_tracked(self.work, tmp))
+            result = cross_review.review("confirm-bug", rules + cross_review.access(True, repo) + prompt, (self.builder, self.model or (
+                "opus" if self.builder == "claude" else None), "code-review", ""), "", copy)
         if result["status"] != "reviewed":
             if self.fall_back(result["reason"]):
                 return self.doubts(item, command, output, why)

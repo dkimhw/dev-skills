@@ -27,6 +27,7 @@ from pathlib import Path
 SKILLS = Path(__file__).resolve().parents[2]
 for folder in ("cross-review/scripts", "setup/scripts"):
     sys.path.insert(0, str(SKILLS / folder))
+import agy_builder  # noqa: E402
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
@@ -139,8 +140,9 @@ def ensure_claim_base(claims, read_only=False, timeout=None):
     claims.base = f"origin/{name}"
 
 
-def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=()):
-    """Run it, holding the open files in `hold`. Stop it after `silent` seconds without output or `limit` seconds in all."""
+def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=(), keep=None):
+    """Run it, holding the open files in `hold`. Stop it after `silent` seconds without output or `limit` seconds in all.
+    Of a long output, only the first and last `keep` bytes are certain to be kept."""
     try:
         process = containment.Guarded(command, hold, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE)
@@ -154,6 +156,9 @@ def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=
         while data := stream.read1(65536):
             last = time.monotonic()
             chunks[stream].append(data)
+            if keep and sum(map(len, chunks[stream])) > 4 * keep:
+                whole = b"".join(chunks[stream])
+                chunks[stream][:] = [whole[:keep], whole[-keep:]]
             if log:
                 log.write(data)
                 log.flush()
@@ -193,7 +198,8 @@ def valid(outcome):
             and all(isinstance(outcome[k], str) for k in ("summary", "question", "notes"))
             and isinstance(outcome["dependencies"], list) and all(isinstance(d, str) for d in outcome["dependencies"])
             and isinstance(outcome["disputes"], list)
-            and all(isinstance(d, dict) and set(d) == {"id", "evidence"} for d in outcome["disputes"]))
+            and all(isinstance(d, dict) and set(d) == {"id", "evidence"} and all(isinstance(v, str) for v in d.values())
+                    for d in outcome["disputes"]))
 
 
 def review_prompts():
@@ -444,7 +450,25 @@ class Ralph:
             raise Stop(f"worktree.setup failed. It runs without your home folder and credentials.\n{output}")
         marker.touch()
 
+    def choose_agy(self):
+        """Only on request, and only with all it depends on: no other builder or reviewer takes its place."""
+        if problem := agy_builder.refused(self.args):
+            raise Stop(problem)
+        config = git("show", f"{self.base}:docs/agents/reviewers.md", cwd=self.root, check=False) or ""
+        try:
+            cross_review.opus_fallback("agy", cross_review.choose("agy", containment.AGY_MODEL, config, config))
+        except cross_review.NotRun as error:
+            raise Stop(f"--builder agy needs Codex for its cross-review: {error}")
+        if not cross_review.codex_can_read():
+            raise Stop("--builder agy needs Codex for its cross-review, and Codex's sandbox does not work. See setup")
+        good, why = sandbox_check.check("agy")
+        if not good:
+            raise RemoteError(f"no working sandbox to build in. agy: {why}. See setup")
+        self.builder = "agy"
+
     def choose_builder(self):
+        if self.args.builder == "agy":
+            return self.choose_agy()
         wanted = [self.args.builder] if self.args.builder else ["claude", "codex"]
         if self.args.dangerously_skip_sandbox:
             say("WARNING: no sandbox. Agents can reach everything this user can, credentials included")
@@ -504,6 +528,8 @@ class Ralph:
     @property
     def model(self):
         """The model asked for by name, which belongs to the CLI the run started with."""
+        if self.builder == "agy":
+            return containment.AGY_MODEL
         return None if self.spent else self.args.model
 
     # --- the worktree ---------------------------------------------------------
@@ -677,18 +703,69 @@ class Ralph:
         finally:
             self.clear_placeholders()
 
+    def vitest_guard(self, place):
+        """What loads the guard in the builder's Node processes: (files to read, environment)."""
+        if not self.serial_vitest:
+            return [], {}
+        guard = SKILLS / "ralph/scripts/serial-vitest.cjs"
+        return [str(guard)], {"NODE_OPTIONS": f'--require="{guard}"', "DEV_RALPH_WORKTREE": str(place)}
+
+    def run_agy(self, prompt, log, schema, valid, place, readable):
+        """Have agy propose commands, and run each in the container used for checks. See agy_builder."""
+        guard, more = self.vitest_guard(place)
+        readable, env = [*self.readable, *readable, *guard], {**containment.clean_env(), **more}
+        silent, end = self.limits["noOutputMinutes"] * 60, time.monotonic() + self.left()
+
+        def left():
+            if (seconds := end - time.monotonic()) <= 0:
+                raise TimedOut(f"it was stopped after {self.limits['iterationMinutes']:g} minutes")
+            return seconds
+
+        with self.own_tmp() as own, open(log, "wb") as output:
+            def note(text):
+                output.write(f"{text}\n".encode(errors="replace"))
+                output.flush()
+
+            def ask(text):
+                with tempfile.TemporaryDirectory(prefix="ralph-agy-") as private:
+                    workspace, settings = containment.agy_workspace(private)
+                    return containment.agy_answer(*watch(
+                        containment.agy_run("dev-build", settings, self.model, containment.AGY_STEP), workspace,
+                        containment.clean_env("agy"), containment.agy_message(text), output, silent, left(), self.lock))
+
+            def run(command):
+                note(f"$ {command}")
+                try:
+                    code, out, err = watch(containment.bwrap(command, place, readable, tmp=own), place, env, silent=silent,
+                                           limit=left(), hold=self.lock, keep=2 * agy_builder.OUTPUT)
+                    result = f"Exit code {code}\n{out}{err}"
+                except TimedOut as error:
+                    left()  # that was the whole attempt's time, not just this command's
+                    result = f"The command did not finish: {error}"
+                note(agy_builder.clip(result))
+                return result
+
+            try:
+                outcome = agy_builder.drive(prompt, schema, valid, place, ask, run)
+            except containment.NoAnswer as error:
+                self.problem = f"agy failed: {error}"
+                return None
+            except agy_builder.OutOfSteps as error:
+                raise TimedOut(str(error))
+        self.state["model"], self.state["author"] = self.model, self.builder
+        return outcome
+
     def run_builder(self, prompt, log, schema, valid, place, readable):
+        if self.builder == "agy":
+            return self.run_agy(prompt, log, schema, valid, place, readable)
         readable = [*self.readable, *readable]
         model = self.model or ("opus" if self.builder == "claude" else None)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left(), "hold": self.lock}
         choice = ["--model", model] if model else []
         if effort := getattr(self.args, "effort", None):
             choice += ["--effort", effort]
-        env = containment.clean_env(self.builder)
-        if self.serial_vitest:
-            guard = SKILLS / "ralph/scripts/serial-vitest.cjs"
-            readable.append(str(guard))
-            env.update(NODE_OPTIONS=f'--require="{guard}"', DEV_RALPH_WORKTREE=str(place))
+        guard, more = self.vitest_guard(place)
+        readable, env = [*readable, *guard], {**containment.clean_env(self.builder), **more}
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, self.own_tmp() as own, open(log, "wb") as output:
             if own:  # Claude gives its sandboxed commands a TMPDIR inside the second one
                 env.update(TMPDIR=own, CLAUDE_CODE_TMPDIR=own)
@@ -748,7 +825,9 @@ class Ralph:
                 raise HandOver(f"The change adds {place.name}, a name ralph uses itself.")
             place.write_text(diff)
             rules = [n for n in ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "docs/adr/") if (copy / n).exists()]
-            intro = intro.replace("with `<diff command>`", "in `.ralph-change.diff`").replace("`<list>`", "none")
+            copy, repo = cross_review.reviewer_workspace(self.builder, copy)
+            change = repo / place.name if repo else place.name
+            intro = intro.replace("with `<diff command>`", f"in `{change}`").replace("`<list>`", "none")
             prompts = {
                 "standards": standards.replace("`<paths>`", ", ".join(rules) or "no file; use only the list below"),
                 "spec": spec.replace("`<full text of the ticket and spec>`",
@@ -758,7 +837,7 @@ class Ralph:
                      "broken rules, missed requirements, and failures that a realistic caller or input would meet. Rate "
                      "anything that takes contrived input `minor`.")
             later = self.later(item)
-            full = {n: "\n\n".join([common, intro, p, worth, *([later] if later else [])]) + cross_review.access(True) + cross_review.settled_text(ledger)
+            full = {n: "\n\n".join([common, intro, p, worth, *([later] if later else [])]) + cross_review.access(True, repo) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
             reviewer = (self.builder, self.model or ("opus" if self.builder == "claude" else None), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
@@ -1407,7 +1486,9 @@ class Ralph:
                     review["reason"] = result["reason"]
                     say(f"  Not run: {result['reason']}")
                     break
-                review.update(rounds=number, kind=report["kind"], why=report["why"], model=result["model"], notes=report["notes"])
+                # A resumed publisher must be able to verify the response, including Astra's reasoning effort.
+                review.update(rounds=number, kind=report["kind"], why=report["why"], model=result["model"],
+                              provider=result.get("provider"), effort=result.get("effort"), notes=report["notes"])
                 serious = [f for f in result["findings"] if f["severity"] != "minor"]
                 for finding in result["findings"]:
                     if finding["severity"] == "minor":
@@ -1444,8 +1525,10 @@ class Ralph:
         model, cross_review.TIMEOUT = self.model or ("opus" if self.builder == "claude" else None), REVIEW_SECONDS
         try:
             with tempfile.TemporaryDirectory(prefix="ralph-notes-") as tmp:
-                copy = cross_review.copy_tracked(self.work, tmp)
-                answer, _ = (cross_review.ask_claude if self.builder == "claude" else cross_review.ask_codex)(prompt, model, copy, TIDIED)
+                copy, repo = cross_review.reviewer_workspace(self.builder, cross_review.copy_tracked(self.work, tmp))
+                if repo:
+                    prompt += f"\n\nThe repository is {cross_review.location(repo)}."
+                answer, _ = cross_review.asker(self.builder)(prompt, model, copy, TIDIED)
             if not (isinstance(answer, dict) and all(isinstance(answer.get(k), list) and all(isinstance(v, str) for v in answer[k])
                                                      for k in ("notes", "outdated"))):
                 raise cross_review.NotRun("the answer was not in the required form")
@@ -1828,12 +1911,15 @@ def main():
         p.add_argument("spec", help="the spec's issue number, or its folder in .scratch/")
         if name == "run":
             p.add_argument("--ticket", help="build only this ticket, and stop before the pull request")
-            p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
-            p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
+            p.add_argument("--builder", choices=["claude", "codex", "agy"],
+                           help="default: claude or codex, the first whose sandbox works. agy only if named")
+            p.add_argument("--model", help=f"the builder's model (default: opus, Codex's own default, or {containment.AGY_MODEL})")
             p.add_argument("--base", help="the branch to build on (default: the default branch)")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
     args = parser.parse_args()
+    if problem := agy_builder.refused(args):
+        parser.error(problem)
 
     def interrupt(*_):
         raise KeyboardInterrupt
