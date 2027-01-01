@@ -24,6 +24,9 @@ AGENT = r'''#!/usr/bin/env python3
 import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 cli, args, fake = Path(sys.argv[0]).name, sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
+def used_model(args, fake):  # an alias stands for the version in `alias-version`, which a test can move
+    asked, version = args[args.index("--model") + 1] if "--model" in args else "opus", fake / "alias-version"
+    return asked if asked.startswith("claude-") else f"claude-{asked}-{version.read_text() if version.exists() else 5}"
 if args[:2] in (["auth", "status"], ["login", "status"]):
     sys.exit(0)
 if "Run exactly this command" in args[-1] and (fake / f"out-{cli}").exists() and "probe" in (fake / f"out-{cli}").read_text():
@@ -74,7 +77,7 @@ if step.get("do") == "crash":
 if cli == "claude":
     for used in step.get("context", []):
         print(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}))
-    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {f"claude-{args[args.index('--model') + 1] if '--model' in args else 'opus'}-5": {"outputTokens": 1, "contextWindow": 1000000}}}))
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {used_model(args, fake): {"outputTokens": 1, "contextWindow": 1000000}}}))
 else:
     print("model: gpt-x", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
@@ -177,6 +180,12 @@ path.write_text(json.dumps(db))
 '''
 
 
+def used_model(args, fake):
+    """The same as in AGENT."""
+    asked, version = args[args.index("--model") + 1] if "--model" in args else "opus", fake / "alias-version"
+    return asked if asked.startswith("claude-") else f"claude-{asked}-{version.read_text() if version.exists() else 5}"
+
+
 def make_agent_handler(extra_roles=None, defaults=None):
     lock = threading.Lock()
 
@@ -243,7 +252,7 @@ def make_agent_handler(extra_roles=None, defaults=None):
         if cli == "claude":
             for used in step.get("context", []):
                 call.stdout(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}) + "\n")
-            call.stdout(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {f"claude-{args[args.index('--model') + 1] if '--model' in args else 'opus'}-5": {"outputTokens": 1, "contextWindow": 1000000}}}) + "\n")
+            call.stdout(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {used_model(args, fake): {"outputTokens": 1, "contextWindow": 1000000}}}) + "\n")
         else:
             call.stderr("model: gpt-x\n")
             (cwd / args[args.index("-o") + 1]).write_text(json.dumps(answer))
