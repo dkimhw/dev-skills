@@ -3,6 +3,8 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from tests import fakes, test_factory, test_ralph
 
@@ -290,6 +292,22 @@ class InFactory(Agy, test_factory.Factory):
         self.assertEqual(len(self.lines("log")), 3)
         self.assertIn(f"Drafted by {NEON}. Reviewed by {ASTRA}.", self.said())
 
+    def test_a_checkout_newer_than_the_consent_is_not_sent(self):
+        sys.path.insert(0, str(test_factory.SCRIPT.parent))
+        import build as build_mod
+        builder = build_mod.Build.__new__(build_mod.Build)
+        builder.root, builder.base, builder.builder, builder.args = self.repo, "origin/main", "agy", SimpleNamespace(effort=None)
+        (self.repo / "docs/agents/reviewers.md").write_text(test_ralph.REVIEWERS.replace("@CONSENT@", "no"))
+        self.git("commit", "-qam", "no")  # not pushed, so origin/main still agrees
+        builder.confirm_consent()
+        with mock.patch.object(build_mod, "ask", return_value=("answer", NEON)) as ask:
+            with build_mod.checkout(self.repo, "HEAD") as copy, self.assertRaisesRegex(build_mod.Stop, "no longer agrees"):
+                builder.consult("PROMPT", {}, copy)
+            ask.assert_not_called()
+            with build_mod.checkout(self.repo, "origin/main") as copy:
+                self.assertEqual(builder.consult("PROMPT", {}, copy), ("answer", NEON))
+            ask.assert_called_once()
+
     def test_queue_refuses_another_model_or_effort(self):
         for options in (("--model", "sonnet"), ("--effort", "low")):
             self.assertIn(NEON, self.factory("job", "1", "--builder", "agy", *options, command="queue", code=2))
@@ -301,6 +319,7 @@ class Bug(InFactory):
     test_a_queued_feature_goes_through_preflight_scenarios_and_acceptance = None
     test_acceptance_gets_no_git_data_even_when_tried_again = None
     test_a_draft_is_cross_reviewed_by_codex = None
+    test_a_checkout_newer_than_the_consent_is_not_sent = None
     test_queue_refuses_another_model_or_effort = None
 
     def test_reproduced_confirmed_and_fixed(self):
@@ -313,7 +332,7 @@ class Bug(InFactory):
 
 
 class Driving(unittest.TestCase):
-    def drive(self, *answers, run=lambda command: "fine"):
+    def drive(self, *answers, run=lambda command: "fine", valid=lambda o: o == {"ok": True}, **options):
         self.prompts, left = [], list(answers)
 
         def ask(prompt):
@@ -322,7 +341,7 @@ class Driving(unittest.TestCase):
             if isinstance(answer, Exception):
                 raise answer
             return answer
-        return agy_builder.drive("THE TASK", {"type": "object"}, lambda o: o == {"ok": True}, "/place", ask, run)
+        return agy_builder.drive("THE TASK", {"type": "object"}, valid, "/place", ask, run, **options)
 
     @staticmethod
     def step(action, content):
@@ -338,6 +357,24 @@ class Driving(unittest.TestCase):
         self.assertIn("does not match the schema", self.prompts[2])
         self.assertIn("is not JSON", self.prompts[3])
         self.assertTrue(all("THE TASK" in p for p in self.prompts))
+
+    def test_acceptance_needs_a_command_before_a_scenario_passes_or_fails(self):
+        def finish(*results):
+            return self.step("finish", json.dumps({"results": [{"id": f"S{n}", "result": r} for n, r in enumerate(results, 1)]}))
+
+        def results(*answers, **options):
+            return [r["result"] for r in self.drive(*answers, valid=lambda o: True, **options)["results"]]
+        for claimed in ("passed", "failed"):
+            with self.subTest(claimed):
+                answers = finish("not_run", claimed), self.step("run", "ls"), finish("not_run", claimed)
+                self.assertEqual(results(*answers, acceptance=True), ["not_run", claimed])
+                self.assertEqual(len(self.prompts), 3)
+                self.assertIn("no command was run", self.prompts[1])
+                with self.assertRaisesRegex(containment.NoAnswer, "no command was run"):
+                    results(*[finish(claimed)] * agy_builder.MAX_MISSES, acceptance=True)
+        self.assertEqual(results(finish("not_run", "not_run"), acceptance=True), ["not_run", "not_run"])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.drive(self.step("finish", '{"ok": true}')), {"ok": True})  # an ordinary build
 
     def test_unusable_steps_are_never_run(self):
         ran = []

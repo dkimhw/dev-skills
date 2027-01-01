@@ -134,6 +134,8 @@ class Build(Ralph):
 
     def consult(self, prompt, schema, folder, good=lambda answer: True):
         """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
+        if self.builder == "agy":  # another process may have fetched a newer base before this checkout was made
+            self.confirm_consent(git("rev-parse", "HEAD", cwd=folder))
         try:
             return ask(self.builder, self.model, prompt, schema, folder, good, effort=getattr(self.args, "effort", None))
         except RemoteError as error:

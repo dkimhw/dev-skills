@@ -100,16 +100,20 @@ def history(steps):
         + "".join(reversed(shown))
 
 
-def drive(prompt, schema, valid, place, ask, run):
+def drive(prompt, schema, valid, place, ask, run, *, acceptance=False):
     """Ask for steps until there is a valid final answer. `ask` takes a prompt and returns agy's answer, `run` takes a command
-    and returns its result as text. Raises NoAnswer if agy does not work, and OutOfSteps."""
+    and returns its result as text. With `acceptance`, a scenario can only pass or fail after a command was run.
+    Raises NoAnswer if agy does not work, and OutOfSteps."""
     rules = RULES.read_text().replace("@PLACE@", f"`{place}`").replace("@SCHEMA@", json.dumps(schema))
     steps, misses, problem = [], 0, ""
     for _ in range(MAX_STEPS):
         try:
             action, content = read_step(ask(f"{prompt}\n\n{rules}{history(steps)}{problem}"))
             if action == "finish":
-                return read_outcome(content, valid)
+                outcome = read_outcome(content, valid)
+                if acceptance and not steps and any(r["result"] != "not_run" for r in outcome["results"]):
+                    raise NoAnswer("no command was run, so no scenario can be `passed` or `failed`. Run them first, or mark them `not_run`")
+                return outcome
         except NoAnswer as error:
             misses += 1
             if misses == MAX_MISSES or cross_review.out_of_usage(error):

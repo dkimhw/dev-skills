@@ -757,7 +757,7 @@ class Ralph:
                 return result
 
             try:
-                outcome = agy_builder.drive(prompt, schema, valid, place, ask, run)
+                outcome = agy_builder.drive(prompt, schema, valid, place, ask, run, acceptance=place != self.work)
             except containment.NoAnswer as error:
                 self.problem = f"agy failed: {error}"
                 return None
