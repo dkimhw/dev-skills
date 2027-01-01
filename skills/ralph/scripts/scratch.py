@@ -7,7 +7,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from ralph import Stop, containment, git, say
+from basics import Stop, git, say  # first: it adds the folder the next one is in
+import containment
 
 NAME = "DEV_FACTORY_SCRATCH"
 

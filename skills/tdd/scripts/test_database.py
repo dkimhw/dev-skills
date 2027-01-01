@@ -10,8 +10,10 @@ database could not be started, stopped or removed, or 128 plus the signal's numb
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import os
+import re
 import secrets
 import shlex
 import signal
@@ -24,15 +26,19 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ralph/scripts"))
-import ralph  # noqa: E402,F401  (first: scratch needs it)
 import scratch  # noqa: E402
-from ralph import Stop  # noqa: E402
+from basics import Stop  # noqa: E402
 
 PREFIX, LOCK = "test-db-", "run.lock"  # the lock is held while a run uses the folder, and says which folder it is for
 FILES = ("password", "log", LOCK)  # next to `data`. The lock goes last, so that `remove` still knows the folder if it fails
 MARK = "test_database.py"  # what the lock starts with
 EMPTIED = "emptied"  # what the lock says as well once the data folder has nothing left in it
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+LABEL = "user.dev-skills.test-db"  # an extended attribute of each data folder, which stays with it wherever it is moved
+# PostgreSQL has these at the top of a data folder and nowhere below it.
+TOP_ONLY = {"postmaster.pid", "postmaster.opts", "postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_wal", "pg_xlog", "global"}
+VERSION = "PG_VERSION"  # at the top too, and in the folder of each database:
+DATABASE = re.compile(r"data/(base|pg_tblspc/\d+/PG_[^/]+)/\d+")
 GRACE = 10  # seconds a cancelled command gets to end by itself
 
 
@@ -57,25 +63,56 @@ def identity(info):
     return info.st_dev, info.st_ino
 
 
+def open_path(path):
+    """Open the folder at this absolute path, and the one it is in. No part of the path may be a link."""
+    parent = os.open("/", os.O_PATH | os.O_DIRECTORY)  # O_PATH: folders on the way need not be readable
+    names = path.parts[1:] or (".",)
+    try:
+        for name in names[:-1]:
+            inner = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = inner
+        return parent, os.open(names[-1], FOLDER, dir_fd=parent)
+    except OSError as error:
+        os.close(parent)
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise OSError(error.errno, "a part of this path is a link or not a folder") from error
+        raise
+
+
 class Owned:
-    """The folder of one run. It is held open, as its path may lead to another run's folder later."""
+    """The folder of one run. It and the folder it is in are held open, as its path may lead to another run's folder later."""
 
     def __init__(self, path):
         self.path, self.data, self.lock = path, None, None
-        self.fd = os.open(path, FOLDER)
+        self.parent, self.fd = open_path(path)
 
     def open_data(self):
         self.data = os.open("data", FOLDER, dir_fd=self.fd)
 
     def record(self):
         """What the lock says. A copy of the folder, or another folder in its place, does not match it."""
-        return " ".join([MARK, *(str(os.fstat(fd).st_ino) for fd in (self.fd, self.data) if fd is not None)])
+        known = (identity(os.fstat(fd)) for fd in (self.fd, self.data) if fd is not None)
+        return " ".join([MARK, *(f"{device}:{inode}" for device, inode in known)])
 
     def is_at(self, path):
         try:
-            return identity(os.lstat(path)) == identity(os.fstat(self.fd))
+            parent, fd = open_path(path)
         except OSError:
             return False
+        try:
+            return identity(os.fstat(fd)) == identity(os.fstat(self.fd))
+        finally:
+            os.close(parent)
+            os.close(fd)
+
+    def in_place(self):
+        """Whether its path still leads to it, and it is still in the folder that is held open."""
+        try:
+            there = os.stat(self.path.name, dir_fd=self.parent, follow_symlinks=False)
+        except OSError:
+            return False
+        return identity(there) == identity(os.fstat(self.fd)) and self.is_at(self.path)
 
     def where(self):
         """Its path, also if it was moved."""
@@ -113,11 +150,33 @@ def using(data):
     return found, unclear
 
 
+def noted_number(data):
+    """What postmaster.pid in this open data folder starts with, or nothing if there is no such file. Fails if it is
+    something that no server makes, without waiting for a pipe."""
+    try:
+        fd = os.open("postmaster.pid", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=data)
+    except FileNotFoundError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return os.read(fd, 100).decode(errors="replace").partition("\n")[0]
+    finally:
+        os.close(fd)
+
+
+def doubt(data):
+    """Why it is not certain that no server uses this open data folder, even if `using` finds none. None if it is."""
+    try:
+        noted_number(data)
+    except OSError as error:
+        return f"its postmaster.pid cannot be read as a file ({error.strerror})"
+
+
 def stop_server(data, seconds):
     """Stop the server that uses this open data folder, if one does. Returns what `using` still finds."""
     try:
-        with open("postmaster.pid", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, dir_fd=data)) as file:
-            pid = int(file.readline())
+        pid = int(noted_number(data))
         process = os.pidfd_open(pid)
     except (OSError, ValueError, OverflowError):
         pass  # no such process. If a server runs all the same, it is found below
@@ -149,9 +208,22 @@ def opened(name, parent):
         os.close(fd)
 
 
+def labelled(folder):
+    """Whether this open folder was made as the data folder of a run. Not every file system can tell."""
+    try:
+        os.getxattr(folder, LABEL)
+        return True
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTSUP):
+            return False
+        raise
+
+
 def checked(folder, path):
-    """The names in this open folder. Fails if one shows that another run may be there: PostgreSQL uses no such names."""
+    """The names in this open folder. Fails if something shows that another run may be there, or only its data folder."""
     names = os.listdir(folder)
+    if path != "data" and (labelled(folder) or TOP_ONLY.intersection(names) or VERSION in names and not DATABASE.fullmatch(path)):
+        raise OSError(f"{path} may belong to another run, as it looks like a data folder. Remove that or move it elsewhere first")
     for name in names:
         other = path if name == LOCK else f"{path}/{name}" if name.startswith(PREFIX) and is_folder(name, folder) else None
         if other:  # one without a lock may not have it yet
@@ -187,22 +259,27 @@ def empty(folder, known, path="data"):
 def delete(owned):
     """Delete what the run made, and only if nothing else is there. Returns why it could not be removed, or None."""
     try:
-        if not owned.is_at(owned.path):
-            return "the folder was moved or replaced"
+        if not owned.in_place():
+            return "the folder, or one that it is in, was moved or replaced"
         made = FILES if owned.data is None else ("data", *FILES)
         if others := sorted(set(os.listdir(owned.fd)) - set(made)):
             return f"the run did not make {', '.join(others)} in it. Move that elsewhere first"
         if owned.data is not None:
             if identity(os.stat("data", dir_fd=owned.fd, follow_symlinks=False)) != identity(os.fstat(owned.data)):
                 return "its data folder was moved or replaced"
+            if doubt(owned.data):
+                return "its server may still run. Once you are sure that it does not, delete its postmaster.pid first"
             empty(owned.data, survey(owned.data))
             with contextlib.suppress(OSError):  # without it, `remove` refuses if the rest fails
                 os.pwrite(owned.lock, f"{owned.record()} {EMPTIED}".encode(), 0)
             os.rmdir("data", dir_fd=owned.fd)
+            if not owned.in_place():  # while the lock is still there, so that `remove` can finish this
+                return "the folder, or one that it is in, was moved or replaced during the removal"
         for name in FILES:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(name, dir_fd=owned.fd)
-        os.rmdir(owned.path)  # takes only an empty folder, so no database if the path changed just now
+        # From the folder that is held open, not by path. Takes only an empty folder, so no database if it was replaced just now.
+        os.rmdir(owned.path.name, dir_fd=owned.parent)
     except (OSError, RecursionError) as error:
         return getattr(error, "strerror", None) or str(error)
 
@@ -216,10 +293,13 @@ def report(owned, left, why=None):
     if unclear:
         say("may still be running. It is not known what these PostgreSQL processes use, as their working directory "
             f"cannot be read: {', '.join(map(str, unclear))}. Stop the one that uses it before you remove it")
+    unsure = owned.data is not None and doubt(owned.data)
+    if unsure:
+        say(f"may still be running: {unsure}")
     if why:
-        say(f"stopped, but could not be removed: {why}")
+        say(f"{'' if unsure else 'stopped, but '}could not be removed: {why}")
     folder = owned.where()
-    say(f"{'kept' if any(left) or why else 'stopped and kept'} in {folder}")
+    say(f"{'kept' if any(left) or why or unsure else 'stopped and kept'} in {folder}")
     say("to remove it: " + shlex.join([sys.executable, str(Path(__file__).resolve()), "remove", str(folder)]))
 
 
@@ -284,6 +364,8 @@ def own_folder():
         os.mkdir("data", mode=0o700, dir_fd=owned.fd)
         owned.open_data()
         os.pwrite(owned.lock, owned.record().encode(), 0)
+        with contextlib.suppress(OSError):  # not every file system can. `checked` also goes by what is in a folder
+            os.setxattr(owned.data, LABEL, b"1")
     except OSError as error:
         if why := delete(owned):
             say(f"{path} was left: {why}")
@@ -394,6 +476,10 @@ def remove(given, seconds):
         made, record = owned.record().split(), os.pread(owned.lock, 200, 0).decode(errors="replace").split()
     except OSError as error:
         raise Stop(f"{folder} has no test database: {error.strerror}. It was left alone")
+    if record[:1] == [MARK] and len(record) > 1 and record[1].isdecimal():
+        # Another file system can have a folder with the same number, so this does not show whose folder it is.
+        raise Stop(f"{folder} was left alone: its {LOCK} is from an earlier version and does not say which file system it is for. "
+                   "Once you are sure that it is yours and that no server uses it, delete it yourself")
     if os.fstat(owned.fd).st_uid != os.getuid() or len(record) not in (3, 4) or record[:len(made)] != made:
         raise Stop(f"{folder} was not made by this script for you. It was left alone")
     if owned.data is None and record[3:] != [EMPTIED]:  # its server may still run

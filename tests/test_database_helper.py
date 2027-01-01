@@ -1,6 +1,7 @@
 """Runs test_database.py with real PostgreSQL servers in a temporary folder."""
 import contextlib
 import errno
+import fcntl
 import os
 import shlex
 import shutil
@@ -393,9 +394,124 @@ class Places(Case):
     def own(self):
         with mock.patch.dict(os.environ, self.env):
             owned = test_database.own_folder()
-        for fd in (owned.fd, owned.data, owned.lock):
+        for fd in (owned.parent, owned.fd, owned.data, owned.lock):
             self.addCleanup(os.close, fd)
         return owned
+
+    def kept(self):
+        """As `own`, but its run is over."""
+        owned = self.own()
+        fcntl.flock(owned.lock, fcntl.LOCK_UN)
+        return owned
+
+    def test_the_data_folder_of_another_run_alone_is_found_before_anything_is_removed(self):
+        for made, to in (("PG_VERSION", "renamed"), ("PG_VERSION", "base/renamed"), ("postgresql.conf", "base/2"), ("global/pg_control", "base/2"),
+                         ("keep", "renamed"), ("keep", "base/2")):  # the last two can only be told by their label
+            with self.subTest(made=made, to=to):
+                mine, other = self.own(), self.own()
+                if made == "keep" and not test_database.labelled(other.data):
+                    self.skipTest("no extended attributes here")
+                if made != "keep":
+                    with contextlib.suppress(OSError):
+                        os.removexattr(other.data, test_database.LABEL)
+                for file in (mine.path / "data/PG_VERSION", mine.path / "data/global/pg_control", mine.path / "data/base/1/PG_VERSION", other.path / "data" / made):
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("17")
+                place = mine.path / "data" / to
+                (other.path / "data").rename(place)
+                before = sorted(mine.path.rglob("*"))
+                self.assertIn(f"data/{to} may belong to another run", test_database.delete(mine))
+                self.assertEqual(sorted(mine.path.rglob("*")), before)
+                place.rename(other.path / "data")
+                self.assertIsNone(test_database.delete(mine))  # the databases of its own are no reason to refuse
+                self.assertIsNone(test_database.delete(other))
+
+    def test_a_replaced_parent_folder_does_not_lead_to_the_database_of_another_run(self):
+        def contents(folder):
+            return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+        mine, other = self.kept(), self.kept()
+        (mine.path / "data/keep").write_text("mine")
+        (other.path / "data/keep").write_text("theirs")
+        first, second = self.tmp / "first/disk", self.tmp / "second/disk"
+        for place, owned in ((first, mine), (second, other)):
+            place.mkdir(parents=True)
+            owned.path = owned.path.rename(place / "test-db-same")
+        # Opened through the folder it is in now, as a removal would.
+        held = test_database.Owned(mine.path)
+        for fd in (held.parent, held.fd):
+            self.addCleanup(os.close, fd)
+        held.open_data()
+        self.addCleanup(os.close, held.data)
+        held.lock = mine.lock
+        for depth, (part, target) in enumerate(((first, second), (first.parent, second.parent))):
+            with self.subTest(depth):
+                aside = part.rename(self.tmp / "aside")
+                part.symlink_to(target)
+                before = contents(second)
+                self.assertIn("left alone", self.remove(first / "test-db-same", code=1))
+                self.assertIn("moved or replaced", test_database.delete(held))
+                self.assertEqual(contents(second), before)
+                self.assertEqual(len(list(aside.rglob("keep"))), 1)
+                part.unlink()
+                aside.rename(part)
+        self.remove(first / "test-db-same")
+        self.assertFalse((first / "test-db-same").exists())
+        self.assertEqual((second / "test-db-same/data/keep").read_text(), "theirs")
+
+    def test_a_parent_that_is_replaced_during_the_removal_does_not_redirect_it(self):
+        mine, second = self.own(), self.tmp / "second"
+        (mine.path / "data/keep").write_text("mine")
+        (second / mine.path.name).mkdir(parents=True)  # empty, so that removing it by path would work
+        real, moved = os.unlink, self.tmp / "moved"
+
+        def swapped(name, *args, **options):
+            if name == "password" and not moved.exists():
+                self.scratch.rename(moved)
+                self.scratch.symlink_to(second)
+            return real(name, *args, **options)
+        with mock.patch("os.unlink", swapped):
+            self.assertIsNone(test_database.delete(mine))
+        self.assertTrue((second / mine.path.name).is_dir())
+        self.assertFalse((moved / mine.path.name).exists())
+
+    def test_a_process_file_that_is_not_a_file_is_reported_without_waiting(self):
+        for name, put in (("pipe", os.mkfifo), ("link", lambda path: path.symlink_to(self.tmp / "home/keep")), ("folder", os.mkdir)):
+            with self.subTest(name):
+                owned = self.kept()
+                file = owned.path / "data/postmaster.pid"
+                put(file)
+                run = subprocess.run([sys.executable, str(SCRIPT), "remove", "--stop-timeout", "1", str(owned.path)], env=self.env,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("may still be running: its postmaster.pid", run.stderr)
+                self.assertNotIn("stopped", run.stderr)
+                self.assertIn(f"kept in {owned.path}", run.stderr)
+                self.assertTrue(os.path.lexists(file))
+                file.rmdir() if name == "folder" else file.unlink()
+                self.remove(owned.path)
+                self.assertEqual(self.databases(), [])
+
+    def test_a_record_for_another_file_system_or_without_one_is_refused(self):
+        owned = self.kept()
+        lock, record = owned.path / "run.lock", owned.record()
+        mark, *known = record.split()
+        other = " ".join([mark, *(f"{int(one.split(':')[0]) + 1}:{one.split(':')[1]}" for one in known)])
+        legacy = " ".join([mark, *(one.split(":")[1] for one in known)])
+        for text, why in ((other, "not made by this script"), (legacy, "earlier version"), (f"{legacy} emptied", "earlier version")):
+            with self.subTest(text):
+                lock.write_text(text)
+                message = self.remove(owned.path, code=1)
+                self.assertIn(why, message)
+                self.assertIn("left alone", message)
+                self.assertTrue((owned.path / "data").is_dir())
+        lock.write_text(record)
+        self.remove(owned.path)
+        self.assertEqual(self.databases(), [])
+
+    def test_the_scratch_setup_does_not_load_ralph(self):
+        code = "import sys, test_database; assert 'ralph' not in sys.modules; import ralph; assert ralph.Stop is test_database.Stop"
+        run = subprocess.run([sys.executable, "-c", code], env={**self.env, "PYTHONPATH": str(SCRIPT.parent)}, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_what_arrives_after_the_check_for_other_runs_is_not_removed(self):
         def files(folder):
@@ -405,10 +521,12 @@ class Places(Case):
         for what, to, step, why in ((".", "base/renamed", removal, "data/base/renamed may belong to another run"),
                                     (".", "base", removal, "data/base may belong to another run"),
                                     (".", "test-db-new", removal, "data/test-db-new may belong to another run"),
-                                    ("data", "base", removal, "data/base was put there"),
+                                    ("data", "base", removal, "data/base was put there"),  # without a label, as on some file systems
+                                    ("data", "base/renamed", removal, "data/base/renamed was put there"),
                                     (".", "base/renamed", unlink, "not empty")):
             with self.subTest(what=what, to=to, step=step):
-                mine, other = self.own(), self.own()
+                with mock.patch("os.setxattr", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
+                    mine, other = self.own(), self.own()
                 (mine.path / "data/base").mkdir()
                 (mine.path / "data/base/1").write_text("old")
                 (other.path / "data/keep").write_text("mine")

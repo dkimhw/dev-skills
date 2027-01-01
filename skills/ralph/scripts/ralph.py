@@ -31,6 +31,8 @@ import agy_builder  # noqa: E402
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
+import scratch  # noqa: E402
+from basics import RemoteError, Stop, git, say  # noqa: E402
 from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
                          recover_draft, save_draft, spec_slug, worktree)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
@@ -67,14 +69,6 @@ OUTCOME = {"type": "object", "additionalProperties": False, "required": list(FIE
 UNATTENDED = ("watch", "daily")
 
 
-class Stop(Exception):
-    """The run cannot go on. Work so far is kept."""
-
-
-class RemoteError(Stop):
-    """A remote git, GitHub or model command failed."""
-
-
 def outage(error):
     """Retry positive signs of a temporary failure, whichever CLI reported it."""
     if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, ConnectionError)):
@@ -99,10 +93,6 @@ class TimedOut(Exception):
     pass
 
 
-def say(text):
-    print(f"{time.strftime('%H:%M')} {text}", flush=True)
-
-
 def tail(text, size=4000):
     return text if len(text) <= size else "[...]\n" + text[-size:]
 
@@ -112,18 +102,6 @@ def plain(text):
     text = re.sub(r"@(?=\w)", "@\u200b", text)
     text = re.sub(r"#(?=\d)|(?<=/issues/)(?=\d)|(?<=/pull/)(?=\d)|\bGH-(?=\d)", lambda m: m.group() + "\u200b", text)
     return text.replace("<!--", "<\u200b!--").strip()
-
-
-def git(*args, cwd, check=True, raw=False, timeout=None):
-    """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd, timeout=timeout,
-                            capture_output=True, text=True, errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-    if result.returncode:
-        if check:
-            failure = RemoteError if args[0] in ("fetch", "push", "ls-remote") else Stop
-            raise failure(f"git {args[0]} failed: {result.stderr.strip()}")
-        return None
-    return result.stdout if raw else result.stdout.strip()
 
 
 def ensure_claim_base(claims, read_only=False, timeout=None):
@@ -1943,8 +1921,6 @@ def main():
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
-        sys.modules.setdefault("ralph", sys.modules[__name__])  # scratch needs this module, not a second copy of it
-        import scratch
         with scratch.job_folder(prefix="ralph-job-") as ralph.scratch:
             try:
                 code = ralph.run_alone()
