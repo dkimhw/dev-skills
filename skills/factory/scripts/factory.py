@@ -1101,6 +1101,10 @@ class Watch:
         if job and job["reason"] != reason:
             self.factory.jobs.update(job, reason)
 
+    def parent_of(self, number):
+        parent = Approved(self.factory.root, number).fetch(number)["parent"]
+        return str(parent["number"]) if parent else None
+
     def dispatch(self, requests, shortage=""):
         self.delayed = {}
         factory = self.factory
@@ -1150,6 +1154,17 @@ class Watch:
                 # Every job needs the same budget. Once one cannot fit, retry
                 # from the front next poll so a later job cannot jump the queue.
                 shortage = shortage or capacity.shortage(len(self.running))
+                if not shortage and self.running:
+                    # Either issue may have moved during the fetch. Keep the
+                    # original reservation and check both current parents too.
+                    active, original = next(iter(self.running))  # at most two workers
+                    current = self.parent_of(active)
+                    parent = self.parent_of(number)
+                    if number == current or (parent and parent in (active, original, current)):
+                        self.delay(number, job, "work on the same spec is running")
+                        continue
+                    # GitHub lookups can outlast the free space we measured.
+                    shortage = capacity.shortage(len(self.running))
             except scratch.Invalid as error:
                 if factory.args.command == "run":
                     raise
@@ -1157,14 +1172,9 @@ class Watch:
                 continue
             if shortage:
                 self.delayed[job["id"] if job else number] = shortage
+                if not job:
+                    factory.waits.record(number, shortage)
                 self.delay(number, job, shortage)
-                continue
-            # A worker can move under a different spec while we wait. Check
-            # its current parent after capacity recovers as well as protecting
-            # the original spec above.
-            if any((current := Approved(factory.root, n).fetch(n)["parent"])
-                   and str(current["number"]) in (number, parent) for n, _ in self.running):
-                self.delay(number, job, "work on the same spec is running")
                 continue
             if not job and any(j["number"] == number for j in factory.jobs.read()):
                 continue  # a named request arrived during the GitHub poll

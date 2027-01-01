@@ -101,6 +101,13 @@ class Waits:
         self.snapshot = snapshot
         self.waiting = waiting
 
+    def record(self, number, reason):
+        # A later fetch may fail before the scheduler completes its poll.
+        if number not in self.waiting or self.waiting[number][1] != reason:
+            delays = {n: why for n, (_, why) in self.waiting.items()}
+            delays[number] = reason
+            self.report(delays)
+
     def clear(self, numbers):
         if self.waiting.keys() & numbers:
             self.report({n: reason for n, (_, reason) in self.waiting.items() if n not in numbers})

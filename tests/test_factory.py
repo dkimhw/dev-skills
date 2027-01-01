@@ -3487,7 +3487,7 @@ if sys.argv[0].endswith("factory.py"):
         self.until(lambda: "memory 511 MiB" in self.output.read_text())
         self.available(79, 1024)
         self.until(lambda: "scratch 79 MiB" in self.output.read_text())
-        self.assertRegex(self.factory(command="status"), r"waited [1-9]\d*s")
+        self.until(lambda: re.search(r"waited [1-9]\d*s", self.factory(command="status")))
         self.assertFalse(self.calls("draft"))
         self.available(1536, 1024)
         self.until(lambda: APPROVAL in self.github["issues"]["1"]["labels"])
@@ -3722,15 +3722,7 @@ if sys.argv[0].endswith("factory.py"):
         self.available(30, 2048)
         self.start_watch("1", "2", "--workers", "2")
         self.until(lambda: "#2 waiting: scratch" in self.factory(command="status"))
-        git = self.tools / "git"
-        git.write_text(f"""#!/bin/sh
-if echo " $* " | grep -q " fetch "; then
-    if [ -f "{self.tmp}/fetched" ]; then echo offline >&2; exit 1; fi
-    touch "{self.tmp}/fetched"
-fi
-exec "{shutil.which("git")}" "$@"
-""")
-        git.chmod(0o755)
+        self.on_second_fetch("echo offline >&2; exit 1")
         self.available(4096, 4096)
         self.until(lambda: self.calls("draft") and "offline" in self.output.read_text(), timeout=12)
         self.assertIn("#1 Add sums: running", self.factory("1", command="status"))
@@ -3744,3 +3736,55 @@ exec "{shutil.which("git")}" "$@"
         self.available(2048, 20)
         self.until(lambda: "retry #1 waiting, position 1, memory" in self.factory(command="status"), timeout=12)
         self.assertNotIn("scratch", self.factory(command="status"))
+
+    def on_second_fetch(self, action):
+        git = self.tools / "git"
+        git.write_text(f"""#!/bin/sh
+if echo " $* " | grep -q " fetch "; then
+    if [ -f "{self.tmp}/fetched" ]; then
+        {action}
+    fi
+    touch "{self.tmp}/fetched"
+fi
+exec "{shutil.which("git")}" "$@"
+""")
+        git.chmod(0o755)
+
+    def test_capacity_drops_during_active_parent_lookup(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(4096, 4096)
+        self.on_second_fetch(f'touch "{self.fake}/second"')
+        (self.tools / "gh").write_text(GH.replace('issues = db["issues"]', '''
+issues = db["issues"]
+if (fake / "second").exists() and "number=1" in args:
+    (fake.parent / "available").write_text("16 32")
+'''))
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: self.calls("draft") and ("#2 waiting: scratch 16 MiB" in self.output.read_text()
+                                                    or len(self.calls("draft")) > 1))
+        self.assertIn("#2 waiting: scratch 16 MiB", self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_waiting_issue_moves_under_active_spec_during_fetch(self):
+        self.issues({"1": self.labelled(SPEC, parent=9), "2": self.labelled(SPEC), "9": {"title": "Spec"}})
+        self.plan(draft=[{"do": "hang", "seconds": 120}, {}])
+        self.available(4096, 4096)
+        self.on_second_fetch(f'touch "{self.tmp}/second"\n        while [ ! -f "{self.tmp}/resume" ]; do sleep 0.05; done')
+        self.start_watch("1", "2", "--workers", "2")
+        self.until(lambda: (self.tmp / "second").exists() and self.calls("draft"))
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.change("2", lambda issue, _: issue.update(parent=9))
+        (self.tmp / "resume").touch()
+        self.until(lambda: "same spec" in self.output.read_text() or len(self.calls("draft")) > 1)
+        self.assertIn("same spec", self.output.read_text())
+        self.assertEqual(len(self.calls("draft")), 1)
+
+    def test_status_keeps_a_new_wait_when_the_next_fetch_fails(self):
+        self.issues({"1": self.labelled(SPEC), "2": self.labelled(SPEC)})
+        self.available(30, 2048)
+        self.on_second_fetch("echo offline >&2; exit 1")
+        self.start_watch("1", "2", "--interval", "120")
+        self.until(lambda: "offline" in self.output.read_text())
+        self.assertIn("#1 waiting: scratch 30 MiB", self.factory("1", command="status"))
