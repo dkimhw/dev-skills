@@ -374,14 +374,19 @@ class Resume:
                 found = Gate(gate, "pending", f"It was held against {', '.join(map(self.tracker.ref, sorted(other)))}, not against {self.tracker.ref(self.id)}")
                 found.reworded = True
                 return found
-            # One that is gone counts as changed, unless the tickets could not be read.
+            # One that is gone counts as changed, unless the tickets were never read. What is saved in `scope` was a full answer.
             changed = sorted({i for e in path for i, was in (e.get("scope") or {}).items()
-                              if scope and scope.get(i) != was and (i in scope or self.all_read)})
-            if changed or scope and not all(e.get("scope") for e in path):
+                              if scope and scope.get(i) != was and (i in scope or self.all_read or self.saved.get("scope"))})
+            # Without any text to compare with, a code review can still be all there is to do offline. A cross-review needs the issue anyway.
+            unknown = (scope or gate == CROSS) and not all(e.get("scope") for e in path)
+            # Ralph reviews each ticket as it builds it, and `committed` names those that are left.
+            added = [] if self.ralph or unknown else sorted(set(scope or ()) - {i for e in path for i in e.get("scope") or ()})
+            if changed or unknown or added:
                 gone = [i for i in changed if i not in scope]
                 why = f"{', '.join(map(self.tracker.ref, gone))} is not part of this any more" if gone else \
                     f"the text of {', '.join(map(self.tracker.ref, changed))} has changed since" if changed else \
-                    f"it was not saved what {self.tracker.ref(self.id)} said then"
+                    f"it was not saved what {self.tracker.ref(self.id)} said then" if unknown else \
+                    f"{', '.join(map(self.tracker.ref, added))} was added since"
                 found = Gate(gate, "pending", f"It passed {self.at(path[0])}, but {why}")
                 found.reworded = True
                 return found
@@ -622,10 +627,11 @@ class Resume:
 
     def gates(self):
         """Every gate, in the order in which work passes them."""
-        tickets, scope, found, published, away = None, None, [], True, None
+        # What cannot be read now still says what it did when it was last seen, so nothing that was open passes for the lack of an answer.
+        tickets, scope, found, published, away = None, self.saved.get("scope"), [], True, None
         try:
             hold, approval, tickets, issues = self.ask_issue()
-            scope = scope_of(*issues)
+            scope = {**({} if self.all_read else scope or {}), **scope_of(*issues)}
         except NO_ANSWER as error:
             seen = self.saved.get("approval")
             hold = Gate("hold", "unavailable", f"The issue could not be read: {why_not(error)}")

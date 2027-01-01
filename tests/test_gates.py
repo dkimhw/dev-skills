@@ -380,6 +380,58 @@ class Interactive(Gates):
         self.assertEqual((found["checks"], found["code-review"]), ("passed", "pending"))
         self.assertIn("the text of #1 has changed", self.text)
 
+    def test_a_ticket_added_after_the_reviews_needs_another_one(self):
+        self.finished()
+        self.resume(code=0)
+        db = self.github
+        db["issues"]["1"]["tickets"] = [2]
+        db["issues"]["2"] = {"title": "One more thing"}
+        (self.fake / "github.json").write_text(json.dumps(db))
+        found = self.resume()
+        self.assertEqual((found["checks"], found["code-review"], found["cross-review"]), ("passed", "pending", "pending"))
+        self.assertIn("#2 was added since", self.text)
+        self.assertRegex(self.kept, "merge .*code-review, cross-review")
+        back = self.offline()  # what was seen then still counts
+        self.assertEqual(self.resume()["code-review"], "pending")
+        back()
+        self.gates("record", "1", "code-review", "passed", "--since", "origin/main")
+        self.gates("record", "1", "cross-review", "passed", "--since", "origin/main")
+        self.resume(code=0)
+
+    def test_going_offline_does_not_pass_a_review_that_was_pending(self):
+        self.write()
+        self.commit()
+        self.cross_review()
+        back = self.offline()
+        self.assertEqual(self.resume()["cross-review"], "pending")  # the issue was never read here
+        self.assertIn("it was not saved what #1 said then", self.text)
+        back()
+        self.gates("record", "1", "code-review", "passed")
+        self.update(issue={"body": "SOMETHING ELSE"})
+        self.assertEqual(self.resume()["code-review"], "pending")
+        self.offline()
+        found = self.resume()
+        self.assertEqual((found["code-review"], found["cross-review"]), ("pending", "pending"))
+
+    def test_a_ticket_that_was_removed_still_counts_offline(self):
+        self.issues({"2": {"title": "One more thing"}})
+        self.finished()
+        self.resume(code=0)
+        back = self.offline()  # nothing is known to have changed
+        found = self.resume()
+        self.assertEqual((found["code-review"], found["cross-review"]), ("passed", "passed"))
+        back()
+        db = self.github
+        db["issues"]["1"]["tickets"] = []
+        (self.fake / "github.json").write_text(json.dumps(db))
+        for away in (False, True):
+            if away:
+                self.offline()
+            found = self.resume()
+            self.assertEqual((found["code-review"], found["cross-review"]), ("pending", "pending"))
+            self.assertIn("#2 is not part of this any more", self.text)
+            self.assertRegex(self.kept, "merge .*code-review, cross-review")
+
     def test_closing_or_answering_a_local_ticket_does_not_reword_it(self):
         (self.repo / "docs/agents/issue-tracker.md").write_text("# Issue tracker: Local Markdown\n")
         issues = self.repo / ".scratch/cart/issues"
@@ -591,6 +643,13 @@ class Unattended(Gates):
         self.relabel("ready-for-agent")
         self.ralph()
 
+    def test_an_approval_seen_together_with_a_hold_is_remembered(self):
+        self.relabel("ready-for-agent", "ready-for-human")
+        self.assertIn("waits for a person", self.ralph(code=1))
+        self.relabel()
+        self.assertIn("no longer is", self.ralph(code=1))
+        self.assertEqual((self.calls("build"), self.written()), ([], []))
+
     def test_an_approval_that_goes_during_the_run_stops_it_before_the_next_step(self):
         self.issues({"2": {"title": "First"}, "3": {"title": "Second"}})
         self.relabel("ready-for-agent")
@@ -678,7 +737,8 @@ class Unattended(Gates):
 
     def test_a_cross_review_that_did_not_run(self):
         self.plan(cross=[{"do": "crash"}])
-        self.ralph(code=2)
+        out = self.ralph(code=2)
+        self.assertEqual((out.count("Needs you: The cross-review was not run"), out.count("Needs you: cross-review")), (1, 0))  # said once
         self.assertEqual(self.resume()["cross-review"], "unavailable")
 
     def local_spec(self):
@@ -714,6 +774,19 @@ class Unattended(Gates):
                              ({"state": "CLOSED"}, "pull request")):
             self.update(pr=change)
             self.assertIn(f"  {gate}: failed", self.gates("resume", ".scratch/cart", code=2, cwd=self.repo))
+
+    def test_a_closed_draft_of_a_spec_in_local_files_is_not_opened_again(self):
+        self.local_spec()
+        self.local_run()
+        self.update(pr={"state": "CLOSED"})
+        self.move_main()  # so that there is something new to push
+        pushed = self.git("ls-remote", "origin")
+        for lost in (False, True):
+            if lost:
+                (self.repo / ".git/dev-ralph/cart/state.json").unlink()
+            self.assertIn(f"{self.github['pr']['url']} was closed without merging", self.local_run(code=1))
+        self.assertEqual(self.git("ls-remote", "origin"), pushed)
+        self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.lines("gh-log")), 1)
 
     def test_a_handover_in_local_files_is_not_repeated(self):
         ticket = self.local_spec() / "01-add.md"
@@ -795,6 +868,45 @@ class Unattended(Gates):
         (self.repo / ".git/dev-ralph/1/state.json").unlink()
         self.ralph(code=2)
         self.assertIn("#2: there is no record of its review", self.github["pr"]["body"])
+
+    def test_lost_evidence_keeps_a_finished_run_from_finishing_well(self):
+        self.ralph()
+        (self.repo / ".git/dev-gates/1.json").unlink()
+        self.plan()
+        for _ in range(2):
+            out = self.ralph(code=2)
+            self.assertIn("Needs you: code-review: ", out)
+            self.assertNotIn("Needs you: checks", out)  # they can be run again
+            self.assertIn("- code-review: ", self.github["pr"]["body"].split("## Review")[0])
+        found = self.resume()
+        self.assertEqual((found["checks"], found["code-review"], found["cross-review"]), ("passed", "pending", "passed"))
+        self.gates("record", "1", "code-review", "passed", "--since", "origin/main")
+        self.ralph()
+        self.resume(code=0)
+        self.assertEqual(self.calls("build"), [])
+
+    def test_a_lost_record_of_the_cross_review_needs_you(self):
+        self.ralph()
+        ledgers = list((self.repo / ".git/dev-cross-review").glob("*.json"))
+        self.assertTrue(ledgers)
+        for path in ledgers:
+            path.unlink()
+        self.plan()
+        self.assertIn("Needs you: cross-review: There is no saved result", self.ralph(code=2))
+
+    def test_a_review_that_could_not_be_repeated_needs_you(self):
+        self.ralph()
+        (self.repo / ".git/dev-gates/1.json").unlink()
+        for path in (self.repo / ".git/dev-cross-review").glob("*.json"):
+            path.unlink()
+        for gate in ("code-review", "cross-review"):
+            self.gates("record", "1", gate, "unavailable", "--note", f"no {gate}er")
+        self.plan()
+        for _ in range(2):
+            out = self.ralph(code=2)
+            for gate in ("code-review", "cross-review"):
+                self.assertIn(f"Needs you: {gate}: It could not be run: no {gate}er", out)
+                self.assertIn(f"- {gate}: It could not be run", self.github["pr"]["body"].split("## Review")[0])
 
     def test_unresolved_findings_survive_a_lost_state(self):
         self.plan(review=[{"findings": [finding(f"still odd {n}")]} for n in range(6)])

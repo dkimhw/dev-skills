@@ -80,7 +80,7 @@ The limits are in `factory.json`.
 ## 4. Report
 
 - The pull request's link, and which tickets are in it
-- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run, failing CI, a conflict with the base branch
+- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run or have no saved result for this code, failing CI, a conflict with the base branch
 - For a handed-over ticket: once the user has answered on the ticket, they remove `ready-for-human` and run the command again. The same pull request is updated
 
 The tickets close when the user merges.

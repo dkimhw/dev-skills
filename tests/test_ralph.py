@@ -1574,7 +1574,7 @@ class MovingBase(Ralph):
         self.git("commit", "-q", "--amend", "-m", "First\n\nRalph-Ticket: 2", cwd=self.work)
         self.other_work({"shared.py": "theirs\n"})
         self.plan([{"write": {}, "outcome": {"notes": "KEPT THEIRS"}}])
-        self.ralph()
+        self.assertIn("Needs you: code-review: ", self.ralph(code=2))  # nobody reviewed the commit as it was amended
         self.assertEqual((self.show("shared.py"), len(self.calls("build"))), ("theirs", 1))
         self.assertEqual([("kept everything as git merged it" in c["diff"], "+theirs" in c["diff"]) for c in self.calls("review")], [(True, True)] * 2)
         self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])

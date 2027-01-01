@@ -273,13 +273,13 @@ class Ralph:
     def confirm_issue(self):
         """Raise if a person put the spec on hold, or took back an approval that was there. Each step asks, because a run takes hours."""
         labels = self.tracker.spec()["labels"]
+        approval = gates.approval_now(self.id, labels, self.evidence.read().get("approval"))
+        if approval.result == "passed":  # saved before anything can stop the run, or it would not be missed once it is gone
+            self.evidence.approved()
         if HUMAN in labels:
             raise Stop(f"#{self.id} waits for a person (`{HUMAN}`), so nothing more is built or published. Only the user removes that label")
-        approval = gates.approval_now(self.id, labels, self.evidence.read().get("approval"))
         if approval.result == "failed":
             raise Stop(f"{approval.text}, so nothing more is built or published. Only the user can approve it again")
-        if approval.result == "passed":
-            self.evidence.approved()
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
@@ -1379,10 +1379,15 @@ class Ralph:
         own = [f for work in self.works() for f in work["findings"]] + self.state["finish"].get("review", {}).get("findings", [])
         named = {(f["location"], f["problem"]) for f in own if f["state"] in ("unresolved", "escalated", "open")}
         left = []
+        # A cross-review is not repeated for what came after it, such as a CI fix, and the description says so. One without a result is missing.
+        later = self.state["finish"].get("reviewed") != self.head() and any(e["result"] in gates.RAN for e in saved.entries(gates.CROSS))
         for gate in found:
             left += [f"{gate.name} {f['id']} ({f['severity']}, {f['state']}) at {plain(f['location'])}: {plain(f['problem'])}"
                      for f in gate.findings if (f["location"], f["problem"]) not in named]
-            if gate.reworded or gate.result == "failed" and not gate.findings or gate.name == gates.CHECKS and gate.result == "unavailable":
+            missing = gate.result == "unavailable" or gate.result == "pending" and not (gate.name == gates.CROSS and later)
+            if gate.name == gates.CROSS and self.state["finish"].get("review", {}).get("reason"):
+                missing = False  # `needs_you` says that this run could not get one
+            if missing or gate.reworded or gate.result == "failed" and not gate.findings:
                 left.append(f"{gate.name}: {plain(gate.text)}")
         return left
 
@@ -1542,6 +1547,18 @@ class Ralph:
                 found.append(f"{text}: {', '.join(names[:8])}" + (f" and {len(names) - 8} more" if len(names) > 8 else ""))
         return found
 
+    def prove_checks(self):
+        """Run the checks again if no saved result covers the finished branch. `held_open` reports what they answer."""
+        try:
+            unproven = gates.Resume(self.root, self.id, self.base).checks().result == "pending"
+        except (gates.Failure, worktree.Failure, cross_review.Failure):
+            return  # `held_open` reports that too
+        if unproven:
+            say("Running the checks, because no saved result covers the finished branch")
+            self.deadline = float("inf")  # no builder's time is left to count
+            self.checked()
+            self.drop_unstaged()
+
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
@@ -1560,6 +1577,7 @@ class Ralph:
             self.save()
         else:
             self.update()  # the base may have moved since, and then the checks no longer say that this fits it
+        self.prove_checks()
         self.tidy()
         if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \
                 subprocess.run(["gh", "repo", "view"], cwd=self.root, capture_output=True).returncode:
@@ -1601,13 +1619,16 @@ class Ralph:
 
     def respect_closed(self):
         """A person who closed the draft does not want another one from the same work."""
-        if self.tracker.kind != "github" or not (own := own_pr(self.state)):
+        own, local = own_pr(self.state), self.tracker.kind != "github"
+        if not own and not local:
             return
         ours = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "all", "--json", "url,state,headRefOid"))
-        if any(pr["url"] == own and pr["state"] == "CLOSED" and git(
-                "merge-base", "--is-ancestor", pr["headRefOid"], "HEAD", cwd=self.work, check=False) is not None for pr in ours):
-            raise Busy(f"{own} was closed without merging, so nothing was pushed. Reopen it to go on with it. To start over, delete "
-                       f"the branch {self.branch} and its worktree")
+        for pr in ours:
+            # The draft of a local spec is recorded only in the state, which can be lost. Then its commits tell whose it is.
+            if pr["state"] == "CLOSED" and (local or pr["url"] == own) and git(
+                    "merge-base", "--is-ancestor", pr["headRefOid"], "HEAD", cwd=self.work, check=False) is not None:
+                raise Busy(f"{pr['url']} was closed without merging, so nothing was pushed. Reopen it to go on with it. To start over, delete "
+                           f"the branch {self.branch} and its worktree")
 
     def opening(self, text):
         """The description of a new pull request."""
