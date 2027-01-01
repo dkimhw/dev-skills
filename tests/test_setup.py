@@ -1,6 +1,8 @@
 """Runs setup_repo.py in temporary repos, with fake CLIs on the PATH."""
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,6 +73,27 @@ class Setup(unittest.TestCase):
     def test_local_tracker(self):
         self.run_script("write", "--tracker", "local", "--second-provider", "yes", "--guide", "AGENTS.md")
         self.assertIn(".scratch/", self.files()["docs/agents/issue-tracker.md"])
+
+    def test_ralph_reads_local_files_written_as_the_guide_shows(self):
+        self.run_script("write", "--tracker", "local", "--second-provider", "yes", "--guide", "AGENTS.md")
+        guide = self.files()["docs/agents/issue-tracker.md"]
+        examples = re.findall(r"```markdown\n(.*?)```", guide, re.S)
+        self.assertEqual(len(examples), 2, "the guide shows a spec and a ticket")
+        folder = self.repo / ".scratch/addresses"
+        (folder / "issues").mkdir(parents=True)
+        (folder / "spec.md").write_text(examples[0])
+        (folder / "issues/01-save.md").write_text("# Save an address\n\nStatus: done\nBlocked by: none\n")
+        (folder / "issues/02-list.md").write_text(examples[1])
+
+        found = importlib.util.spec_from_file_location("ralph_tracker", SCRIPT.parents[2] / "ralph/scripts/tracker.py")
+        module = importlib.util.module_from_spec(found)
+        found.loader.exec_module(module)
+        tracker = module.open_tracker(self.repo, ".scratch/addresses")
+        self.assertEqual(tracker.spec()["title"], "Saved addresses")
+        ticket = tracker.tickets()[1]
+        self.assertEqual((ticket["id"], ticket["title"], ticket["labels"], ticket["closed"]),
+                         ("addresses-02", "List saved addresses", ["none"], False))
+        self.assertEqual(ticket["blockers"], [{"id": "addresses-01", "closed": True}])
 
     def fake(self, name, body):
         (self.bin / name).write_text(f"#!/bin/sh\n{body}\n")
