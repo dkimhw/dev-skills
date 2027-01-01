@@ -371,6 +371,7 @@ class Ralph:
         except worktree.Failure as error:
             print(f"worktree: {error}", file=sys.stderr)
             raise Stop("the worktree could not be made")
+        self.confirm_consent()  # another process may have fetched since the builder was chosen
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
@@ -425,6 +426,7 @@ class Ralph:
             self.fetch(self.base.removeprefix("origin/"), check=True)
         if git("merge-base", "--is-ancestor", merged["mergeCommit"]["oid"], self.base, cwd=self.work, check=False) is None:
             raise Busy(f"{own} is not yet in {self.base}")
+        self.confirm_consent()
         self.read_config()  # the updated base may have changed setup or the checks
         branch = f"{self.id}-{spec_slug(self.spec_title, merged['number'])}"
         git("checkout", "--no-overwrite-ignore", "--no-track", "-b", branch, self.base, cwd=self.work)
@@ -468,6 +470,12 @@ class Ralph:
         if not good:
             raise RemoteError(f"no working sandbox to build in. agy: {why}. See setup")
         self.builder = "agy"
+
+    def confirm_consent(self, at=None):
+        """Stop an agy run if the base it goes on from, which may be newer than at the start, no longer agrees to a second provider."""
+        if self.builder == "agy" and not cross_review.agreed(
+                git("show", f"{at or self.base}:docs/agents/reviewers.md", cwd=self.root, check=False)):
+            raise Stop(f"--builder agy cannot go on: docs/agents/reviewers.md on {self.base} no longer agrees to a second provider")
 
     def choose_builder(self):
         if self.args.builder == "agy":
@@ -1203,6 +1211,7 @@ class Ralph:
             say(f"  Could not fetch {target}")
             return "stuck"
         base = git("rev-parse", f"{self.base}^{{commit}}", cwd=self.work)
+        self.confirm_consent(base)
         if git("merge-base", "--is-ancestor", base, "HEAD", cwd=self.work, check=False) is not None:
             finish.pop("stuck", None)
             return "current"
@@ -1476,8 +1485,9 @@ class Ralph:
             spec.flush()
             while (number := review["next"]) and number <= cross_review.MAX_ROUNDS:
                 say(f"Cross-review, round {number}")
-                command = ["diff", "--base", self.base, "--spec", spec.name, "--author", self.state.get("author") or self.builder, "--author-model",
-                           self.state["model"] or "unknown", *(["--restart"] if number == 1 else [])]
+                author = self.state.get("author") or self.builder
+                command = ["diff", "--base", self.base, "--spec", spec.name, "--author", author, "--author-model",
+                           self.state["model"] or "unknown", *agy_builder.reviewer_options(author), *(["--restart"] if number == 1 else [])]
                 report = call(*command, *excluded)
                 if "the limit is" in report.get("error", "") and lockfiles and not excluded:
                     excluded = lockfiles  # too big with them; the report says they were left out

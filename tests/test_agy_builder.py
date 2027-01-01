@@ -177,6 +177,38 @@ class InRalph(Agy, test_ralph.Ralph):
         self.assertIn(f"cross-reviewed by {ASTRA} only, and dev.neonReviewModel is gpt-other", self.agy(code=1))
         self.assertEqual((self.lines("agy-log"), self.lines("log")), ([], []))
 
+    def test_a_reviewer_changed_during_the_run_is_not_used(self):
+        self.issues({"2": {"title": "First"}})
+        self.config(["git config --local dev.neonReviewModel gpt-other"], commit=True)  # the checks run after the start
+        self.assertIn(f"needs {ASTRA}, and gpt-other is selected", self.agy(code=2))
+        self.assertEqual(self.subjects(), ["First (#2)"])
+        self.assertEqual(self.lines("log"), [])
+        self.assertIn("The cross-review was not run", self.github["pr"]["body"])
+
+    def withdraw_consent(self):
+        """On origin only, so that the clone learns of it when ralph fetches."""
+        test_ralph.MovingBase.other_work(self, {"docs/agents/reviewers.md": test_ralph.REVIEWERS.replace("@CONSENT@", "no")})
+
+    def test_a_newer_base_without_consent_is_not_merged_or_reviewed(self):
+        self.issues({"2": {"title": "First"}})
+        self.agy("--ticket", "2")
+        head, asked = self.git("rev-parse", "HEAD", cwd=self.work), len(self.asked("build", "review", "notes"))
+        self.withdraw_consent()
+        self.assertIn("no longer agrees to a second provider", self.agy(code=1))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.work), head)
+        self.assertEqual(len(self.asked("build", "review", "notes")), asked)
+        self.assertEqual((self.lines("log"), "pr" in self.github), ([], False))
+
+    def test_does_not_continue_after_a_partial_merge_on_a_base_without_consent(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second", "labels": ["ready-for-human"]}})
+        self.agy(code=2)
+        merged, asked = self.squash_partial(self.work), len(self.asked("build", "review", "notes"))
+        self.withdraw_consent()
+        self.issues({"2": {"title": "First", "state": "CLOSED", "merged_prs": [merged]}, "3": {"title": "Second"}})
+        self.assertIn("no longer agrees to a second provider", self.agy(code=1))
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.work), "1-the-spec")
+        self.assertEqual(len(self.asked("build", "review", "notes")), asked)
+
     def test_continues_after_agy_failed_during_the_reviews(self):
         def state():
             return json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())
@@ -314,6 +346,13 @@ class Driving(unittest.TestCase):
         with self.assertRaises(containment.NoAnswer):
             self.drive(self.step("run", "\ud800"), self.step("run", "  "), None, run=ran.append)
         self.assertEqual(ran, [])
+
+    def test_escaped_characters_in_the_final_answer_are_checked_after_decoding(self):
+        for bad in (r'"a\u0000b"', r'"\ud800"', r'{"list": [{"deep": "\udfff"}]}', r'{"key\u0000": 1}', r'[{"\ud800": 1}]'):
+            with self.subTest(bad), self.assertRaisesRegex(containment.NoAnswer, "null byte or invalid Unicode"):
+                agy_builder.read_outcome(bad, lambda outcome: True)
+        good = r'{"emoji \ud83d\ude00": ["a literal \\u0000", 1, null]}'
+        self.assertEqual(agy_builder.read_outcome(good, lambda outcome: True), {"emoji \U0001f600": ["a literal \\u0000", 1, None]})
 
     def test_a_spent_quota_is_not_asked_again(self):
         with self.assertRaises(containment.NoAnswer):

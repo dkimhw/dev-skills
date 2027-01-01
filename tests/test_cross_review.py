@@ -488,6 +488,16 @@ class Neon(CrossReview):
         result, = self.neon()["results"]
         self.assertEqual((result["model"], result["effort"]), ("gpt-other", "high"))
 
+    def test_a_required_reviewer_is_checked_against_the_current_config(self):
+        required = ("--require-reviewer", "gpt-6.3-astra")
+        result, = self.diff(*required, author="agy", model="gemini-4-neon-high")["results"]
+        self.assertEqual(result["model"], "gpt-6.3-astra")
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-other")
+        result, = self.diff(*required, author="agy", model="gemini-4-neon-high", code=3)["results"]
+        self.assertEqual(result["status"], "not run")
+        self.assertIn("needs gpt-6.3-astra, and gpt-other is selected", result["reason"])
+        self.assertEqual(len(self.calls()), 1)
+
     def test_neon_spec(self):
         spec = self.tmp / "neon.md"
         spec.write_text("Build it.")
@@ -555,7 +565,7 @@ class OpusFallback(CrossReview):
 
     def test_astra_exhaustion_uses_opus_via_agy(self):
         self.answers("codex limit", "codex limit", answer())
-        report = self.diff(author="agy", model=self.neon)
+        report = self.diff("--require-reviewer", "gpt-6.3-astra", author="agy", model=self.neon)
         result, = report["results"]
         self.assertEqual((result["provider"], result["model"]), ("Anthropic", self.opus))
         self.assertEqual([c["cli"] for c in self.calls()], ["codex", "codex", "agy"])

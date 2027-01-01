@@ -820,7 +820,7 @@ class Factory(Rework):
                 file.write(draft_body(draft))
                 file.flush()
                 report = call("spec", "--spec", file.name, "--author", author, "--author-model", model,
-                              *(["--restart"] if number == 1 else []))
+                              *agy_builder.reviewer_options(author), *(["--restart"] if number == 1 else []))
             results = report.get("results", [{"status": "not run", "reason": report.get("error")}])
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:

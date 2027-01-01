@@ -5,6 +5,7 @@ step: a command, which ralph runs in the container it also uses for checks, or t
 is only what is put in the next prompt.
 """
 import json
+import re
 from pathlib import Path
 
 import cross_review
@@ -40,25 +41,44 @@ def clip(text, size=OUTPUT):
     return text if len(text) <= size else f"{text[:half]}\n[... cut here ...]\n{text[-half:]}"
 
 
+def reviewer_options(author):
+    """What holds cross_review.py to the reviewer this builder needs, because the Git config may have changed since the start."""
+    return ["--require-reviewer", REVIEWER] if author == "agy" else []
+
+
+def unusable_text(value):
+    """Whether any string in this, keys included, has a null byte or is not valid Unicode."""
+    left = [value]
+    while left:
+        part = left.pop()
+        if isinstance(part, dict):
+            left += [*part, *part.values()]
+        elif isinstance(part, list):
+            left += part
+        elif isinstance(part, str) and re.search(r"[\x00\ud800-\udfff]", part):
+            return True
+    return False
+
+
 def read_step(answer):
     if not isinstance(answer, dict) or set(answer) != {"action", "content"} or answer["action"] not in ("run", "finish") \
             or not isinstance(answer["content"], str):
         raise NoAnswer("it was not a step with `action` and `content`")
     content = answer["content"]
-    try:
-        content.encode()
-    except UnicodeEncodeError:
-        raise NoAnswer("`content` is not valid text")
-    if not content.strip() or "\0" in content:
-        raise NoAnswer("`content` is empty or has a null byte")
+    if unusable_text(content):
+        raise NoAnswer("`content` has a null byte or is not valid Unicode")
+    if not content.strip():
+        raise NoAnswer("`content` is empty")
     return answer["action"], content
 
 
 def read_outcome(content, valid):
     try:
         outcome = json.loads(content)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise NoAnswer(f"`content` of `finish` is not JSON: {error}")
+    if unusable_text(outcome):  # escapes in the JSON only become these characters once it is decoded
+        raise NoAnswer("the JSON in `content` of `finish` has text with a null byte or invalid Unicode")
     if not valid(outcome):
         raise NoAnswer("the JSON in `content` of `finish` does not match the schema, or is incomplete")
     return outcome

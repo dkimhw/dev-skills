@@ -580,6 +580,8 @@ def one_round(args, subject, spec, root, path):
     try:
         reviewer = choose(args.author, args.author_model, config_text,
                           git("show", f"{base}:docs/agents/reviewers.md", check=False) if base else "")
+        if args.require_reviewer and reviewer[1] != args.require_reviewer:
+            raise NotRun(f"this review needs {args.require_reviewer}, and {reviewer[1] or reviewer[0]} is selected now")
         try_opus = opus_fallback(args.author, reviewer)
     except NotRun as error:
         reason = str(error)
@@ -648,6 +650,8 @@ def main():
         p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
         p.add_argument("--author", choices=["claude", "codex", "agy"], required=True, help="the CLI that did the work")
         p.add_argument("--author-model", required=True, help="the model that did the work, such as opus")
+        p.add_argument("--require-reviewer", metavar="MODEL",
+                       help="do not run if another model is selected; a configured quota fallback still applies")
         p.add_argument("--restart", action="store_true", help="forget earlier rounds")
     for name in ("settle", "status"):
         p = commands.add_parser(name)
