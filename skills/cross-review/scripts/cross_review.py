@@ -33,6 +33,7 @@ MAX_ROUNDS = 3
 BLIND = "COULD NOT READ THE REPOSITORY"
 MAX_DIFF = 400_000  # characters
 TIMEOUT = float(os.environ.get("DEV_REVIEW_TIMEOUT", 900))
+DEFAULT_PORTS = {"ssh": "22", "https": "443", "http": "80", "git": "9418"}
 SEVERITIES = ["blocker", "should-fix", "minor"]
 TEXT = {"type": "string"}
 FINDING = {"severity": {"type": "string", "enum": SEVERITIES}, "location": TEXT, "problem": TEXT,
@@ -57,6 +58,22 @@ def git(*args, check=True, cwd=None):
     if result.returncode and check:
         raise Failure(f"git {' '.join(args)}: {result.stderr.strip()}")
     return result.stdout if result.returncode == 0 else None
+
+
+def repository(root):
+    """The remote's address without a login or a default port, the same for each protocol. A local path stays as it is, and without
+    a remote it is the main checkout's folder."""
+    url = (git("remote", "get-url", "origin", cwd=root, check=False) or "").strip()
+    if not url:
+        return str(containment.git_folder(root).parent)
+    if remote := re.match(r"([\w+.-]+)://(?:[^/]*@)?(\[[^]]*\]|[^/:]*)(?::(\d+))?(.*)", url):
+        scheme, host, port, path = remote.groups()
+        if scheme == "file":
+            return url
+        return (host + (f":{port}" if port and port != DEFAULT_PORTS.get(scheme) else "") + path).removesuffix(".git")
+    if short := re.match(r"(?:[^/@]*@)?([^/:]+):(.*)", url):  # host:path, which cannot name a port
+        return f"{short[1]}/{short[2]}".removesuffix(".git")
+    return url
 
 
 def default_branch():
@@ -528,7 +545,8 @@ def revision(base, root):
             made = subprocess.run(["git", *command], cwd=root, env=dict(os.environ, GIT_INDEX_FILE=str(index)), capture_output=True, text=True)
             if made.returncode:
                 raise Failure(f"could not tell which files are reviewed: {made.stderr.strip()}")
-    return {"from": git("merge-base", base, "HEAD").strip(), "tree": made.stdout.strip(), "head": git("rev-parse", "HEAD").strip()}
+    return {"repository": repository(root), "from": git("merge-base", base, "HEAD").strip(), "tree": made.stdout.strip(),
+            "head": git("rev-parse", "HEAD").strip()}
 
 
 def copy_tracked(root, folder):

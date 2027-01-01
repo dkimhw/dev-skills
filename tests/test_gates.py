@@ -1,10 +1,12 @@
 """Resumes work with gates.py in fresh processes: fake `gh` data, a real git, and nothing remembered. No model is called."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import test_ralph
 from tests.test_ralph import ROOT, finding
@@ -244,6 +246,103 @@ class Interactive(Gates):
         self.update(pr={"baseRefName": "release"})
         self.assertEqual(self.resume()["code-review"], "pending")  # the work on main would now come along
 
+    def test_checks_for_another_target_branch_do_not_count(self):
+        self.git("push", "-q", "origin", "main:refs/heads/release")
+        self.move_main()
+        self.git("fetch", "-q", "origin")
+        self.git("reset", "-q", "--hard", "origin/main", cwd=self.work)
+        self.finished()
+        self.update(pr={"baseRefName": "release"})  # older, so all of it is in the branch already
+        found = self.resume()
+        self.assertEqual((found["base"], found["checks"]), ("passed", "pending"))
+        self.assertIn("they were run for main", self.text)
+        self.assertIn("checks 1 --base origin/release`", self.next)
+        self.gates("checks", "1", "--base", "origin/release")
+        self.assertEqual(self.resume()["checks"], "passed")
+
+    def test_a_pass_of_other_commands_is_not_one_of_the_checks(self):
+        self.write()
+        quick = ("checks", "1", "--run", "echo quick")
+        self.gates(*quick)
+        self.assertEqual(self.resume()["checks"], "pending")
+        self.assertIn("without `true`, which main lists", self.text)
+        self.gates("checks", "1")
+        self.gates(*quick)  # and it takes nothing back
+        self.assertEqual(self.resume()["checks"], "passed")
+        self.gates("checks", "1", "--run", "false", code=2)
+        self.gates(*quick)
+        self.assertEqual(self.resume()["checks"], "failed")
+
+    def test_checks_that_could_not_be_repeated_do_not_count_any_more(self):
+        flag = self.tmp / "flag"
+        self.config([f"test ! -f {flag} || echo more >> a.py"], commit=True)
+        self.git("reset", "-q", "--hard", "origin/main", cwd=self.work)
+        self.write()
+        self.gates("checks", "1")
+        flag.touch()
+        self.gates("checks", "1", code=2)
+        self.write()
+        self.assertEqual(self.resume()["checks"], "unavailable")
+        flag.unlink()
+        self.gates("checks", "1")
+        self.assertEqual(self.resume()["checks"], "passed")
+
+    def test_results_of_another_repository_prove_nothing(self):
+        self.finished()
+        self.cross_review("--issue", "1")
+        self.update(issue={"labels": ["ready-for-agent"]})
+        self.resume(code=0)
+        shutil.copytree(self.tmp / "origin", self.tmp / "other")
+        self.git("remote", "set-url", "origin", str(self.tmp / "other"))
+        self.update(issue={"labels": []})
+        found = self.resume()
+        self.assertEqual({found[g] for g in ("checks", "code-review", "cross-review")}, {"pending"})
+        self.assertEqual(found["approval"], "skipped")  # it was the other one's that had it
+        self.assertIn("the saved file is about another repository", self.text)
+        self.gates("checks", "1")
+        self.assertEqual(self.resume()["checks"], "passed")
+
+    def test_one_repository_has_several_addresses(self):
+        for same in ("https://me:secret@github.com/o/r.git", "git@github.com:o/r.git", "ssh://git@github.com:22/o/r"):
+            self.git("remote", "set-url", "origin", same)
+            self.assertEqual(cross_review.repository(self.repo), "github.com/o/r")
+        for url, expected in (("git@github.com:o/other.git", "github.com/o/other"),
+                              ("https://me:p@ss@git.example:443/o/r.git", "git.example/o/r"),
+                              ("https://me:secret@git.example:8443/o/r.git", "git.example:8443/o/r"),
+                              ("ssh://git@git.example:2222/o/r.git", "git.example:2222/o/r"),
+                              ("ssh://git@git.example:443/o/r.git", "git.example:443/o/r"),  # the default of another protocol
+                              ("git@git.example:2222/o/r.git", "git.example/2222/o/r"),  # a folder, not a port
+                              ("ssh://git@[::1]:2222/o/r", "[::1]:2222/o/r"),
+                              *((path, path) for path in ("/srv/a:22/r.git", "../me@here/r.git", "file:///srv/r.git"))):
+            self.git("remote", "set-url", "origin", url)
+            self.assertEqual(cross_review.repository(self.repo), expected)
+
+    def test_open_findings_stay_with_the_repository_they_were_found_in(self):
+        about = {"from": "a", "head": "b", "kind": "cross-provider", "model": "m", "excluded": [], "scope": {}, "at": ""}
+        found = (("F1", "blocker"), ("F2", "minor"), ("F3", "blocker"), ("F4", "blocker"))  # F4 is from before rounds named a revision
+        covered = (("one", "1", ["F1"]), ("two", "2", ["F3"]), ("two", "3", []), ("one", "4", []))
+        ledger = {"rounds": 4, "findings": [{"id": i, "severity": severity, "state": "escalated"} for i, severity in found],
+                  "covered": [{**about, "repository": where, "tree": tree, "findings": ids} for where, tree, ids in covered]}
+        with mock.patch.object(cross_review, "ledger_path"), mock.patch.object(cross_review, "load", return_value=ledger):
+            for name, expected in (("one", {"1": ["F1"], "4": ["F1", "F4"]}), ("two", {"2": ["F3"], "3": ["F3", "F4"]}), ("three", {})):
+                self.assertEqual({e["tree"]: [f["id"] for f in e["findings"]] for e in gates.cross_entries(["x"], name)}, expected)
+
+    def test_saved_work_whose_commit_is_gone_can_still_be_named(self):
+        self.write()
+        self.commit()
+        gone = self.git("rev-parse", "HEAD", cwd=self.work)
+        self.gates("checks", "1")
+        self.gates("record", "1", "code-review", "passed")
+        self.git("reset", "-q", "--hard", "HEAD^", cwd=self.work)
+        self.git("update-ref", "-d", "ORIG_HEAD", cwd=self.work)
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("prune", "--expire=now")
+        self.assertIsNone(gates.commit_at(gone, self.repo))
+        self.write("two\n")
+        found = self.resume()
+        self.assertEqual((found["checks"], found["code-review"]), ("pending", "pending"))
+        self.assertIn(f"at or after {gone[:9]}, which is not here any more", self.text)
+
     def test_withdrawn_approval(self):
         self.finished()
         self.update(issue={"labels": ["ready-for-agent"]})
@@ -344,6 +443,20 @@ class Interactive(Gates):
             self.update(pr={"statusCheckRollup": [check], "reviews": [{**review, **change}], "reviewDecision": decision})
             self.assertEqual(self.resume(code=0 if expected == "passed" else 2)["reviews on GitHub"], expected)
 
+    def test_a_fix_for_ci_is_checked_reviewed_and_committed_first(self):
+        self.finished()
+        self.update(pr={"statusCheckRollup": [{"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1",
+                                               "status": "COMPLETED", "conclusion": "FAILURE"}]})
+        self.assertEqual(self.resume()["CI"], "failed")
+        self.assertIn("Read the log", self.next)
+        for step, then in ((lambda: self.write("two\n"), "checks 1"),
+                           (lambda: self.gates("checks", "1"), "dev:code-review"),
+                           (lambda: self.gates("record", "1", "code-review", "passed"), "Commit what")):
+            step()
+            self.assertEqual(self.resume()["CI"], "pending")
+            self.assertIn(then, self.next)
+            self.assertRegex(self.kept, r"merge \(.*CI")
+
     def test_requested_changes_that_were_made_are_not_asked_for_again(self):
         self.finished()
         asked = self.git("rev-parse", "HEAD", cwd=self.work)
@@ -397,6 +510,21 @@ class Interactive(Gates):
         self.gates("record", "1", "code-review", "passed", "--since", "origin/main")
         self.gates("record", "1", "cross-review", "passed", "--since", "origin/main")
         self.resume(code=0)
+
+    def test_a_review_of_only_the_latest_work_does_not_hold_the_rest_against_a_new_ticket(self):
+        self.finished()
+        first = self.git("rev-parse", "HEAD", cwd=self.work)
+        db = self.github
+        db["issues"]["1"]["tickets"] = [2]
+        db["issues"]["2"] = {"title": "One more thing"}
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.write("two\n", "b.py")
+        for since, expected in ((first, "pending"), ("origin/main", "passed")):
+            for gate in ("code-review", "cross-review"):
+                self.gates("record", "1", gate, "passed", "--since", since)
+            found = self.resume()
+            self.assertEqual((found["code-review"], found["cross-review"]), (expected, expected))
+            self.assertEqual("#2 was added since" in self.text, expected == "pending")
 
     def test_going_offline_does_not_pass_a_review_that_was_pending(self):
         self.write()
@@ -456,6 +584,15 @@ class Interactive(Gates):
         self.gates("record", "1", "code-review", "passed")
         self.assertEqual(self.resume()["code-review"], "failed")
         self.assertIn("R1 (blocker, open)", self.text)
+
+    def test_since_is_read_in_the_worktree(self):
+        self.move_main()  # so that HEAD~1 of the main checkout is where the branch began
+        for name in ("a.py", "b.py"):
+            self.write(name=name)
+            self.commit()
+        for since, expected in (("HEAD~1", "pending"), ("HEAD~2", "passed")):
+            self.gates("record", "1", "code-review", "passed", "--since", since)
+            self.assertEqual(self.resume()["code-review"], expected)
 
     def test_commits_that_were_never_reviewed_are_named(self):
         fork = self.git("rev-parse", "HEAD", cwd=self.work)
@@ -809,6 +946,46 @@ class Unattended(Gates):
         self.assertEqual(self.resume()["work"], "pending")
         self.assertIn("Not built yet: #3", self.text)
 
+    def add_ticket(self):
+        db = self.github
+        db["issues"]["3"] = {"title": "Second"}
+        db["issues"]["1"]["tickets"].append(3)
+        (self.fake / "github.json").write_text(json.dumps(db))
+
+    def test_a_session_on_ralphs_branch_does_not_hide_a_new_ticket(self):
+        self.ralph()
+
+        def session(since, name):
+            (self.work / name).write_text("more\n")
+            for gate in ("code-review", "cross-review"):
+                self.gates("record", "1", gate, "passed", "--since", since)
+            self.git("add", name, cwd=self.work)
+            self.git("commit", "-qm", "By hand", cwd=self.work)
+
+        def reviews(expected):
+            found = self.resume()
+            self.assertEqual((found["code-review"], found["cross-review"]), (expected, expected), self.text)
+            self.assertEqual("#3 was added since" in self.text, expected == "pending")
+        session("HEAD", "b.py")
+        reviews("passed")  # every ticket was known
+        self.git("reset", "-q", "--hard", "HEAD^", cwd=self.work)
+        self.add_ticket()
+        reviews("passed")  # Ralph's own reviews of the part it built, and `work` names the rest
+        self.assertIn("Not built yet: #3", self.text)
+        session("HEAD", "c.py")
+        reviews("pending")
+        session("origin/main", "d.py")
+        reviews("passed")
+
+    def test_a_ticket_that_ralph_builds_after_a_session_is_reviewed(self):
+        self.ralph()
+        self.gates("record", "1", "code-review", "passed", "--since", "origin/main")
+        self.add_ticket()
+        self.assertEqual(self.resume()["code-review"], "pending")
+        self.plan()
+        self.ralph()
+        self.assertEqual(self.resume(code=0)["code-review"], "passed")
+
     def partly_merged(self, labels=()):
         """#2 was built and its draft merged, while #3 waited for a person."""
         self.issues({"2": {"title": "First"}, "3": {"title": "Second", "labels": ["ready-for-human"]}})
@@ -920,6 +1097,19 @@ class Unattended(Gates):
         self.update(pr={"state": "CLOSED"})
         self.assertIn("was closed without merging", self.ralph(code=1))
         self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.lines("gh-log")), 1)
+
+    def test_a_closed_draft_whose_reply_was_lost_is_not_opened_again(self):
+        self.issues({"2": {"title": "First"}}, lost_reply=True)
+        self.assertIn("lost reply", self.ralph(code=1))
+        self.update(pr={"state": "CLOSED"})
+        for lost in (False, True):
+            if lost:
+                for name in ("state.json", "draft.json"):
+                    (self.repo / ".git/dev-ralph/1" / name).unlink()
+            self.assertIn("was closed without merging", self.ralph(code=1))
+        self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.lines("gh-log")), 1)
+        self.update(pr={"isCrossRepository": True})  # a fork's branch of the same name says nothing about this one
+        self.ralph()
 
     def test_a_handover_comment_whose_reply_was_lost_is_not_repeated(self):
         self.plan([{"outcome": {"status": "needs_human", "question": "Which?"}}])

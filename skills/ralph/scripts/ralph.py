@@ -699,14 +699,14 @@ class Ralph:
         self.evidence.add(gate, result, git("write-tree", cwd=self.work), start=merge["before"] if merge else self.head(), head=self.head(),
                           merging=merge and merge["base"],
                           base=git("rev-parse", f"{self.base}^{{commit}}", cwd=self.work), scope=scope, by="ralph", branch=self.branch,
-                          base_ref=self.base, repository=gates.repository(self.root), **more)
+                          base_ref=self.base, **more)
 
     def checked(self):
         """Run the checks and save what they answered. Returns what failed, or None."""
         self.changed_by_checks = ""
         failure = self.run_checks()
         changed = self.changed_by_checks  # one that repairs the files says nothing about them as they are committed
-        self.note(gates.CHECKS, "failed" if failure else "unavailable" if changed else "passed", detail=plain(
+        self.note(gates.CHECKS, "failed" if failure else "unavailable" if changed else "passed", commands=self.checks, detail=plain(
             failure.splitlines()[0] if failure else changed) or ", ".join(f"`{c}`" for c in self.checks))
         return failure
 
@@ -1719,13 +1719,10 @@ class Ralph:
 
     def respect_closed(self):
         """A person who closed the draft does not want another one from the same work."""
-        own, local = own_pr(self.state), self.tracker.kind != "github"
-        if not own and not local:
-            return
-        ours = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "all", "--json", "url,state,headRefOid"))
-        for pr in ours:
-            # The draft of a local spec is recorded only in the state, which can be lost. Then its commits tell whose it is.
-            if pr["state"] == "CLOSED" and (local or pr["url"] == own) and git(
+        found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "all", "--json", "url,state,headRefOid,isCrossRepository"))
+        for pr in found:
+            # Its address may never have been saved, because the reply or the state was lost. So its commits tell whose it is.
+            if pr["state"] == "CLOSED" and not pr["isCrossRepository"] and git(
                     "merge-base", "--is-ancestor", pr["headRefOid"], "HEAD", cwd=self.work, check=False) is not None:
                 raise Busy(f"{pr['url']} was closed without merging, so nothing was pushed. Reopen it to go on with it. To start over, delete "
                            f"the branch {self.branch} and its worktree")

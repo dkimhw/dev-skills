@@ -14,6 +14,7 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -104,30 +105,28 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
 
 
-def repository(root):
-    """The remote's address without a login, or the folder."""
-    url = git("remote", "get-url", "origin", cwd=root, check=False)
-    return re.sub(r"(?<=://)[^/@]*@", "", url).removesuffix(".git") if url else str(root)
-
-
 class Evidence:
     """One file per issue in the clone's shared git folder, so it outlives sessions and worktrees."""
 
     def __init__(self, root, issue):
+        self.repository = cross_review.repository(root)
         self.path = containment.git_folder(root) / "dev-gates" / (re.sub(r"[^\w.-]+", "-", issue) + ".json")
-        self.damaged = False
+        self.lost = None  # why the saved file does not count
 
     def read(self):
-        """A file that cannot be read proves nothing."""
+        """A file that cannot be read proves nothing, and neither does one about the repository that origin was before."""
         try:
             data = json.loads(self.path.read_text())
             if not all({"gate", "result", "tree", "at", "findings"} <= set(e) for e in data["entries"]):
                 raise ValueError
-            return data
+            about = data.get("repository")
+            if about == self.repository or not about and not data["entries"]:
+                return data
+            self.lost = "is about another repository"
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError):
-            self.damaged = True
+            self.lost = "was damaged"
         return {"entries": []}
 
     @contextlib.contextmanager
@@ -135,21 +134,27 @@ class Evidence:
         self.path.parent.mkdir(exist_ok=True)
         with open(self.path.with_suffix(".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            before, self.lost = self.lost, None
             data = self.read()
-            if self.damaged and self.path.exists():
-                self.path.replace(self.path.with_suffix(".damaged"))
+            if self.lost:
+                self.path.replace(self.path.with_suffix(".set-aside"))
+            self.lost = self.lost or before
+            data["repository"] = self.repository
             yield data
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps(data, indent=2))
             temporary.replace(self.path)
 
-    def add(self, gate, result, tree, *, base, start=None, head=None, merging=None, detail="", findings=(), scope=None, by="session", **about):
-        """`start` is the commit that a review's diff began at; `base` is where the base branch was. `merging` is a commit that
-        was being merged in, so it is in the files but not in `head`. `about` describes the work."""
-        entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "merging": merging, "base": base, "detail": detail,
-                 "scope": scope or {}, "by": by, "at": now(), "findings": []}
+    def add(self, gate, result, tree, *, base, base_ref, start=None, head=None, merging=None, detail="", commands=None, findings=(),
+            scope=None, by="session", **about):
+        """`start` is the commit that a review's diff began at; `base` is where the base branch, `base_ref`, was. `merging` is a commit
+        that was being merged in, so it is in the files but not in `head`. `commands` are the checks that ran. `about` describes the work."""
+        entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "merging": merging, "base": base, "base_ref": base_ref,
+                 "detail": detail, "commands": commands, "scope": scope or {}, "by": by, "at": now(), "findings": []}
 
         def key(e):
+            if e["gate"] == CHECKS:  # the last answer of the same commands is the one that counts, also if it is none
+                return CHECKS, e["tree"], e.get("commands")
             return e["gate"], e.get("from"), e["tree"], e["result"] in RAN
         with self.edit() as data:
             for finding in findings:
@@ -159,7 +164,7 @@ class Evidence:
             if not all(e.get("by") == by == "ralph" for e in replaced):  # Ralph names again what is still open, a session only what is new
                 entry["findings"] = [f for e in replaced for f in e["findings"]] + entry["findings"]
             data["entries"] = [e for e in data["entries"] if key(e) != key(entry)] + [entry]
-            data.update(about)
+            data.update(about, base_ref=base_ref)
         return entry
 
     def approved(self):
@@ -168,24 +173,26 @@ class Evidence:
             data["approval"] = now()
 
 
-def cross_entries(subjects):
-    """The cross-review's own record, as evidence. Its rounds name the revision they covered."""
+def cross_entries(subjects, repository, by="session"):
+    """The cross-review's own record, as evidence. Its rounds name the repository and the revision they covered."""
     found = []
     for subject in subjects:
         try:
             ledger = cross_review.load(cross_review.ledger_path(subject), subject)
             known = {f["id"]: f for f in ledger["findings"]}
             rounds = [{**r, "detail": f"{r['kind']} review by {r['model']}" + (f", without {', '.join(r['excluded'])}" if r["excluded"] else ""),
-                       "findings": [known[i] for i in r["findings"]]} for r in ledger.get("covered", [])]
-            if not rounds and ledger["rounds"]:  # from before rounds were tied to a revision
+                       "findings": [known[i] for i in r["findings"]]} for r in ledger.get("covered", []) if r.get("repository") == repository]
+            elsewhere = {i for r in ledger.get("covered", []) if r.get("repository") not in (None, repository) for i in r["findings"]}
+            elsewhere -= {f["id"] for r in rounds for f in r["findings"]}
+            if "covered" not in ledger and ledger["rounds"]:  # from before rounds were tied to a revision
                 rounds = [{"from": None, "tree": None, "head": None, "at": "", "detail": "", "findings": []}]
         except (ValueError, KeyError, TypeError, cross_review.Failure):
             continue  # unreadable, so it proves nothing
         if rounds:  # a finding that waits for the user is not raised again, so it stays with the latest round
             last = rounds[-1]["findings"]
-            last += [f for f in known.values() if f["state"] in ("open", "escalated") and f not in last]
+            last += [f for f in serious(known.values()) if f["state"] in ("open", "escalated") and f not in last and f["id"] not in elsewhere]
         latest = {(r["from"], r["tree"]): r for r in rounds}  # a round that went over the same again replaces the one before
-        found += [{**r, "gate": CROSS, "result": "failed" if serious(r["findings"]) else "passed"} for r in latest.values()]
+        found += [{**r, "gate": CROSS, "by": by, "result": "failed" if serious(r["findings"]) else "passed"} for r in latest.values()]
     return found
 
 
@@ -257,6 +264,7 @@ class Resume:
         self.tree = tree_of(self.work) if self.work and self.head else self.tree_at(self.head)
         self.dirty = self.tree != self.tree_at(self.head)
         self.merging = commit_at("MERGE_HEAD", self.work) if self.work else None
+        self.target = self.base.removeprefix("origin/")  # the branch it goes into, by name
         self.tip = commit_at(self.base, self.root)
         self.fork = self.forked_from(self.tip)
 
@@ -303,7 +311,8 @@ class Resume:
     def entries(self, gate):
         found = [e for e in self.saved["entries"] if e["gate"] == gate]
         if gate == CROSS:
-            found += cross_entries([f"ralph-{self.id}", self.branch])
+            found += cross_entries([f"ralph-{self.id}"], self.evidence.repository, by="ralph")
+            found += cross_entries([self.branch], self.evidence.repository)
         return sorted(found, key=lambda e: e["at"], reverse=True)
 
     @staticmethod
@@ -323,18 +332,27 @@ class Resume:
         """The revision in words: the commit that holds these files, or the one they were changed from."""
         if not entry["tree"]:
             return "on an unrecorded revision"
-        held = dict(reversed(line.split()) for line in git("log", "-500", "--format=%H %T", self.head, entry["head"], cwd=self.root, check=False).splitlines())
-        return f"at {held[entry['tree']][:9]}" if entry["tree"] in held else f"on uncommitted work after {entry['head'][:9]}"
+        known = commit_at(entry["head"], self.root)  # git may have cleaned it up since
+        log = git("log", "-500", "--format=%H %T", self.head, *([known] if known else []), cwd=self.root)
+        held = dict(reversed(line.split()) for line in log.splitlines())
+        if entry["tree"] in held:
+            return f"at {held[entry['tree']][:9]}"
+        return f"on uncommitted work after {known[:9]}" if known else f"at or after {entry['head'][:9]}, which is not here any more"
 
     def unproven(self, gate, entries):
         if missing := next((e for e in entries if e["result"] == "unavailable" and e["tree"] == self.tree), None):
             return Gate(gate, "unavailable", f"It could not be run: {missing['detail']}")
         if latest := next((e for e in entries if e["result"] in RAN), None):
             return Gate(gate, "pending", f"The last result, {latest['result']}, is {self.at(latest)} and does not cover what is here now")
-        return Gate(gate, "pending", "There is no saved result" + (", because the saved file was damaged" if self.evidence.damaged else ""))
+        return Gate(gate, "pending", "There is no saved result" + (f", because the saved file {self.evidence.lost}" if self.evidence.lost else ""))
 
-    def checks_on_this(self):
-        return next((e for e in self.entries(CHECKS) if e["tree"] == self.tree and e["result"] in RAN), None)
+    def listed(self):
+        """The checks that the base branch asks for. Read from there, because the work must not change its own."""
+        config = git("show", f"{self.tip}:{worktree.CONFIG}", cwd=self.root, check=False) if self.tip else None
+        try:
+            return json.loads(config or "{}").get("checks") or []
+        except (ValueError, AttributeError):
+            raise Failure(f"{worktree.CONFIG} cannot be read on {self.target}")
 
     def had_base(self, entry):
         """Whether the base branch was in these files as far as it is now. Merging it can change that and none of the files."""
@@ -345,11 +363,27 @@ class Resume:
 
     def checks(self, moved=None, merged=False):
         """`merged` if the pull request was. Then the base branch holds the work, and there is nothing left to keep up with."""
-        entry = self.checks_on_this()
-        if not entry:
-            return self.unproven(CHECKS, self.entries(CHECKS))
-        if entry["result"] == "passed" and not moved and not merged and not self.had_base(entry):
-            moved = "the base branch was merged in after that"
+        entries = self.entries(CHECKS)
+        here = [e for e in entries if e["tree"] == self.tree]
+        try:
+            listed = [] if merged else self.listed()
+        except Failure as error:
+            return Gate(CHECKS, "unavailable", str(error))
+
+        def missing(e):
+            return [f"`{c}`" for c in listed if c not in (e.get("commands") or ())]
+        # The latest one decides, but a pass of other commands says nothing about the listed ones and takes nothing back.
+        entry = next((e for e in here if e["result"] != "passed" or not missing(e)), here[0] if here else None)
+        if not entry or entry["result"] == "unavailable":
+            return self.unproven(CHECKS, entries)
+        if entry["result"] == "passed" and not merged:
+            target = (entry.get("base_ref") or "an unknown branch").removeprefix("origin/")
+            if left := missing(entry):
+                moved = f"without {', '.join(left)}, which {self.target} lists"
+            elif target != self.target:
+                moved = f"they were run for {target}, and this goes into {self.target}"
+            elif not moved and not self.had_base(entry):
+                moved = "the base branch was merged in after that"
         if entry["result"] == "passed" and moved:
             return Gate(CHECKS, "pending", f"They passed {self.at(entry)}, but {moved}")
         return Gate(CHECKS, entry["result"], f"{self.at(entry)}: {entry['detail']}")
@@ -379,8 +413,11 @@ class Resume:
                               if scope and scope.get(i) != was and (i in scope or self.all_read or self.saved.get("scope"))})
             # Without any text to compare with, a code review can still be all there is to do offline. A cross-review needs the issue anyway.
             unknown = (scope or gate == CROSS) and not all(e.get("scope") for e in path)
-            # Ralph reviews each ticket as it builds it, and `committed` names those that are left.
-            added = [] if self.ralph or unknown else sorted(set(scope or ()) - {i for e in path for i in e.get("scope") or ()})
+            # Ralph reviews each ticket as it builds it, and `committed` names those that are left. But from the last review by anyone
+            # else on down, each has to know every ticket that Ralph did not build, or only the latest work was held against a new one.
+            built = {i for e in path if e.get("by") == "ralph" for i in e.get("scope") or ()}
+            below = itertools.dropwhile(lambda e: e.get("by") == "ralph", path)
+            added = [] if unknown else sorted({i for e in below for i in set(scope or ()) - built - set(e["scope"])})
             if changed or unknown or added:
                 gone = [i for i in changed if i not in scope]
                 why = f"{', '.join(map(self.tracker.ref, gone))} is not part of this any more" if gone else \
@@ -532,6 +569,8 @@ class Resume:
             return Gate("CI", "pending", "There is no open pull request to run it on")
         if pr["headRefOid"] != self.head:
             return Gate("CI", "pending", f"Its results are for {pr['headRefOid'][:9]}, not for what is here")
+        if self.dirty and pr["state"] == "OPEN":
+            return Gate("CI", "pending", f"Its results are for {self.head[:9]}, without the uncommitted changes")
         at, rollup = f"at {self.head[:9]}", pr["statusCheckRollup"] or []
         names = {"fail": [], "pending": [], "pass": []}
         for check in latest_checks(rollup):
@@ -583,7 +622,9 @@ class Resume:
 
     def base_branch(self, pr):
         """(gate, why the checks are out of date, if they are)."""
-        name = pr["baseRefName"] if pr and pr["state"] != "CLOSED" else self.base.removeprefix("origin/")
+        if pr and pr["state"] != "CLOSED":
+            self.target = pr["baseRefName"]
+        name = self.target
         if pr and pr["state"] == "MERGED":
             return Gate("base", "passed", f"It was merged into {name}"), None
         try:
@@ -677,13 +718,15 @@ class Resume:
         builder = " --builder agy" if last == "agy" else ""  # unnamed, another provider would go on with its work
         go_on = f"`python3 {SKILLS / runner / 'scripts' / runner}.py run {self.id}{builder}`"
         running = self.state.get("current")
+        target = "" if self.target == self.base.removeprefix("origin/") else f" --base origin/{self.target}"
+        check = f"`{here} checks {self.id}{target}`"
 
         def ids(name):
             return ", ".join(f["id"] for f in found[name].findings)
         conflict = ("base", "failed", f"Run {go_on}, which merges the base branch in." if self.ralph else
                     "Merge the base branch in and resolve the conflicts.")
         behind = ("base", "pending", f"Run {go_on}, which merges the base branch in." if self.ralph else
-                  f"Fetch and merge the base branch, then run `{here} checks {self.id}`.")
+                  f"Fetch and merge the base branch, then run {check}.")
         start = (found[CODE].since or "")[:9]
         since = f" --since {start}" if start else ""
         steps = [
@@ -691,7 +734,7 @@ class Resume:
             ("approval", "failed", "Stop, and ask the user. Only they can approve it again."),
             *([(PR, "passed", f"Go on with {go_on}, which builds what is left after the merge.")] if self.merged(gates) else []),
             (PR, "failed", "Stop, and ask the user what to do about the pull request. Do not open another."),
-            (CHECKS, "failed", f"Go on with {go_on}." if running else f"Fix what fails, then run `{here} checks {self.id}`."),
+            (CHECKS, "failed", f"Go on with {go_on}." if running else f"Fix what fails, then run {check}."),
             (CODE, "failed", f"Go on with {go_on}, which starts at {ids(CODE)}." if running else
              f"Settle {ids(CODE)}. Fix it, then check and review the new code. Or reject it with evidence, with `{here} settle {self.id} "
              "<finding> rejected --note <evidence>`. Only the user can reject a blocker."),
@@ -708,7 +751,7 @@ class Resume:
         for lack in ("pending", "unavailable"):  # these do not need GitHub
             if lack == "pending" and not self.dirty:
                 steps.append(behind)
-            steps += [(CHECKS, lack, f"Run `{here} checks {self.id}` in the worktree."),
+            steps += [(CHECKS, lack, f"Run {check} in the worktree."),
                       (CODE, lack, f"Run `dev:code-review` on everything since {start or 'the base branch'}, uncommitted work included, and save "
                        f"the outcome with `{here} record {self.id} {CODE} <result>{since}`.")]
         steps += [("work", "pending", "Commit what was checked and reviewed."), conflict, behind]
@@ -745,7 +788,7 @@ class Resume:
     def show(self):
         gates = self.gates()
         where = f"{self.branch} at {self.head[:9]}, {self.work or 'without a worktree'}" if self.head else "no branch"
-        print(f"{self.tracker.ref(self.id)} in {self.saved.get('repository') or repository(self.root)}: {where}")
+        print(f"{self.tracker.ref(self.id)} in {self.evidence.repository}: {where}")
         for gate in gates:
             print(f"  {gate.name}: {gate.result}. {gate.text}")
             for f in gate.findings:
@@ -786,20 +829,16 @@ class Session(Resume):
     def measure(self):
         super().measure()
         if not self.fork:
-            raise Failure(f"{self.branch} has nothing in common with {self.base}. Name its base branch with --base")
+            raise Failure(f"{self.branch} has nothing in common with {self.base} as it is here. Fetch that, or name its base branch with --base")
 
     def save(self, gate, result, **more):
         return self.evidence.add(gate, result, self.tree, base=self.tip, head=self.head, merging=self.merging, scope=self.scope(),
-                                 branch=self.branch, base_ref=self.base, repository=repository(self.root), **more)
+                                 branch=self.branch, base_ref=self.base, **more)
 
 
 def run_checks(root, args):
     session = Session(root, args.issue, args.base)
-    config = git("show", f"{session.base}:{worktree.CONFIG}", cwd=root, check=False)
-    try:
-        commands = args.commands or json.loads(config or "{}").get("checks")
-    except (ValueError, AttributeError):
-        raise Failure(f"{worktree.CONFIG} cannot be read on {session.base}")
+    commands = args.commands or session.listed()
     if not commands:
         raise Failure(f"{worktree.CONFIG} lists no checks on {session.base}. Name each with --run")
     result, detail = "passed", ", ".join(f"`{c}`" for c in commands)
@@ -815,7 +854,7 @@ def run_checks(root, args):
             result, detail = "unavailable", f"the files changed while `{command}` ran"
         if result != "passed":
             break
-    session.save(CHECKS, result, detail=detail)
+    session.save(CHECKS, result, detail=detail, commands=commands)
     print(result)
     return 0 if result == "passed" else 2
 
@@ -831,7 +870,7 @@ def record(root, args):
         raise Failure("a review has failed if it has a finding above minor, and only then. Give each with --finding")
     session = Session(root, args.issue, args.base)
     # Unless it is claimed, a review of uncommitted work says nothing about earlier commits, which may have findings open.
-    start = commit_at(args.since, root) if args.since else session.head if session.dirty else session.fork
+    start = commit_at(args.since, session.work) if args.since else session.head if session.dirty else session.fork
     if not start:
         raise Failure(f"there is no commit {args.since}")
     ran = [e for e in session.entries(args.gate) if e["result"] in RAN]
