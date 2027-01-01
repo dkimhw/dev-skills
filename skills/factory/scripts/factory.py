@@ -42,7 +42,7 @@ from daily import Daily  # noqa: E402
 from schedule import Schedule  # noqa: E402
 from rework import Rework  # noqa: E402
 from issue_claim import Busy, Claims, check_built, check_prs, children_of, merged_partial, recover_draft  # noqa: E402
-from ralph import UNATTENDED, HandOver, RemoteError, Stop, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
+from ralph import UNATTENDED, HandOver, RemoteError, Stop, agy_builder, containment, cross_review, ensure_claim_base, git, outage, plain, sandbox_check, say  # noqa: E402
 from tracker import HUMAN, TrackerError, label_names, open_tracker  # noqa: E402
 
 PREFLIGHT = shape(kind=choice("feature", "bug"), route=choice("build", "split", "send_back"), reason=TEXT)
@@ -820,7 +820,7 @@ class Factory(Rework):
                 file.write(draft_body(draft))
                 file.flush()
                 report = call("spec", "--spec", file.name, "--author", author, "--author-model", model,
-                              *(["--restart"] if number == 1 else []))
+                              *agy_builder.reviewer_options(author), *(["--restart"] if number == 1 else []))
             results = report.get("results", [{"status": "not run", "reason": report.get("error")}])
             missing = list(dict.fromkeys(r["reason"] for r in results if r["status"] != "reviewed"))
             if missing:
@@ -1286,7 +1286,7 @@ def main():
     queue = commands.add_parser("queue")
     queue.add_argument("name")
     queue.add_argument("issue")
-    queue.add_argument("--builder", choices=["claude", "codex"])
+    queue.add_argument("--builder", choices=["claude", "codex", "agy"])
     queue.add_argument("--model")
     queue.add_argument("--effort", choices=["minimal", "low", "medium", "high", "xhigh", "max"])
     queue.set_defaults(issues=[])
@@ -1307,8 +1307,9 @@ def main():
             p.add_argument("--workers", type=int, choices=(1, 2), default=1, help="concurrent issues (default: 1)")
             p.add_argument("--interval", type=int, default=60, help="seconds between polls (default: 60)")
         if name != "status":
-            p.add_argument("--builder", choices=["claude", "codex"], help="default: the first whose sandbox works")
-            p.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
+            p.add_argument("--builder", choices=["claude", "codex", "agy"],
+                           help="default: claude or codex, the first whose sandbox works. agy only if named")
+            p.add_argument("--model", help=f"the builder's model (default: opus, Codex's own default, or {containment.AGY_MODEL})")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
     args = parser.parse_args()
@@ -1316,6 +1317,8 @@ def main():
         parser.error("--interval must be positive")
     if bad := [n for n in args.issues if not re.fullmatch(r"#?\d+", n)]:
         parser.error(f"not an issue number: {bad[0]}")
+    if problem := agy_builder.refused(args):
+        parser.error(problem)
 
     def interrupt(*_):
         raise KeyboardInterrupt

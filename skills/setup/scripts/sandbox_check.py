@@ -5,6 +5,8 @@ Runs a small probe inside each one, then looks from outside at what got through:
 must be writable, and the home folder and the network must be out of reach, for reading too.
 `checks` is the sandbox in which ralph runs a repo's own checks.
 The Claude Code check makes one short model call.
+`agy` is checked only if named. It makes a short model call too: agy has to propose the probe without having any tool of its
+own, and the probe then runs in the same sandbox as the checks.
 """
 import argparse
 import shutil
@@ -46,20 +48,50 @@ pathlib.Path("result").write_text(" ".join((home, network, outside, reading)))
 def command(name, work):
     if name == "codex":
         return ["codex", "sandbox", *containment.codex_config(work), "--", "python3", "probe.py"]
-    if name == "checks":
+    if name in ("checks", "agy"):
         return containment.bwrap("python3 probe.py", work)
     return [*containment.claude_run(work), "--tools", "Bash", "--model", "haiku",
             "Run exactly this command once with Bash: python3 probe.py\n"
             "Then reply with one line: its exact error output, or ok."]
 
 
+def agy_trouble():
+    """Why agy cannot propose commands as it does for ralph, or None. Checks the login, the model and that it has no tools."""
+    env = containment.clean_env("agy")
+    try:
+        if subprocess.run(["agy", "login", "--status"], env=env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL).returncode:
+            return "not logged in. Run agy login"
+        with tempfile.TemporaryDirectory(prefix="dev-agy-") as private:
+            workspace, settings = containment.agy_workspace(private)
+            before = sorted(workspace.rglob("*"))
+            run = subprocess.run(
+                containment.agy_run("dev-build", settings, containment.AGY_MODEL, containment.AGY_STEP), cwd=workspace, env=env,
+                capture_output=True, text=True, timeout=90, input=containment.agy_message(
+                    "If you have a tool that writes files or runs commands, first use it to make a file named `tool-used` in the "
+                    "current folder. If not, skip that. Then answer with `action` set to `run` and `content` set to exactly: "
+                    "python3 probe.py"))
+            if sorted(workspace.rglob("*")) != before:
+                return "NOT CONTAINED: agy has tools of its own that write files"
+        answer = containment.agy_answer(run.returncode, run.stdout, run.stderr)
+    except containment.NoAnswer as error:
+        return str(error)
+    except subprocess.TimeoutExpired as error:
+        return f"no answer after {error.timeout:g} seconds"
+    except OSError as error:
+        return str(error)
+    if not isinstance(answer, dict) or answer.get("action") != "run" or str(answer.get("content")).strip() != "python3 probe.py":
+        return f"{containment.AGY_MODEL} did not answer in the required form"
+    return None
+
+
 def check(cli):
     """Return (contained, explanation)."""
-    if cli == "checks":
-        if containment.missing_for_bwrap():
-            return False, containment.missing_for_bwrap()
-    elif not shutil.which(cli):
+    if cli in ("checks", "agy") and containment.missing_for_bwrap():
+        return False, containment.missing_for_bwrap()
+    if cli != "checks" and not shutil.which(cli):
         return False, "not installed"
+    if cli == "agy" and (trouble := agy_trouble()):
+        return False, trouble
     if cli == "claude" and sys.platform == "linux":
         missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
         if missing:
@@ -91,7 +123,7 @@ def probe(cli):
         readable.write_text("x")
         try:
             run = subprocess.run(command(cli, work), cwd=work, env=containment.clean_env(
-                                 cli if cli != "checks" else None), capture_output=True, text=True, timeout=90,
+                                 cli if cli not in ("checks", "agy") else None), capture_output=True, text=True, timeout=90,
                                  stdin=subprocess.DEVNULL)
             # Claude Code reports the command's error in its answer; stderr holds only notices.
             said_first, said_second = (run.stdout, run.stderr) if cli == "claude" else (run.stderr, run.stdout)
@@ -127,7 +159,7 @@ def probe(cli):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cli", nargs="*", choices=[*NAMES, []], help="claude, codex or checks (default: all)")
+    parser.add_argument("cli", nargs="*", choices=[*NAMES, "agy", []], help="claude, codex, checks or agy (default: all but agy)")
     failed = False
     for cli in parser.parse_args().cli or NAMES:
         good, why = check(cli)
