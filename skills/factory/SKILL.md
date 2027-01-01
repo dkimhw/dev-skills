@@ -84,7 +84,7 @@ The local queue survives restarts. Submission starts no workers. The active `run
 
 Factory takes eligible requests in submission order, skipping blocked ones. Status shows the name, issue, wait time and, while waiting, the position and last known reason. Cancel by name before dispatch. Cancellation withdraws that request only. An independently watched GitHub label can still trigger work. To hold the issue itself, use `ready-for-human`. Queueing never grants approval or clears a hold.
 
-Explicit builder, model and effort settings travel with the job. Choose an effort your builder supports. `--builder agy` needs neither a model nor an effort, and refuses any but `gemini-4-neon-high` and `high`. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
+Explicit builder, model and effort settings travel with the job. A build that has started keeps its own builder and model. Choose an effort your builder supports. `--builder agy` needs neither a model nor an effort, and refuses any but `gemini-4-neon-high` and `high`. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
 
 ## Shared issue ownership
 
@@ -104,7 +104,26 @@ By default one issue runs at a time. `--workers 2` allows two independent issues
 
 With room to start work, Factory polls GitHub every 60 seconds (`--interval` sets the seconds). It checks again when a worker finishes. Name issue numbers to watch just those issues. One watcher owns the repository lock across linked worktrees, so a second `watch` or `run` exits. Use `status` from another terminal to see what is running, waiting or stopped.
 
-When a provider reaches its usage limit, a run goes on with the other one, as `ralph` does. For temporary network or service failures, or when no provider has usage left, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
+### Change the builder for new work
+
+From another terminal in any linked worktree, switch between Claude and Codex without restarting the watcher:
+
+```sh
+python3 <this skill's folder>/scripts/factory.py watch --workers 2 --builder claude
+python3 <this skill's folder>/scripts/factory.py builder codex
+python3 <this skill's folder>/scripts/factory.py status
+python3 <this skill's folder>/scripts/factory.py builder claude --model opus
+```
+
+`builder` first checks the sandbox and the login of the one you name, which for Claude takes one short model call. If that fails it says why, and the earlier choice stands. Without `--model` an earlier model choice is dropped.
+
+The choice applies to whatever starts next, as soon as one worker is free. A running draft finishes with its builder, and once approved it is built by the choice of that moment. A build starts once its worktree is set up and the checks pass. It keeps the builder and model it started with until it is done: through retries, handovers, restarts, review comments and whatever `--builder` a later command or queued job names. That way the cross-review knows who wrote the branch. An alias such as `opus` is settled by the builder's first answer: the build goes on with that exact model, also if the alias later stands for a newer one. A build that started without a named builder may still go to either until its builder has answered, handed over, or left commits or unfinished changes. To have another builder do it from the start, close its pull request and delete its branch and worktree.
+
+The choice is saved in this clone. `watch --builder` replaces it, and `watch` without a builder uses it. `run` and `daily run` ignore it. `status` shows it, and the builder of each running or paused build. Switching approves nothing, clears no hold and merges nothing.
+
+### When something stops working
+
+When a provider reaches its usage limit before anything is built, a run goes on with the other one, under the same conditions as `ralph`. A build that has commits or unfinished changes pauses instead, until its own builder has usage again, and other issues go on. For temporary network or service failures, or when no provider has usage left, Factory waits longer between retries, up to 15 minutes or the configured interval if longer. A repeated refusal such as a rejected push needs a person. Ctrl-C or SIGTERM stops the watcher and its workers. Repeat the command to resume unfinished work. Removing approval from an issue leaves the watcher running for other issues.
 
 ## The daily run
 
