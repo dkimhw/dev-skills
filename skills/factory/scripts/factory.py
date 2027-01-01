@@ -1010,7 +1010,6 @@ class Watch:
     def __init__(self, factory):
         self.factory = factory
         self.running = {}
-        self.parents = set()
         self.interval = getattr(factory.args, "interval", 60)
         self.retries = {}
         self.seen = set()
@@ -1082,12 +1081,6 @@ class Watch:
             self.seen = {j["id"] for j in jobs}
             return
         self.seen = {j["id"] for j in jobs}
-        # A running issue can be moved to another spec during the wait.
-        # Keep protecting its original spec as well until the worker exits.
-        self.parents.clear()
-        for number, _ in self.running:
-            if parent := Approved(factory.root, number).fetch(number)["parent"]:
-                self.parents.add(str(parent["number"]))
         queued = {j["number"] for j in jobs}
         factory.waits.clear(queued)
         self.dispatch([(j["number"], j) for j in jobs if "started" not in j])
@@ -1128,8 +1121,7 @@ class Watch:
             try:
                 factory.look(number)
                 parent = str(factory.issue["parent"]["number"]) if factory.issue["parent"] else None
-                if number in self.parents or parent in self.parents or any(
-                        number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
+                if any(number == spec or parent == n or (parent and parent == spec) for n, spec in self.running):
                     self.delay(number, job, "work on the same spec is running")
                     continue
                 step, why = factory.next_step()
@@ -1154,8 +1146,6 @@ class Watch:
                 # A permanent problem with this issue (including Untrusted).
                 # Let work_on recheck it and use the usual handover policy.
             git("fetch", "--quiet", "origin", cwd=factory.root, timeout=REMOTE_TIMEOUT)
-            if not job and any(j["number"] == number for j in factory.jobs.read()):
-                continue  # a named request arrived during the GitHub poll
             try:
                 # Every job needs the same budget. Once one cannot fit, retry
                 # from the front next poll so a later job cannot jump the queue.
@@ -1169,6 +1159,15 @@ class Watch:
                 self.delayed[job["id"] if job else number] = shortage
                 self.delay(number, job, shortage)
                 continue
+            # A worker can move under a different spec while we wait. Check
+            # its current parent after capacity recovers as well as protecting
+            # the original spec above.
+            if any((current := Approved(factory.root, n).fetch(n)["parent"])
+                   and str(current["number"]) in (number, parent) for n, _ in self.running):
+                self.delay(number, job, "work on the same spec is running")
+                continue
+            if not job and any(j["number"] == number for j in factory.jobs.read()):
+                continue  # a named request arrived during the GitHub poll
             if job and not factory.jobs.update(job, start=True):
                 continue
             if factory.args.command == "run":
