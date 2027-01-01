@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 HUMAN = "ready-for-human"
+AGENT = "ready-for-agent"
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
@@ -20,6 +21,30 @@ def label_names(root):
     path = root / "docs/agents/triage-labels.md"
     rows = re.findall(r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|", path.read_text(), re.M) if path.exists() else []
     return dict(rows)
+
+
+def latest_checks(rollup):
+    """GitHub's check runs and commit statuses in one form, with only the last run of each."""
+    found = {}
+    for check in sorted(rollup, key=lambda c: c.get("startedAt") or ""):
+        if check.get("__typename") == "StatusContext":
+            name, link = check["context"], check.get("targetUrl")
+            bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending"}.get(check["state"], "fail")
+        else:
+            name, link = check["name"], check.get("detailsUrl")
+            bucket = "pending" if check["status"] != "COMPLETED" else \
+                "pass" if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "fail"
+        found[check.get("workflowName"), name] = {"name": name, "bucket": bucket, "link": link}
+    return list(found.values())
+
+
+def asks(body):
+    """What a local file asks for, without what is only kept in it: status and blockers near the top, comments at the bottom."""
+    wanted, heading, _ = re.sub(r"^## Comments[ \t]*$", "## Comments", body + "\n", flags=re.M).rpartition("\n## Comments\n")
+    body = wanted if heading else body
+    top, *rest = re.split(r"^(?=## )", body, maxsplit=1, flags=re.M)
+    top = re.sub(r"^(Status|Blocked by):.*$", "", top, flags=re.M | re.I)
+    return re.sub(r"\n\s*\n", "\n\n", "".join([top, *rest])).strip()
 
 
 def open_tracker(root, spec):
@@ -98,11 +123,15 @@ class GitHub:
             raise TrackerError(f"these tickets are in another repository: {', '.join(away)}")
         return [self.issue(node["number"]) for node in nodes]
 
-    def hand_over(self, ticket, text):
+    def hand_over(self, ticket, text, again=False):
+        """`again` if an earlier try may have got as far as the comment."""
         # Repeating these is harmless: the label may already exist.
         label = self.names.get(HUMAN, HUMAN)
         self.gh("label", "create", label, "--description", "Stopped; needs a person", check=False)
         self.gh("issue", "edit", ticket, "--add-label", label)
+        if again and any(text.splitlines()[-1] in c["body"] for c in json.loads(
+                self.gh("issue", "view", ticket, "--json", "comments"))["comments"]):
+            return
         self.gh("issue", "comment", ticket, "--body-file", "-", text=text)
 
     @staticmethod
@@ -123,7 +152,7 @@ class Local:
     def spec(self):
         body = (self.folder / "spec.md").read_text()
         title = re.search(r"^# (.+)$", body, re.M)
-        return {"id": self.id, "title": title.group(1) if title else self.id, "body": body, "comments": []}
+        return {"id": self.id, "title": title.group(1) if title else self.id, "body": body, "asks": asks(body), "comments": []}
 
     def files(self):
         return {path.name.split("-")[0]: path for path in sorted((self.folder / "issues").glob("[0-9]*.md"))}
@@ -134,7 +163,7 @@ class Local:
             body = path.read_text()
             field = lambda name: (re.search(rf"^{name}:\s*(.*)$", body, re.M | re.I) or [None, ""])[1].strip(" `*")
             title = re.search(r"^# (.+)$", body, re.M)
-            found[number] = {"id": f"{self.id}-{number}", "title": title.group(1) if title else path.stem, "body": body,
+            found[number] = {"id": f"{self.id}-{number}", "title": title.group(1) if title else path.stem, "body": body, "asks": asks(body),
                              "closed": field("Status").lower() == "done", "labels": [field("Status")], "comments": [],
                              "blocked_by": [n.zfill(2) for n in re.findall(r"\d+", field("Blocked by"))]}
         for ticket in found.values():
@@ -142,7 +171,7 @@ class Local:
                                   for n in ticket.pop("blocked_by")]
         return list(found.values())
 
-    def hand_over(self, ticket, text):
+    def hand_over(self, ticket, text, again=False):
         path = self.files()[ticket.removeprefix(f"{self.id}-")]
         body = path.read_text()
         body, changed = re.subn(r"^Status:.*$", f"Status: {HUMAN}", body, count=1, flags=re.M | re.I)

@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""What is proven about the work on an issue, and what has to happen next.
+
+  resume   compare the saved results with git and GitHub, and name the next step; changes nothing there
+  checks   run the repo's checks here, and save what they answered
+  record   save the outcome of a review, or that something was skipped
+  settle   save what was decided about a finding
+
+Each result belongs to the exact files it was obtained on, and to the base commit at that time. Ralph saves its
+own. Exit codes of `resume` and `checks`: 0 nothing is open, 2 something is, 1 the request was wrong.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SKILLS = Path(__file__).resolve().parents[2]
+for folder in ("cross-review/scripts", "factory/scripts"):
+    sys.path.insert(0, str(SKILLS / folder))
+import cross_review  # noqa: E402
+from issue_claim import containment, interactive_file, own_pr, worktree  # noqa: E402
+from tracker import AGENT, HUMAN, TRUSTED, TrackerError, latest_checks, open_tracker  # noqa: E402
+
+PROGRESS = ".ralph-progress.md"  # a builder's note to the next one, named in build.md; never part of the work
+CHECKS, CODE, CROSS = "checks", "code-review", "cross-review"
+RAN = ("passed", "failed", "skipped")  # the results that settle something about the files; `unavailable` does not
+FINE = ("passed", "skipped")
+PR, REVIEWS = "pull request", "reviews on GitHub"
+PR_FIELDS = ("number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,"
+             "reviews,statusCheckRollup")
+NO_ANSWER = (TrackerError, OSError, ValueError, KeyError, TypeError)  # also an answer that is not what was asked for
+
+
+class Failure(Exception):
+    """The request cannot be carried out."""
+
+
+def git(*args, cwd, check=True, env=None, text=None):
+    """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd, input=text,
+                            capture_output=True, text=True, errors="surrogateescape",
+                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", **(env or {})))
+    if result.returncode:
+        if check:
+            raise Failure(f"git {args[0]} failed: {result.stderr.strip()}")
+        return None
+    return result.stdout.strip("\n")
+
+
+def commit_at(name, root):
+    return git("rev-parse", "--verify", "-q", name + "^{commit}", cwd=root, check=False)
+
+
+def is_work(path):
+    """Whether an untracked file is part of the work. Claude's sandbox puts devices and empty, read-only files at paths
+    where commands may not make one."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return path.name != PROGRESS and (stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and bool(
+        info.st_size or info.st_mode & 0o333))
+
+
+def tree_of(work):
+    """Git's id for the files as they are now, committed or not, without touching the index."""
+    # Among git's own files, because without a writable /tmp Python falls back to the current folder.
+    with tempfile.TemporaryDirectory(prefix="gates-", dir=git("rev-parse", "--absolute-git-dir", cwd=work)) as tmp:
+        index, copy = Path(work, git("rev-parse", "--git-path", "index", cwd=work)), Path(tmp, "index")
+        env = {"GIT_INDEX_FILE": str(copy)}
+        if index.exists():
+            shutil.copy(index, copy)
+        git("add", "-u", cwd=work, env=env)
+        names = git("ls-files", "-z", "--others", "--exclude-standard", cwd=work, env=env).split("\0")
+        new = "".join(f"{name}\0" for name in names if name and is_work(Path(work, name)))
+        git("update-index", "--add", "-z", "--stdin", cwd=work, env=env, text=new)
+        return git("write-tree", cwd=work, env=env)
+
+
+def scope_of(*tickets):
+    """Stands for what each issue asks. Comments and labels change for other reasons, so they are left out, also of a local file."""
+    return {t["id"]: hashlib.sha256(json.dumps([t["title"], t.get("asks", t["body"])]).encode()).hexdigest() for t in tickets}
+
+
+def serious(findings):
+    return [f for f in findings if f["severity"] != "minor"]
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+def repository(root):
+    """The remote's address without a login, or the folder."""
+    url = git("remote", "get-url", "origin", cwd=root, check=False)
+    return re.sub(r"(?<=://)[^/@]*@", "", url).removesuffix(".git") if url else str(root)
+
+
+class Evidence:
+    """One file per issue in the clone's shared git folder, so it outlives sessions and worktrees."""
+
+    def __init__(self, root, issue):
+        self.path = containment.git_folder(root) / "dev-gates" / (re.sub(r"[^\w.-]+", "-", issue) + ".json")
+        self.damaged = False
+
+    def read(self):
+        """A file that cannot be read proves nothing."""
+        try:
+            data = json.loads(self.path.read_text())
+            if not all({"gate", "result", "tree", "at", "findings"} <= set(e) for e in data["entries"]):
+                raise ValueError
+            return data
+        except FileNotFoundError:
+            pass
+        except (ValueError, KeyError, TypeError):
+            self.damaged = True
+        return {"entries": []}
+
+    @contextlib.contextmanager
+    def edit(self):
+        self.path.parent.mkdir(exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = self.read()
+            if self.damaged and self.path.exists():
+                self.path.replace(self.path.with_suffix(".damaged"))
+            yield data
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data, indent=2))
+            temporary.replace(self.path)
+
+    def add(self, gate, result, tree, *, base, start=None, head=None, detail="", findings=(), scope=None, by="session", **about):
+        """`start` is the commit that a review's diff began at; `base` is where the base branch was. `about` describes the work."""
+        entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "base": base, "detail": detail,
+                 "scope": scope or {}, "by": by, "at": now(), "findings": []}
+
+        def key(e):
+            return e["gate"], e.get("from"), e["tree"], e["result"] in RAN
+        with self.edit() as data:
+            for finding in findings:
+                data["numbered"] = data.get("numbered", 0) + 1
+                entry["findings"].append({"state": "open", "note": "", **finding, "id": f"R{data['numbered']}"})
+            replaced = [e for e in data["entries"] if key(e) == key(entry)]
+            if not all(e.get("by") == by == "ralph" for e in replaced):  # Ralph names again what is still open, a session only what is new
+                entry["findings"] = [f for e in replaced for f in e["findings"]] + entry["findings"]
+            data["entries"] = [e for e in data["entries"] if key(e) != key(entry)] + [entry]
+            data.update(about)
+        return entry
+
+    def approved(self):
+        """That the approval was there, so that its absence later can be told from never having had one."""
+        with self.edit() as data:
+            data["approval"] = now()
+
+
+def cross_entries(subjects):
+    """The cross-review's own record, as evidence. Its rounds name the revision they covered."""
+    found = []
+    for subject in subjects:
+        try:
+            ledger = cross_review.load(cross_review.ledger_path(subject), subject)
+            known = {f["id"]: f for f in ledger["findings"]}
+            rounds = [{**r, "detail": f"{r['kind']} review by {r['model']}" + (f", without {', '.join(r['excluded'])}" if r["excluded"] else ""),
+                       "findings": [known[i] for i in r["findings"]]} for r in ledger.get("covered", [])]
+            if not rounds and ledger["rounds"]:  # from before rounds were tied to a revision
+                rounds = [{"from": None, "tree": None, "head": None, "at": "", "detail": "", "findings": []}]
+        except (ValueError, KeyError, TypeError, cross_review.Failure):
+            continue  # unreadable, so it proves nothing
+        if rounds:  # a finding that waits for the user is not raised again, so it stays with the latest round
+            last = rounds[-1]["findings"]
+            last += [f for f in known.values() if f["state"] in ("open", "escalated") and f not in last]
+        latest = {(r["from"], r["tree"]): r for r in rounds}  # a round that went over the same again replaces the one before
+        found += [{**r, "gate": CROSS, "result": "failed" if serious(r["findings"]) else "passed"} for r in latest.values()]
+    return found
+
+
+class Gate:
+    def __init__(self, name, result, text, findings=()):
+        self.name, self.result, self.text, self.findings = name, result, text, list(findings)
+        self.since, self.reworded = None, False  # of a review: where the next one has to begin, and whether the issue changed after it
+
+    @property
+    def fine(self):
+        return self.result in FINE
+
+
+class Resume:
+    """Everything known about one issue's work, read again from the files, git and GitHub each time."""
+
+    def __init__(self, root, issue, base=None):
+        self.root, self.tracker = root, open_tracker(root, issue)
+        self.id = self.tracker.id
+        shared = containment.git_folder(root)
+        self.factory = self.tracker.kind == "github" and (shared / "dev-factory" / f"{self.id}.json").exists()
+        if self.factory:  # its approval counts only if nobody else changed the issue since
+            from approval import Approved  # here, because it imports ralph, which imports this
+            self.tracker = Approved(root, self.id)
+        self.evidence = Evidence(root, self.id)
+        self.saved = self.evidence.read()
+        folder = shared / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
+        self.state, self.draft = self.load(folder / "state.json"), self.load(folder / "draft.json")
+        self.ralph = bool(self.state.get("tickets") or self.state.get("current")
+                          or any(e.get("by") == "ralph" for e in self.saved["entries"]))
+        self.base = base or self.saved.get("base_ref") or worktree.default_base(root)
+        self.find_work()
+        self.measure()
+
+    @staticmethod
+    def load(path):
+        try:
+            found = json.loads(path.read_text())
+            return found if isinstance(found, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def find_work(self):
+        """The checkout this work is in, or only its branch if the checkout is gone."""
+        here, saved = git("rev-parse", "--show-toplevel", cwd=os.getcwd()), self.saved.get("branch")
+        rows = [r for r in worktree.worktrees(self.root) if r["branch"] and Path(r["path"]).is_dir()]
+        rows.sort(key=lambda r: Path(r["path"]).resolve() != Path(here).resolve())
+        row = next((r for r in rows if r["branch"] == saved), None) or next(
+            (r for r in rows if worktree.matches(r, self.id, str(self.root), external=True)), None)
+        self.work = Path(row["path"]) if row else None
+        self.branch = row["branch"] if row else saved
+        draft = self.load(interactive_file(row).with_name("dev-implement-draft")) if row else {}
+        self.known_pr = self.draft.get("url") or own_pr(self.state) or draft.get("url") or (self.saved.get("pr") or {}).get("url")
+        if self.known_pr and self.known_pr.rsplit("/", 1)[-1] == str(self.state.get("after_pr")):
+            self.known_pr = None  # it was merged, and Ralph went on with the rest on a new branch
+
+    def measure(self):
+        """Where the work is, and where it left the base branch."""
+        self.head = commit_at(f"refs/heads/{self.branch}", self.root) if self.branch else None
+        self.tree = tree_of(self.work) if self.work and self.head else self.tree_at(self.head)
+        self.dirty = self.tree != self.tree_at(self.head)
+        self.tip = commit_at(self.base, self.root)
+        self.fork = self.forked_from(self.tip)
+
+    @property
+    def empty(self):
+        """Whether nothing was made yet."""
+        return not self.head or self.fork == self.head and not self.dirty
+
+    def forked_from(self, commit):
+        return git("merge-base", commit, self.head, cwd=self.root, check=False) if commit and self.head else None
+
+    def tree_at(self, commit):
+        return git("rev-parse", "--verify", "-q", commit + "^{tree}", cwd=self.root, check=False) if commit else None
+
+    def ancestor(self, older, newer):
+        return git("merge-base", "--is-ancestor", older, newer, cwd=self.root, check=False) is not None
+
+    # --- what the saved results cover ---------------------------------------------
+
+    def clean_merge(self, commit):
+        """What was there before the base was merged in, if that is git's own merge and so adds nothing to review."""
+        parents = (git("log", "-1", "--format=%P", commit, cwd=self.root, check=False) or "").split()
+        if len(parents) == 2 and self.ancestor(parents[1], self.fork):
+            made = git("merge-tree", "--write-tree", *parents, cwd=self.root, check=False)
+            if made and made.splitlines()[0] == self.tree_at(commit):
+                return parents[0]
+        return None
+
+    def cover(self, entries, tree, commit, seen=()):
+        """The reviews, newest first, that together saw every change since the base, or None if part of it was not seen."""
+        if commit and self.ancestor(commit, self.fork):
+            return []
+        if tree in seen:
+            return None
+        for entry in entries:
+            if entry["tree"] == tree and entry.get("from") and (before := self.tree_at(entry["from"])):
+                rest = self.cover(entries, before, entry["from"], (*seen, tree))
+                if rest is not None:
+                    return [entry, *rest]
+        if commit and (before := self.clean_merge(commit)):
+            return self.cover(entries, self.tree_at(before), before, (*seen, tree))
+        return None
+
+    def entries(self, gate):
+        found = [e for e in self.saved["entries"] if e["gate"] == gate]
+        if gate == CROSS:
+            found += cross_entries([f"ralph-{self.id}", self.branch])
+        return sorted(found, key=lambda e: e["at"], reverse=True)
+
+    @staticmethod
+    def unresolved(entry, tip):
+        """A fix counts once a later revision was reviewed."""
+        return [f for f in serious(entry["findings"]) if f["state"] != "rejected" and (tip or f["state"] != "fixed")]
+
+    def left_on(self, entries, tree, tip):
+        """What is unresolved of all reviews of exactly these files. A later one does not take back what an earlier one found."""
+        found = []
+        for entry in entries:
+            if entry["tree"] == tree:
+                found += [f for f in self.unresolved(entry, tip) if f not in found]
+        return found
+
+    def at(self, entry):
+        """The revision in words: the commit that holds these files, or the one they were changed from."""
+        if not entry["tree"]:
+            return "on an unrecorded revision"
+        held = dict(reversed(line.split()) for line in git("log", "-500", "--format=%H %T", self.head, entry["head"], cwd=self.root, check=False).splitlines())
+        return f"at {held[entry['tree']][:9]}" if entry["tree"] in held else f"on uncommitted work after {entry['head'][:9]}"
+
+    def unproven(self, gate, entries):
+        if missing := next((e for e in entries if e["result"] == "unavailable" and e["tree"] == self.tree), None):
+            return Gate(gate, "unavailable", f"It could not be run: {missing['detail']}")
+        if latest := next((e for e in entries if e["result"] in RAN), None):
+            return Gate(gate, "pending", f"The last result, {latest['result']}, is {self.at(latest)} and does not cover what is here now")
+        return Gate(gate, "pending", "There is no saved result" + (", because the saved file was damaged" if self.evidence.damaged else ""))
+
+    def checks_on_this(self):
+        return next((e for e in self.entries(CHECKS) if e["tree"] == self.tree and e["result"] in RAN), None)
+
+    def checks(self, moved=None):
+        entry = self.checks_on_this()
+        if not entry:
+            return self.unproven(CHECKS, self.entries(CHECKS))
+        if entry["result"] == "passed" and moved:
+            return Gate(CHECKS, "pending", f"They passed {self.at(entry)}, but {moved}")
+        return Gate(CHECKS, entry["result"], f"{self.at(entry)}: {entry['detail']}")
+
+    def review(self, gate, scope=None):
+        found = self.judge(gate, scope)
+        ran = [e for e in self.entries(gate) if e["result"] in RAN]
+        # Only uncommitted work is left to review if the rest was, unless everything has to be held against another text.
+        rest = self.dirty and self.fork and not found.reworded and self.cover(ran, self.tree_at(self.head), self.head) is not None
+        found.since = self.head if rest else self.fork
+        return found
+
+    def judge(self, gate, scope):
+        entries = self.entries(gate)
+        ran = [e for e in entries if e["result"] in RAN]
+        path = self.cover(ran, self.tree, None if self.dirty else self.head) if self.fork else None
+        if path:
+            left = [f for n, e in enumerate(path) for f in self.left_on(ran, e["tree"], tip=n == 0)]
+            changed = sorted({i for e in path for i, was in (e.get("scope") or {}).items() if scope and scope.get(i, was) != was})
+            if left:
+                return Gate(gate, "failed", f"{len(left)} unresolved, from the review {self.at(path[0])}", left)
+            if changed or scope and not all(e.get("scope") for e in path):
+                why = f"the text of {', '.join(map(self.tracker.ref, changed))} has changed since" if changed else \
+                    f"it was not saved what {self.tracker.ref(self.id)} said then"
+                found = Gate(gate, "pending", f"It passed {self.at(path[0])}, but {why}")
+                found.reworded = True
+                return found
+            # Not the saved result: once its findings are rejected with evidence, a review has nothing against the code.
+            return Gate(gate, "skipped" if any(e["result"] == "skipped" for e in path) else "passed",
+                        self.at(path[0]) + (f": {path[0]['detail']}" if path[0]["detail"] else ""))
+        if ran and (left := self.left_on(ran, ran[0]["tree"], tip=ran[0]["tree"] == self.tree)):
+            return Gate(gate, "failed", f"{len(left)} unresolved, from the review {self.at(ran[0])}. It does not cover what is here now", left)
+        return self.unproven(gate, entries)
+
+    def acceptance(self):
+        """The factory's scenarios, which only it can run."""
+        state = (self.state.get("finish") or {}).get("acceptance")
+        if not state:
+            return []
+        name, failed = "acceptance", [r["behaviour"] for r in state["results"] if r["result"] == "failed"]
+        if self.tree_at(state["head"]) != self.tree:
+            return [Gate(name, "pending", "The scenarios were not tried on what is here now")]
+        if state["reason"]:
+            return [Gate(name, "unavailable", f"They could not be run: {state['reason']}")]
+        if failed:
+            return [Gate(name, "failed", f"at {state['head'][:9]}: {'; '.join(failed)}")]
+        if untried := [r["behaviour"] for r in state["results"] if r["result"] == "not_run"]:
+            return [Gate(name, "unavailable", f"Not tried at {state['head'][:9]}: {'; '.join(untried)}")]
+        return [Gate(name, "passed", f"at {state['head'][:9]}")]
+
+    def local(self):
+        """Only what this clone knows, for a run that asks GitHub itself."""
+        return [self.checks(), self.review(CODE), self.review(CROSS)] if self.head else []
+
+    # --- GitHub, now --------------------------------------------------------------
+
+    def approval(self, raw, labels):
+        """(gate, tickets). The tickets are None if what they say was not approved."""
+        name = "approval"
+        if self.factory:
+            from approval import Untrusted, Withdrawn
+            try:
+                since, tickets = self.tracker.approved_at(raw), self.tracker.tickets()
+            except (Withdrawn, Untrusted) as error:
+                return Gate(name, "failed", str(error)), None
+            return Gate(name, "passed", f"{self.tracker.approver} gave it on {since[:10]}"), tickets
+        tickets, seen = self.tracker.tickets(), self.saved.get("approval")
+        if self.tracker.kind != "github":
+            return Gate(name, "skipped", "This tracker has none"), tickets
+        if AGENT in labels:
+            return Gate(name, "passed", f"#{self.id} is labelled `{AGENT}`"), tickets
+        if seen:
+            return Gate(name, "failed", f"#{self.id} was labelled `{AGENT}` on {seen[:10]}, and no longer is"), tickets
+        return Gate(name, "skipped", f"#{self.id} was never seen with `{AGENT}`, so the user's own request is the approval"), tickets
+
+    def ask_issue(self):
+        """(hold, approval, tickets, scope), all from now."""
+        raw = self.tracker.fetch(self.id) if self.factory else None
+        spec = self.tracker.plain_issue(raw) if raw else self.tracker.spec()
+        approval, tickets = self.approval(raw, spec.get("labels", []))
+        if approval.result == "passed":
+            self.evidence.approved()
+        issues = {t["id"]: t for t in [*(tickets or []), spec]}
+        held = [self.tracker.ref(i) for i, t in issues.items() if HUMAN in t.get("labels", []) and not t.get("closed")]
+        if spec.get("closed"):
+            hold = Gate("hold", "failed", f"#{self.id} is closed")
+        elif held:
+            hold = Gate("hold", "failed", f"{', '.join(sorted(held))} waits for a person (`{HUMAN}`)")
+        else:
+            hold = Gate("hold", "passed", "Nothing waits for a person")
+        scope = scope_of(*issues.values())
+        if self.saved.get("scope") != scope:
+            with self.evidence.edit() as data:
+                data["scope"] = scope
+        return hold, approval, tickets, scope
+
+    def scope(self):
+        """What the issue says now or, if it cannot be read, what it said when it was last seen."""
+        try:
+            return self.ask_issue()[3]
+        except NO_ANSWER as error:
+            print(f"The issue could not be read, so this is saved with its text as last seen, if it ever was: {error}", file=sys.stderr)
+            return self.saved.get("scope")
+
+    def ask_pull_request(self):
+        """This branch's pull requests: an open one first, then the one that is known to be ours."""
+        if not self.branch:
+            return []
+        found = [p for p in json.loads(self.tracker.gh("pr", "list", "--head", self.branch, "--state", "all", "--limit", "50",
+                                                       "--json", PR_FIELDS)) if not p["isCrossRepository"]]
+        opened = [p for p in found if p["state"] == "OPEN"]
+        ended = [p for p in found if p["state"] != "OPEN" and (
+            p["url"] == self.known_pr or self.head and self.ancestor(p["headRefOid"], self.head))]
+        if pr := next(iter(opened or ended), None):
+            with self.evidence.edit() as data:
+                data["pr"] = {**{k: pr[k] for k in ("url", "state", "headRefOid", "baseRefName")}, "at": now()}
+        return opened or ended[:1]
+
+    def pull_request(self, found):
+        if len(found) > 1:
+            return Gate(PR, "failed", f"{self.branch} has several: {', '.join(p['url'] for p in found)}")
+        if not found:
+            if self.known_pr:
+                return Gate(PR, "failed", f"{self.known_pr} is not a pull request of {self.branch or 'a branch here'} any more")
+            return Gate(PR, "pending", "There is none yet")
+        pr, = found
+        same, there = pr["headRefOid"] == self.head, pr["headRefOid"][:9]
+        what = f"{pr['url']} ({'draft' if pr['isDraft'] else 'ready for review'})"
+        if pr["state"] == "CLOSED":
+            return Gate(PR, "failed", f"{pr['url']} was closed without merging")
+        if pr["state"] == "MERGED":
+            return Gate(PR, "passed", f"{pr['url']} was merged") if same and not self.dirty else Gate(
+                PR, "pending", f"{pr['url']} was merged at {there}, without what is here now")
+        if same:
+            return Gate(PR, "passed", f"{what} is at {there}")
+        if self.ancestor(pr["headRefOid"], self.head):
+            return Gate(PR, "pending", f"{what} is at {there}, and the newer commits here are not pushed")
+        return Gate(PR, "failed", f"{what} is at {there}, which is not in the branch here")
+
+    def ci(self, pr):
+        if not pr or pr["state"] == "CLOSED":
+            return Gate("CI", "pending", "There is no open pull request to run it on")
+        if pr["headRefOid"] != self.head:
+            return Gate("CI", "pending", f"Its results are for {pr['headRefOid'][:9]}, not for what is here")
+        at, rollup = f"at {self.head[:9]}", pr["statusCheckRollup"] or []
+        names = {"fail": [], "pending": [], "pass": []}
+        for check in latest_checks(rollup):
+            names[check["bucket"]].append(check["name"])
+        for bucket, result in (("fail", "failed"), ("pending", "pending"), ("pass", "passed")):
+            if names[bucket]:
+                if all(c.get("conclusion") == "SKIPPED" for c in rollup):
+                    result = "skipped"
+                return Gate("CI", result, f"{at}: {', '.join(names[bucket])}")
+        finish = self.state.get("finish") or {}
+        waited = finish.get("head") == self.head and str(finish.get("ci")).startswith("not run: the pull request has no checks")
+        if waited or not git("ls-tree", self.head, ".github/workflows/", cwd=self.root):
+            return Gate("CI", "skipped", "This pull request has no checks")
+        return Gate("CI", "pending", f"No check has started {at}")
+
+    def reviews(self, pr):
+        if not pr or pr["state"] == "CLOSED":
+            return Gate(REVIEWS, "pending", "There is no open pull request to review")
+        latest = {}  # of each person who can write here
+        for review in sorted(pr["reviews"] or [], key=lambda r: r["submittedAt"] or ""):
+            if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and review["authorAssociation"] in TRUSTED:
+                latest[(review["author"] or {}).get("login", "a deleted account")] = review
+        states = [r["state"] for r in latest.values()]
+        if "CHANGES_REQUESTED" in states or pr["reviewDecision"] == "CHANGES_REQUESTED":
+            asked = {w: (r["commit"] or {}).get("oid") for w, r in latest.items() if r["state"] == "CHANGES_REQUESTED"}
+            # Without a known commit it may be about what is here now.
+            here = [w for w, oid in asked.items() if not oid or oid == self.head and not self.dirty]
+            if here or not asked:
+                return Gate(REVIEWS, "failed", f"{', '.join(here) or 'A reviewer'} asked for changes")
+            return Gate(REVIEWS, "pending", "; ".join(f"{w} asked for changes at {oid[:9]}" for w, oid in asked.items()) +
+                        ", before what is here now")
+        if "APPROVED" in states and not any(r["state"] == "APPROVED" and r["commit"]["oid"] == self.head for r in latest.values()):
+            return Gate(REVIEWS, "pending", "The approval is for an earlier commit")
+        if pr["reviewDecision"] == "REVIEW_REQUIRED" or "DISMISSED" in states and "APPROVED" not in states:
+            return Gate(REVIEWS, "pending", "The approval was withdrawn" if "DISMISSED" in states else "An approval is required")
+        if "APPROVED" in states:
+            return Gate(REVIEWS, "passed", f"Approved at {self.head[:9]}")
+        return Gate(REVIEWS, "skipped", "None is required")
+
+    def base_tip(self, name):
+        """Where that branch is now, asked without fetching, so nothing here moves. Raises if origin does not answer."""
+        if not git("remote", "get-url", "origin", cwd=self.root, check=False):
+            return commit_at(f"refs/heads/{name}", self.root)
+        answer = subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{name}"], cwd=self.root, capture_output=True, text=True,
+                                timeout=30, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        if answer.returncode:
+            raise OSError(answer.stderr.strip())
+        return answer.stdout.split()[0] if answer.stdout else None
+
+    def base_branch(self, pr):
+        """(gate, why the checks are out of date, if they are)."""
+        name = pr["baseRefName"] if pr and pr["state"] != "CLOSED" else self.base.removeprefix("origin/")
+        if pr and pr["state"] == "MERGED":
+            return Gate("base", "passed", f"It was merged into {name}"), None
+        try:
+            tip = self.base_tip(name)
+        except (OSError, subprocess.TimeoutExpired):
+            return Gate("base", "unavailable", f"origin could not be asked where {name} is"), None
+        if not tip:
+            return Gate("base", "failed", f"{name} does not exist any more"), None
+        # The pull request may go into another branch than before. Then other changes are part of it.
+        known = commit_at(tip, self.root) or commit_at(f"refs/remotes/origin/{name}", self.root)
+        self.fork = self.forked_from(known)
+        if self.head and self.ancestor(tip, self.head):
+            return Gate("base", "passed", f"{name} is at {tip[:9]}, which is in the branch"), None
+        merging = commit_at("MERGE_HEAD", self.work) if self.work else None
+        if merging and self.ancestor(tip, merging):
+            return Gate("base", "passed", f"{name} is at {tip[:9]}, which is being merged in"), None
+        if pr and pr["mergeable"] == "CONFLICTING":
+            return Gate("base", "failed", f"The pull request conflicts with {name}"), f"the branch conflicts with {name}"
+        # Where the base was when the checks ran does not matter, because they ran on files without it.
+        why = f"{name} moved" + (f" from {self.fork[:9]}" if self.fork else "") + f" to {tip[:9]}, which is not in the branch"
+        return Gate("base", "pending", why), why
+
+    def committed(self, tickets, merged):
+        """Whether everything that was asked for is committed. `merged` if the pull request was, with this commit."""
+        name, current = "work", self.state.get("current")
+        if not self.head:
+            return Gate(name, "pending", "There is no branch for it")
+        if current:
+            return Gate(name, "pending", f"Ralph is in the middle of {current['id']}, after {current['attempts']} attempt(s)")
+        if self.ralph and tickets is None:
+            return Gate(name, "unavailable", "It is unknown which tickets are left")
+        if self.ralph:
+            beyond = ["--not", self.fork] if self.fork and not merged else []  # once merged, the base may hold all of it
+            done = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", self.head, *beyond, cwd=self.root).split()
+            if left := [self.tracker.ref(t["id"]) for t in tickets if not t["closed"] and t["id"] not in done]:
+                return Gate(name, "pending", f"Not built yet: {', '.join(left)}")
+        if self.dirty:
+            return Gate(name, "pending", "There are uncommitted changes")
+        if self.fork == self.head and not merged:
+            return Gate(name, "pending", "Nothing is committed")
+        return Gate(name, "passed", f"It is committed at {self.head[:9]}")
+
+    def gates(self):
+        """Every gate, in the order in which work passes them."""
+        tickets, scope, found, offline = None, None, [], None
+        try:
+            hold, approval, tickets, scope = self.ask_issue()
+            if self.tracker.kind == "github":
+                found = self.ask_pull_request()
+        except NO_ANSWER as error:
+            offline = f"GitHub could not be asked: {str(error) or type(error).__name__}"
+            seen = self.saved.get("approval")
+            hold = Gate("hold", "unavailable", offline)
+            approval = Gate("approval", "unavailable", f"It was last seen on {seen[:10]}" if seen else "It cannot be seen now")
+        pr = found[0] if found else None
+        base, moved = self.base_branch(pr)
+        if offline:
+            remote = [Gate(PR, "unavailable", f"The last one known is {self.known_pr}" if self.known_pr else "It is unknown whether there is one"),
+                      Gate("CI", "unavailable", "It cannot be seen now"), Gate(REVIEWS, "unavailable", "They cannot be seen now")]
+        elif self.tracker.kind == "github":
+            remote = [self.pull_request(found), self.ci(pr), self.reviews(pr)]
+        else:
+            remote = [Gate(name, "skipped", "This spec is not on GitHub") for name in (PR, "CI", REVIEWS)]
+        # Uncommitted work is committed first. A new base is merged in after that, and then checked with it.
+        ours = [self.checks(None if self.dirty else moved), self.review(CODE, scope), self.review(CROSS, scope)] if self.head else [
+            Gate(name, "pending", "There is nothing to run it on") for name in (CHECKS, CODE, CROSS)]
+        merged = bool(pr) and pr["state"] == "MERGED" and pr["headRefOid"] == self.head
+        return [hold, approval, self.committed(tickets, merged), base, *ours, *self.acceptance(), *remote]
+
+    # --- what now -------------------------------------------------------------------
+
+    def merged(self, gates):
+        return any(g.name == PR and g.result == "passed" and g.text.endswith("was merged") for g in gates)
+
+    def finished(self, gates):
+        """A draft can be merged while tickets are left. Then Ralph goes on with those."""
+        return self.merged(gates) and all(g.fine for g in gates if g.name == "work")
+
+    def next_step(self, gates):
+        """One step: what went wrong first, then what is missing, in the order in which work passes the gates."""
+        if self.finished(gates):
+            return "Nothing. The pull request was merged."
+        found, here = {g.name: g for g in gates}, f"python3 {Path(__file__).resolve()}"
+        runner = "factory" if self.factory else "ralph"
+        go_on = f"`python3 {SKILLS / runner / 'scripts' / runner}.py run {self.id}`"
+        running = self.state.get("current")
+
+        def ids(name):
+            return ", ".join(f["id"] for f in found[name].findings)
+        conflict = ("base", "failed", f"Run {go_on}, which merges the base branch in." if self.ralph else
+                    "Merge the base branch in and resolve the conflicts.")
+        behind = ("base", "pending", f"Run {go_on}, which merges the base branch in." if self.ralph else
+                  f"Fetch and merge the base branch, then run `{here} checks {self.id}`.")
+        start = (found[CODE].since or "")[:9]
+        since = f" --since {start}" if start else ""
+        steps = [
+            ("hold", "failed", "Stop, and take it to the user, with any finding above. Only they remove the label or reopen the issue."),
+            ("approval", "failed", "Stop, and ask the user. Only they can approve it again."),
+            *([(PR, "passed", f"Go on with {go_on}, which builds what is left after the merge.")] if self.merged(gates) else []),
+            (PR, "failed", "Stop, and ask the user what to do about the pull request. Do not open another."),
+            (CHECKS, "failed", f"Go on with {go_on}." if running else f"Fix what fails, then run `{here} checks {self.id}`."),
+            (CODE, "failed", f"Go on with {go_on}, which starts at {ids(CODE)}." if running else
+             f"Settle {ids(CODE)}. Fix it, then check and review the new code. Or reject it with evidence, with `{here} settle {self.id} "
+             "<finding> rejected --note <evidence>`. Only the user can reject a blocker."),
+            (CROSS, "failed", f"Settle {ids(CROSS)} as `dev:cross-review` describes. Only the user can reject a blocker."),
+            ("acceptance", "failed", "Show the user what failed. They decide whether it has to be fixed."),
+            *([] if self.dirty else [conflict]),
+            ("CI", "failed", "Read the log of what failed, and fix it." if not self.ralph else f"Run {go_on}, which fixes CI."),
+            (REVIEWS, "failed", "Read the review, and make the changes it asks for."),
+        ]
+        if self.empty and not running and not self.ralph:
+            steps.append(("work", "pending", "Build it. There is nothing yet."))
+        if self.ralph and not self.dirty or running:
+            steps.append(("work", "pending", f"Go on with {go_on}."))
+        for lack in ("pending", "unavailable"):  # these do not need GitHub
+            if lack == "pending" and not self.dirty:
+                steps.append(behind)
+            steps += [(CHECKS, lack, f"Run `{here} checks {self.id}` in the worktree."),
+                      (CODE, lack, f"Run `dev:code-review` on everything since {start or 'the base branch'}, uncommitted work included, and save "
+                       f"the outcome with `{here} record {self.id} {CODE} <result>{since}`.")]
+        steps += [("work", "pending", "Commit what was checked and reviewed."), conflict, behind]
+        for lack in ("pending", "unavailable"):
+            steps += [(CROSS, lack, f"Run `dev:cross-review` on the branch with `--issue {self.id}`. It saves its own outcome."),
+                      ("acceptance", lack, "Tell the user that the finished work was not tried against the scenarios.")]
+        steps += [(name, "unavailable", "Leave GitHub alone, and run this again once it can be reached.")
+                  for name in ("hold", "approval", "work", "base", PR, "CI", REVIEWS)]
+        steps += [
+            (PR, "pending", f"Run {go_on}, which publishes it." if self.ralph else
+             "Push the branch. Open a draft pull request only if there is none."),
+            ("CI", "pending", "Wait for CI, and run this again."),
+            (REVIEWS, "pending", "Ask the user for the review, once any changes that were asked for are made. An agent cannot give it."),
+        ]
+        for name, result, text in steps:
+            if name in found and found[name].result == result:
+                return text
+        return "The user decides about merging. No agent does that."
+
+    def blocked(self, gates):
+        """What may not happen yet, and because of which gates."""
+        found = {g.name: g for g in gates}
+
+        def open_ones(*names):
+            return ", ".join(n for n in names if n in found and not found[n].fine)
+        # Ralph publishes a draft that lists what is open, so findings do not keep it from that.
+        publish = ["hold", "approval", *(() if self.ralph else ("work", CHECKS, CODE)), *([PR] if found[PR].result != "pending" else [])]
+        # A commit stays here, so only a hold or an approval that is known to be against it keeps it back.
+        against = [n for n in ("hold", "approval") if found[n].result == "failed"]
+        kept = [("commit", open_ones(*against, CHECKS, CODE) if self.dirty else ""),
+                ("publish", open_ones(*publish) if self.dirty or not found[PR].fine else ""), ("merge", open_ones(*found))]
+        return [] if self.finished(gates) else [f"{what} ({why})" for what, why in kept if why]
+
+    def show(self):
+        gates = self.gates()
+        where = f"{self.branch} at {self.head[:9]}, {self.work or 'without a worktree'}" if self.head else "no branch"
+        print(f"{self.tracker.ref(self.id)} in {self.saved.get('repository') or repository(self.root)}: {where}")
+        for gate in gates:
+            print(f"  {gate.name}: {gate.result}. {gate.text}")
+            for f in gate.findings:
+                print(f"    {f['id']} ({f['severity']}, {f['state']}) {f['location']}: {f['problem']}" + (f" Note: {f['note']}" if f["note"] else ""))
+        print(f"Next: {self.next_step(gates)}")
+        if kept := self.blocked(gates):
+            print(f"Not yet: {'; '.join(kept)}")
+        return 0 if self.finished(gates) or all(g.fine for g in gates) else 2
+
+
+# --- saving what a session did ------------------------------------------------------
+
+
+def primary():
+    """The main checkout."""
+    return Path(worktree.worktrees(Path.cwd())[0]["path"])
+
+
+def finding(text):
+    match = re.fullmatch(r"(blocker|should[- ]fix|minor):\s*(\S+)\s+(\S.*)", text.strip(), re.S)
+    if not match:
+        raise argparse.ArgumentTypeError("write it as `<blocker|should-fix|minor>: <file:line> <what is wrong>`")
+    return {"severity": match[1].replace(" ", "-"), "location": match[2].rstrip(":"), "problem": match[3]}
+
+
+class Session(Resume):
+    """The same, for the checkout this is run in. What is saved belongs to the files in it."""
+
+    def find_work(self):
+        super().find_work()
+        known, self.work = self.branch, Path(git("rev-parse", "--show-toplevel", cwd=os.getcwd()))
+        self.branch = git("branch", "--show-current", cwd=self.work)
+        if not self.branch or self.branch == self.base.removeprefix("origin/"):
+            raise Failure("run this in the issue's worktree, on a branch of its own")
+        if self.ralph and self.branch != known:
+            raise Failure(f"Ralph's work on this is on {known}, not on {self.branch}")
+
+    def measure(self):
+        super().measure()
+        if not self.fork:
+            raise Failure(f"{self.branch} has nothing in common with {self.base}. Name its base branch with --base")
+
+    def save(self, gate, result, **more):
+        return self.evidence.add(gate, result, self.tree, base=self.tip, head=self.head, scope=self.scope(), branch=self.branch,
+                                 base_ref=self.base, repository=repository(self.root), **more)
+
+
+def run_checks(root, args):
+    session = Session(root, args.issue, args.base)
+    config = git("show", f"{session.base}:{worktree.CONFIG}", cwd=root, check=False)
+    try:
+        commands = args.commands or json.loads(config or "{}").get("checks")
+    except (ValueError, AttributeError):
+        raise Failure(f"{worktree.CONFIG} cannot be read on {session.base}")
+    if not commands:
+        raise Failure(f"{worktree.CONFIG} lists no checks on {session.base}. Name each with --run")
+    failed = None
+    for command in commands:
+        print(f"$ {command}", flush=True)
+        if subprocess.run(command, shell=True, cwd=session.work, stdin=subprocess.DEVNULL).returncode:
+            failed = command
+            break
+    if tree_of(session.work) != session.tree:
+        print("The files changed meanwhile, so this does not cover what is here now. See `git status`, then run it again.", file=sys.stderr)
+    session.save(CHECKS, "failed" if failed else "passed",
+                 detail=f"`{failed}` failed" if failed else ", ".join(f"`{c}`" for c in commands))
+    print("failed" if failed else "passed")
+    return 2 if failed else 0
+
+
+def record(root, args):
+    if args.gate == CHECKS and args.result in ("passed", "failed"):
+        raise Failure("`checks` runs them and saves the result itself")
+    if args.result in ("skipped", "unavailable") and not args.note.strip():
+        raise Failure("say why with --note")
+    if args.result == "skipped" and not args.user_decided:
+        raise Failure("only the user can decide to go without it. Ask, then use --user-decided")
+    if (args.result == "failed") != bool(serious(args.finding)):
+        raise Failure("a review has failed if it has a finding above minor, and only then. Give each with --finding")
+    session = Session(root, args.issue, args.base)
+    # Unless it is claimed, a review of uncommitted work says nothing about earlier commits, which may have findings open.
+    start = commit_at(args.since, root) if args.since else session.head if session.dirty else session.fork
+    if not start:
+        raise Failure(f"there is no commit {args.since}")
+    ran = [e for e in session.entries(args.gate) if e["result"] in RAN]
+    if args.result in FINE and (left := session.left_on(ran, session.tree, tip=True)):
+        raise Failure(f"a review of exactly this code left {', '.join(f['id'] for f in left)} open. Settle that first")
+    entry = session.save(args.gate, args.result, start=start, detail=args.note, findings=args.finding)
+    print("\n".join([args.result, *(f"{f['id']} {f['location']}: {f['problem']}" for f in entry["findings"])]))
+
+
+def settle(root, args):
+    if not args.note.strip():
+        raise Failure("the note is empty. Say what was done, or give the evidence")
+    with Evidence(root, open_tracker(root, args.issue).id).edit() as data:
+        known = [f for e in data["entries"] for f in e["findings"] if f["id"] == args.id]
+        if not known:
+            raise Failure(f"there is no finding {args.id}. One from a cross-review is settled with cross_review.py")
+        if args.state == "rejected" and known[0]["severity"] == "blocker" and not args.user_decided:
+            raise Failure(f"{args.id} is a blocker, so only the user can reject it. Ask, then use --user-decided")
+        for f in known:
+            f.update(state=args.state, note=args.note, decided_by="user" if args.user_decided else "author")
+    print(f"{args.id} {args.state}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    made = {name: commands.add_parser(name) for name in ("resume", "checks", "record", "settle")}
+    for name, p in made.items():
+        p.add_argument("issue", help="the issue's number, or the spec's folder in .scratch/")
+        if name != "settle":
+            p.add_argument("--base", help="the branch it goes into (default: the saved one, or the default branch)")
+    made["checks"].add_argument("--run", dest="commands", action="append", metavar="COMMAND",
+                                help=f"instead of the checks in {worktree.CONFIG}; repeatable")
+    made["record"].add_argument("gate", choices=[CHECKS, CODE, CROSS])
+    made["record"].add_argument("result", choices=[*RAN, "unavailable"])
+    made["record"].add_argument("--finding", type=finding, action="append", default=[],
+                                help="<blocker|should-fix|minor>: <file:line> <what is wrong>; repeatable")
+    made["record"].add_argument("--since", metavar="COMMIT", help="where the reviewed diff began (default: the last commit if there is "
+                                "uncommitted work, or else the base branch)")
+    made["record"].add_argument("--note", default="", help="who reviewed it, or why it did not happen")
+    made["settle"].add_argument("id")
+    made["settle"].add_argument("state", choices=["fixed", "rejected"])
+    made["settle"].add_argument("--note", required=True, help="what was done, or the evidence against the finding")
+    for name in ("record", "settle"):
+        made[name].add_argument("--user-decided", action="store_true", help="the user made this decision")
+    args = parser.parse_args()
+    act = {"resume": lambda root, args: Resume(root, args.issue, args.base).show(), "checks": run_checks, "record": record, "settle": settle}
+    try:
+        sys.exit(act[args.command](primary(), args))
+    except (Failure, TrackerError, OSError, worktree.Failure, cross_review.Failure) as error:
+        sys.exit(f"gates: {error}")
+
+
+if __name__ == "__main__":
+    main()

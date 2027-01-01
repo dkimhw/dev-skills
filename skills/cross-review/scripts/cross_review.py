@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "setup/scripts"))
@@ -508,6 +509,18 @@ def collect_diff(base, root, exclude):
     return diff, untracked
 
 
+def revision(base, root):
+    """What a review of the diff covers: git's id for the tracked files as they are now, and the commit the diff starts at."""
+    with tempfile.TemporaryDirectory(prefix="cross-review-") as tmp:
+        index = Path(tmp, "index")
+        shutil.copy(Path(root, git("rev-parse", "--git-path", "index", cwd=root).strip()), index)
+        for command in (["add", "-u"], ["write-tree"]):
+            made = subprocess.run(["git", *command], cwd=root, env=dict(os.environ, GIT_INDEX_FILE=str(index)), capture_output=True, text=True)
+            if made.returncode:
+                raise Failure(f"could not tell which files are reviewed: {made.stderr.strip()}")
+    return {"from": git("merge-base", base, "HEAD").strip(), "tree": made.stdout.strip(), "head": git("rev-parse", "HEAD").strip()}
+
+
 def copy_tracked(root, folder):
     """Copy the files git knows about, as they are now, without touching the repo's own index."""
     index = Path(folder, "index")
@@ -543,8 +556,9 @@ def start(args, subject, spec, root):
 
 def one_round(args, subject, spec, root, path):
     ledger = begin_round(path, subject, args.restart)
-    notes, material = [], ""
+    notes, material, covered = [], "", None
     if args.command == "diff":
+        covered = revision(args.base, root)
         diff, untracked = collect_diff(args.base, root, args.exclude)
         if untracked:
             notes.append(f"not reviewed, because they are not in git (git add them to include them): {', '.join(untracked)}")
@@ -622,11 +636,26 @@ def one_round(args, subject, spec, root, path):
             if not args.restart:
                 ledger = load(path, subject)  # findings may have been settled while the reviewers ran
             record(ledger, results)
+            if covered and len(done) == len(results):
+                found = [f["id"] for r in done for f in r["findings"] if f["severity"] != "minor"]
+                ledger.setdefault("covered", []).append({
+                    **covered, "scope": args.scope, "kind": reviewer[2], "model": done[0]["model"], "excluded": args.exclude, "findings": found,
+                    "at": datetime.now(timezone.utc).isoformat(timespec="microseconds")})
             save(path, ledger)
     report = {"kind": reviewer[2], "why": reviewer[3], "round": ledger["rounds"],
               "rounds_left": MAX_ROUNDS - ledger["rounds"], "notes": notes, "results": results,
               "waiting": summary(ledger)["waiting"]}
     return (0 if len(done) == len(results) else 3), report
+
+
+def issue_scope(issue):
+    """What stands for the issue's text in the evidence that `gates.py` keeps."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ralph/scripts"))
+    import gates  # here, because it imports this
+    try:
+        return gates.Resume(gates.primary(), issue).scope() or {}
+    except (gates.Failure, gates.TrackerError, gates.worktree.Failure, OSError) as error:
+        raise Failure(f"--issue {issue}: {error}")
 
 
 def main():
@@ -637,6 +666,9 @@ def main():
         if name == "diff":
             p.add_argument("--exclude", action="append", default=[], metavar="PATH",
                            help="leave out a generated file, such as a lockfile; repeatable")
+            about = p.add_mutually_exclusive_group()
+            about.add_argument("--issue", help="the issue this is for, so that a resumed session can tell if its text has changed since")
+            about.add_argument("--scope", type=json.loads, default={}, help=argparse.SUPPRESS)  # the same, from a caller that has read it
             p.add_argument("--base", required=True, help="review the changes since here; consent is also read from here")
         p.add_argument("--spec", required=name == "spec", metavar="FILE", help="the spec's text; - for stdin")
         p.add_argument("--author", choices=["claude", "codex", "agy"], required=True, help="the CLI that did the work")
@@ -663,6 +695,8 @@ def main():
                 raise Failure("give a --subject when the spec comes from stdin")
             args.subject = f"spec {Path(args.spec).resolve()}"
         subject = args.subject or (git("branch", "--show-current") or "").strip() or git("rev-parse", "HEAD").strip()
+        if getattr(args, "issue", None):
+            args.scope = issue_scope(args.issue)
         if args.command in ("diff", "spec"):
             code, report = start(args, subject, spec, root)
             report = {"subject": subject, **report}

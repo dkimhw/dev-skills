@@ -212,9 +212,13 @@ elif verb == ["pr", "list"]:
     for p in db.get("prs", []):
         if p.get("unknown"):  # GitHub has not worked it out yet
             p["unknown"] -= 1
-    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
+    def whole(p):  # as `--state all` lists it, with what was pushed
+        tip = subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "rev-parse", "refs/heads/" + p["head"]], capture_output=True, text=True)
+        return {"state": "OPEN", "headRefName": p["head"], "headRefOid": tip.stdout.strip(), "isCrossRepository": False, "mergeable": "MERGEABLE",
+                "reviewDecision": "", "statusCheckRollup": [], **p, "reviews": []} if "all" in args else p
+    print(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **whole(p),
                             **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
-                           for p in db.get("prs", []) if p.get("state", "OPEN") == "OPEN"
+                           for p in db.get("prs", []) if ("all" in args or p.get("state", "OPEN") == "OPEN")
                            and ("--head" not in args or p["head"] == option("--head"))])))
 elif verb == ["pr", "create"]:
     if (fake / "refuse-pr").exists():
@@ -459,9 +463,13 @@ def _make_factory_gh_handler():
                 for p in db.get("prs", []):
                     if p.get("unknown"):
                         p["unknown"] -= 1
-                call.stdout(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
+                def whole(p):  # as `--state all` lists it, with what was pushed
+                    tip = subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "rev-parse", "refs/heads/" + p["head"]], env=call.env, capture_output=True, text=True)
+                    return {"state": "OPEN", "headRefName": p["head"], "headRefOid": tip.stdout.strip(), "isCrossRepository": False, "mergeable": "MERGEABLE",
+                            "reviewDecision": "", "statusCheckRollup": [], **p, "reviews": []} if "all" in args else p
+                call.stdout(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **whole(p),
                                               **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
-                                             for p in db.get("prs", []) if p.get("state", "OPEN") == "OPEN"
+                                             for p in db.get("prs", []) if ("all" in args or p.get("state", "OPEN") == "OPEN")
                                              and ("--head" not in args or p["head"] == option("--head"))])) + "\n")
             elif verb == ["pr", "create"]:
                 if (fake / "refuse-pr").exists():
@@ -2065,6 +2073,30 @@ class Approved(Factory):
         self.plan(preflight=[{"answer": {"route": "send_back", "reason": "Which?"}}])
         self.factory(code=2)
         self.assertEqual(self.github["issues"]["1"]["labels"], ["go", "help"])
+
+
+class Resumed(Factory):
+    """What gates.py says about the factory's work, whose approval also counts only for the text it was given for."""
+
+    def resume(self, code):
+        script = test_ralph.ROOT / "skills/ralph/scripts/gates.py"
+        result = subprocess.run([sys.executable, str(script), "resume", "1"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_approval_and_acceptance_are_checked_again(self):
+        self.issues({"1": self.labelled()})
+        self.factory("1")
+        text = self.resume(0)
+        self.assertIn("approval: passed. me gave it on 2026-01-01", text)
+        self.assertIn("acceptance: passed", text)
+        self.change("1", lambda issue, _: issue.update(edits=[["2026-03-01T00:00:00Z", "helper"]]))
+        self.assertIn("approval: failed. helper edited #1", self.resume(2))
+        self.change("1", lambda issue, _: issue.update(edits=[]))
+        self.drop_label("1", AGENT_LABEL)
+        text = self.resume(2)
+        self.assertIn("approval: failed. #1 is not labelled", text)
+        self.assertIn("code-review: passed", text)  # still true of this code
 
 
 class Drafts(Factory):

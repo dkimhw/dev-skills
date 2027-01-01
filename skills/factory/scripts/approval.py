@@ -11,9 +11,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ralph/scripts"))
 import ralph  # noqa: E402,F401  (it adds the folder the next one is in)
 import containment  # noqa: E402
-from tracker import GitHub, TrackerError  # noqa: E402
+from tracker import AGENT, GitHub, TrackerError  # noqa: E402
 
-SPEC, APPROVAL, AGENT = "ready-for-spec", "needs-approval", "ready-for-agent"
+SPEC, APPROVAL = "ready-for-spec", "needs-approval"
 MARK = "<!-- dev:factory -->"  # in each of the factory's own comments, which are written with the user's login
 ORIGINAL = "<!-- dev:factory:original -->"  # what follows is the request the spec replaced
 WHOSE = """query($owner: String!, $name: String!) {

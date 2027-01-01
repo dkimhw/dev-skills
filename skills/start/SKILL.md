@@ -13,6 +13,7 @@ Suggest one next step. Look first, then recommend; do the work only if the user 
 - What the user said, and any issue they mention: its labels, blockers and parent
 - `git status -sb`, the current branch, and commits not in the default branch
 - Whether `docs/agents/issue-tracker.md` exists
+- If there is already work on an issue: `python3 <plugin>/skills/ralph/scripts/gates.py resume <number>`, which says what is proven and what comes next. Do not go by what the conversation says has passed
 - If the request is just "what next?": open tickets that are unblocked, and `worktree list` for work already in progress
 
 ## Suggest
@@ -22,6 +23,7 @@ Take the first row that fits.
 | Situation | Suggest |
 |---|---|
 | Something is broken, flaky or slow | `diagnose` |
+| Work on an issue that has gates open | what `gates.py resume` prints after `Next` |
 | A branch or uncommitted work that has not been reviewed | `code-review` |
 | No `docs/agents/`, and the work involves tickets | `setup` (user starts it) |
 | An issue labelled `ready-for-agent`, or a clear ticket with no open blockers | `implement` |

@@ -60,7 +60,9 @@ It prints one line per step. `ralph.py status <spec>` shows where it stands and 
 
 Each builder keeps a progress note, so that the next one can go on after an attempt that was cut off. The note is never committed or shown to reviewers. If the ticket is handed over, `status` shows it.
 
-To stop it, interrupt it; running the same command again continues without repeating finished tickets. However it ends, `kill -9` included, its agents and everything they started stop with it, and a new run waits until they have.
+`status` also shows each gate: the hold and approval on the issue, the tickets, the base branch, the checks, the reviews, the pull request and CI, with what has to happen next. It asks git and GitHub each time. A saved result counts only for the code it was obtained on, so after a new commit or a moved base branch it says what has to be checked again. `python3 <this skill's folder>/scripts/gates.py resume <spec>` prints only that part. Trust it over what a conversation remembers.
+
+To stop it, interrupt it; running the same command again continues without repeating finished tickets, names what an earlier review left open, and merges the base branch in if it has moved. It does not open another pull request if you closed its draft. However it ends, `kill -9` included, its agents and everything they started stop with it, and a new run waits until they have.
 
 | It stops or skips when | What happens |
 |---|---|

@@ -50,6 +50,7 @@ python3 <this skill's folder>/scripts/cross_review.py spec --spec <file> --subje
 
 - Use the CLI and model that wrote the work. For Antigravity Neon, use `--author agy --author-model gemini-4-neon-high` with the actual Neon model ID. For Codex use `--author codex` and its model ID. For Claude use `--author claude` and a short model name such as `opus`.
 - Leave out `--spec` for a diff only if there is none.
+- For a branch that belongs to an issue, add `--issue <number>`, so that a resumed session can tell whether the issue's text has changed since the review. Without it, `gates.py resume` does not count the review as passed.
 - If the diff is over the size limit, leave out generated files with `--exclude <path>`.
 - It can take several minutes. Run it in the background if you can, or allow up to 30 minutes.
 - It needs network access and the CLI's login. From inside Codex, ask for approval to run it outside the sandbox.

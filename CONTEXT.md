@@ -47,6 +47,12 @@ _Avoid_: Pipeline, dark factory
 **Gate**:
 A point where the factory stops until a human acts. There are two: approving the spec and merging the pull request.
 
+**Workflow gate**:
+Something that has to hold before work on an issue moves on, such as its checks, a review, approval or CI. Most need no human, unlike a gate of the factory.
+
+**Evidence**:
+A saved result of a workflow gate together with the exact files it was obtained on. What an agent remembers is not evidence.
+
 ### Work
 
 **Spec**:

@@ -31,6 +31,16 @@ If given a spec instead of a ticket, use **split** unless the whole spec is one 
 
 Small unknowns, such as a message's wording, are not a reason to send back. Choose, and mention it in the report.
 
+### Coming back to earlier work
+
+After a restart, a handoff or a compacted conversation, or when a worktree or pull request already exists, ask what is proven before doing anything else:
+
+```sh
+python3 <plugin>/skills/ralph/scripts/gates.py resume <number>
+```
+
+It compares the saved results with the files here, git and GitHub as they are now, and changes nothing there. Start at what it prints after `Next`, and do nothing it lists after `Not yet`. What the conversation or its summary says about tests, reviews or approval does not count: a gate has passed only if this says so. `pending` and `unavailable` are not passes. If the step is to ask the user, stop and ask.
+
 ## 2. Workspace
 
 For a GitHub ticket, reserve its number **before creating or reusing a worktree**. Use the script in the plugin's sibling Ralph skill. Skip this for local Markdown tickets and changes without an issue number.
@@ -66,13 +76,20 @@ If the work turns out much bigger than estimated, or a missing decision appears,
 
 ## 4. Check, review, commit
 
-1. Run every check. All pass, apart from failures recorded in step 2.
-2. Run `dev:code-review` on the uncommitted work, giving it the ticket.
-3. Settle each finding: **fix** it; **reject** it with evidence from the code or spec; or **ask** the user, when it is a blocker you disagree with or it needs a decision. Run the checks again after fixing. If you fixed a blocker, review once more.
+Save each result as you get it, so that it outlives this session. `gates.py` is the script from "Coming back to earlier work". Run it in the worktree. Each result counts only for the exact files it was obtained on.
+
+1. Run every check with `gates.py checks <number>`, which takes them from `factory.json` and saves the result. Without that file, name each with `--run "<command>"`. All pass, apart from failures recorded in step 2.
+2. Run `dev:code-review` on the uncommitted work, giving it the ticket. Save the outcome before you change anything:
+   - `gates.py record <number> code-review passed`
+   - `gates.py record <number> code-review failed --finding "should-fix: <file:line> <what is wrong>"`, with `--finding` for each
+   - `gates.py record <number> code-review unavailable --note "<reason>"` if a reviewer was not run
+
+   While there is uncommitted work, the saved result covers only that. If the branch already had commits that no saved review covers, `gates.py resume` keeps `code-review` at `pending` and names the commit to review from. Review from there, and add `--since <commit>` to `record`. Never name a commit from before the reviewed diff.
+3. Settle each finding: **fix** it; **reject** it with evidence from the code or spec, using `gates.py settle <number> <finding> rejected --note "<evidence>"`; or **ask** the user, when it is a blocker you disagree with or it needs a decision. After fixing, run the checks and the review again and save both, because the earlier results do not cover the new code. If the finding was in code that is already committed, also save its fix with `gates.py settle <number> <finding> fixed --note "<what was done>"`.
 4. For a claimed ticket, run `renew <number> <token>` immediately before committing and again before publishing. This checks ownership and looks for closure or a linked PR. Stop if the check fails.
 5. Commit once, with the ticket number in the message: `Let users save an address (#42)`. For a local tracker, use the ticket's id.
 
-If a review was not run, commit only if the user agrees, and say so in the report.
+If a review was not run, commit only if the user agrees, save that with `gates.py record <number> code-review skipped --user-decided --note "<why>"`, and say so in the report.
 
 ## 5. Report
 
@@ -81,4 +98,6 @@ If a review was not run, commit only if the user agrees, and say so in the repor
 - Anything you decided, noticed or could not do
 - The worktree path and branch, and changed lines if above 1,000
 
-If this finishes the branch, suggest `dev:cross-review` before the PR. Otherwise offer to push and open a draft PR. The ticket stays open until that merges.
+Before pushing or opening a pull request, run `gates.py resume <number>` once more. It shows a pull request that already exists, so that you do not open a second one. Never mark a pull request ready or merge it yourself.
+
+If this finishes the branch, suggest `dev:cross-review`, with `--issue <number>`, before the PR. Otherwise offer to push and open a draft PR. The ticket stays open until that merges.
