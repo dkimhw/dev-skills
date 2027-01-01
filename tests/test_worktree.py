@@ -1,11 +1,14 @@
 """Runs worktree.py against real, temporary git repos with a fake `gh`."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests import fakes
 
 SCRIPT = Path(__file__).resolve().parent.parent / "skills/worktree/scripts/worktree.py"
 
@@ -19,6 +22,32 @@ print(json.dumps(prs.get(branch, [])))
 """
 
 
+def _fake_gh(call):
+    prs = json.loads(call.env.get("FAKE_PRS", "null"))
+    if prs is None:
+        call.exit("not logged in")
+    branch = call.args[call.args.index("--head") + 1]
+    call.stdout(json.dumps(prs.get(branch, [])) + "\n")
+
+
+def _build_worktree_template(root):
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    git = lambda *a, cwd=root: subprocess.run(["git", *a], cwd=cwd, env=env, check=True, capture_output=True)
+    git("init", "-q", "--bare", "-b", "main", "origin.git")
+    git("clone", "-q", "origin.git", "app")
+    repo = root / "app"
+    git("checkout", "-q", "-B", "main", cwd=repo)
+    (repo / "README").write_text("hi")
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "add README", cwd=repo)
+    git("push", "-q", "-u", "origin", "main", cwd=repo)
+    git("remote", "set-head", "origin", "main", cwd=repo)
+
+
 class Repo(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -26,8 +55,7 @@ class Repo(unittest.TestCase):
         self.tmp = Path(tmp.name).resolve()
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        (bin_dir / "gh").write_text(FAKE_GH)
-        (bin_dir / "gh").chmod(0o755)
+        fakes.install(self, bin_dir, "gh", _fake_gh, FAKE_GH)
         self.env = {
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "HOME": str(self.tmp),
@@ -35,14 +63,13 @@ class Repo(unittest.TestCase):
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
         }
-        self.git("init", "-q", "--bare", "-b", "main", "origin.git", cwd=self.tmp)
-        self.git("clone", "-q", "origin.git", "app", cwd=self.tmp)
+        tpl = fakes.template("worktree", _build_worktree_template)
+        shutil.copytree(tpl / "origin.git", self.tmp / "origin.git")
+        shutil.copytree(tpl / "app", self.tmp / "app")
+        cfg = self.tmp / "app/.git/config"
+        cfg.write_text(cfg.read_text().replace(str(tpl / "origin.git"), str(self.tmp / "origin.git")))
         self.repo = self.tmp / "app"
         self.root = self.tmp / "app-worktrees"
-        self.git("checkout", "-q", "-B", "main")
-        self.commit(self.repo, "README", "hi")
-        self.git("push", "-q", "-u", "origin", "main")
-        self.git("remote", "set-head", "origin", "main")
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True,
@@ -55,8 +82,7 @@ class Repo(unittest.TestCase):
 
     def run_script(self, *args, cwd=None, stdin="", prs=None):
         env = dict(self.env, FAKE_PRS=json.dumps(prs))
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.repo, env=env,
-                              input=stdin, capture_output=True, text=True)
+        return fakes.run_script(SCRIPT, args, cwd or self.repo, env, stdin=stdin)
 
     def ok(self, *args, **kw):
         result = self.run_script(*args, **kw)

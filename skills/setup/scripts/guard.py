@@ -13,23 +13,23 @@ import select
 import signal
 import subprocess
 import sys
-from pathlib import Path
 
 DIE_WITH_PARENT, ADOPT = 1, 36  # PR_SET_PDEATHSIG and PR_SET_CHILD_SUBREAPER
 LINUX = sys.platform == "linux"
 
 
 def parent_of(process):
-    return int(Path(f"/proc/{process}/stat").read_bytes().rsplit(b")", 1)[1].split()[1])
+    with open(f"/proc/{process}/stat", "rb") as file:
+        return int(file.read().rsplit(b")", 1)[1].split()[1])
 
 
 def descendants():
     """The processes that come from the guard, each with its parent."""
     parents = {}
-    for entry in Path("/proc").iterdir() if LINUX else ():
-        if entry.name.isdigit():
+    for name in os.listdir("/proc") if LINUX else ():
+        if name.isdigit():
             try:
-                parents[int(entry.name)] = parent_of(entry.name)
+                parents[int(name)] = parent_of(name)
             except OSError:
                 continue  # it has just ended
     found = {os.getpid()}
@@ -67,27 +67,39 @@ def main():
 
     if LINUX:  # what outlives its own parent becomes a child of the guard, also from another session
         libc.prctl(ADOPT, 1)
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    signal.signal(signal.SIGCHLD, lambda *_: None)
+    signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
     try:
         child = subprocess.Popen(command, pass_fds=files, preexec_fn=tie)  # kept, because a dropped one takes its exit code along
     except OSError as error:
         print(error, file=sys.stderr)
         return 127
-    code, wait = None, 0.05
+    code, gone = None, False
     while True:
-        gone = bool(select.select([pipe], [], [], wait)[0])
         try:
             while (ended := os.waitpid(-1, os.WNOHANG))[0]:
                 if ended[0] == child.pid:
                     code = os.waitstatus_to_exitcode(ended[1])
         except ChildProcessError:  # nothing is left
             break
+        if not gone:
+            gone = bool(select.select([pipe], [], [], 0)[0])
         if gone or code is not None:
             for process, parent in descendants().items():
                 end(process, parent)
             if gone and not LINUX:  # only what stayed in the group can be found
                 os.killpg(0, signal.SIGKILL)  # the guard included
-            if gone:
-                select.select([], [], [], 0.02)  # the closed pipe no longer makes the loop wait
+        ready = select.select([sig_r] if gone else [pipe, sig_r], [], [], 0.02 if gone else 0.05)[0]
+        if pipe in ready:
+            gone = True
+        if sig_r in ready:
+            try:
+                os.read(sig_r, 4096)
+            except BlockingIOError:
+                pass
     if not LINUX:  # what the command left behind is not the guard's child there
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         os.killpg(0, signal.SIGTERM)

@@ -1001,6 +1001,9 @@ class Factory(Rework):
         ralph.do_ticket = do_ticket
 
 
+WATCH_SCALE = float(os.environ.get("DEV_FACTORY_WATCH_SCALE", "1"))
+
+
 class Watch:
     """One scheduler owns the repository lock. Each issue gets its own copy of Factory and Ralph."""
 
@@ -1015,7 +1018,7 @@ class Watch:
     def back_off(self, key, reason):
         _, previous = self.retries.get(key, (0, 0))
         delay = min(max(self.interval, previous * 2), max(900, self.interval))
-        self.retries[key] = time.monotonic() + delay, delay
+        self.retries[key] = time.monotonic() + delay * WATCH_SCALE, delay
         say(f"{reason}, retry in {delay}s")
 
     def run(self):
@@ -1026,7 +1029,7 @@ class Watch:
                     self.retries.pop("poll", None)
                 except TROUBLE as error:
                     self.back_off("poll", error)
-                    time.sleep(self.retries["poll"][1])
+                    time.sleep(self.retries["poll"][1] * WATCH_SCALE)
                 else:
                     self.wait_for_work()
                 self.reap()
@@ -1048,12 +1051,12 @@ class Watch:
 
     def wait_for_work(self):
         # A local submission can use a spare slot before the next GitHub poll.
-        end = time.monotonic() + self.interval
+        end = time.monotonic() + self.interval * WATCH_SCALE
         workers = [worker.sentinel for worker, _ in self.running.values()]
         while time.monotonic() < end:
             if any(j["id"] not in self.seen for j in self.factory.jobs.read()):
                 break
-            if wait(workers, min(0.5, max(0, end - time.monotonic()))):
+            if wait(workers, min(0.5 * WATCH_SCALE, max(0, end - time.monotonic()))):
                 break
 
     def reap(self):

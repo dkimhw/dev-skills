@@ -1,17 +1,23 @@
 """Runs cross_review.py with fake reviewer commands. No model is called."""
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
+from tests import fakes
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills/cross-review/scripts/cross_review.py"
 TEMPLATE = (ROOT / "skills/setup/templates/reviewers.md").read_text()
+sys.path.insert(0, str(SCRIPT.parent))
+import cross_review  # noqa: E402
 
 # Answers with the next entry of $FAKE/<cli>.json, and logs each call.
 FAKE = r'''#!/usr/bin/env python3
@@ -79,6 +85,74 @@ else:
 '''
 
 
+def _make_fake_reviewer():
+    lock = threading.Lock()
+
+    def handle(call):
+        leaked = "GH_TOKEN" in call.env
+        env = {**call.env, **json.loads(call.script.with_name("env.json").read_text())}
+        cli, args, fake = call.cli, list(call.args), Path(env["FAKE"])
+        if args[:2] in (["auth", "status"], ["login", "status"], ["login", "--status"]):
+            call.exit(0 if cli in env["LOGGED_IN"] else 1)
+        if args and args[0] == "sandbox":
+            call.exit(0 if env.get("SANDBOX", "1") == "1" else 1)
+        prompt = call.stdin()
+        cwd = Path(call.cwd)
+        repo = (cwd / "repo") if cli == "agy" and "--agent" in args else cwd
+        profile = (cwd / ".agents/agents" / (args[args.index("--agent") + 1] + ".md")).read_text() if "--agent" in args else ""
+        if cli == "agy":
+            pos = args.index("--settings") + 1
+            if not args[pos].startswith("{"):
+                args[pos] = (cwd / args[pos]).read_text()
+        with lock, open(fake / "log", "a+") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            log.seek(0)
+            count = len(log.readlines())
+            log.write(json.dumps({"cli": cli, "args": args, "prompt": prompt, "leaked": leaked, "cwd": call.cwd,
+                                  "profile": profile, "files": sorted(os.listdir(repo)), "a": (repo / "a.py").read_text()}) + "\n")
+        answers = json.loads((fake / "answers.json").read_text())
+        answer = answers[min(count, len(answers) - 1)]
+        if env.get("SPENT_SPEC") and env["SPENT_SPEC"] in prompt and "gemini-4-neon-high" in args:
+            answer = "quota without status"
+        if answer == "hang":
+            call.sleep(60)
+        if answer == "fail":
+            call.stderr("login expired\n")
+            call.exit(1)
+        if answer == "out of usage":
+            call.stdout(json.dumps({"type": "result", "is_error": True, "result": "Usage limit reached", "modelUsage": {}, "session_id": "s-1"}) + "\n")
+            call.exit(1)
+        if answer == "codex limit":
+            call.stderr("ERROR: You've hit your usage limit. Try again later.\n"
+                        "Warning: no last agent message; wrote empty content to answer.json\n")
+            call.exit(1)
+        if cli == "agy":
+            call.stdout(json.dumps({"event": "init", "init": {}}) + "\n")
+            if isinstance(answer, str) and answer.startswith("error: "):
+                call.stdout(json.dumps({"event": "result", "result": {"status": "ERROR", "error": answer[7:]}}) + "\n")
+                call.exit(1)
+            if answer == "null result":
+                call.stdout(json.dumps({"event": "result", "result": None}) + "\n")
+                call.exit(1)
+            if answer == "quota without status":
+                call.stdout(json.dumps({"event": "result", "result": {"error": "quota exceeded"}}) + "\n")
+                call.exit(0)
+            result = {"status": "SUCCESS", "structured_output": answer}
+            if answer == "canceled":
+                result.update(status="CANCELED", structured_output={"summary": "partial", "findings": []})
+            call.stdout(json.dumps({"event": "result", "result": result}) + "\n")
+        elif cli == "claude":
+            model = env.get("CLAUDE_USED") or "claude-" + (args[args.index("--model") + 1] if "--model" in args else "opus") + "-5"
+            call.stdout(json.dumps({"is_error": False, "structured_output": answer, "modelUsage": {model: {"outputTokens": 5}}}) + "\n")
+        else:
+            requested = args[args.index("-m") + 1] if "-m" in args else "gpt-x"
+            effort = args[args.index("--effort") + 1] if "--effort" in args else "default"
+            call.stderr(f"--------\nmodel: {env.get('CODEX_USED', requested)}\nreasoning effort: {env.get('EFFORT_USED', effort)}\n--------\n")
+            (cwd / args[args.index("-o") + 1]).write_text(json.dumps(answer))
+
+    return handle
+
+
 def finding(problem="broken", severity="should-fix", reopens=""):
     return {"severity": severity, "location": "a.py:1", "problem": problem, "consequence": "c", "evidence": "e",
             "reopens": reopens}
@@ -88,30 +162,44 @@ def answer(*findings):
     return {"summary": "It does a thing.", "findings": list(findings)}
 
 
+def _build_cross_review_template(root):
+    repo = root / "repo"
+    repo.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    (repo / "a.py").write_text("old\n")
+    path = repo / "docs/agents/reviewers.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(TEMPLATE.replace("@CONSENT@", "yes"))
+    git("add", "-A")
+    git("commit", "-qm", "start")
+    git("checkout", "-qb", "work")
+    (repo / "a.py").write_text("new\n")
+    git("commit", "-qam", "SECRET REASONING")
+
+
 class CrossReview(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.repo, self.fake, tools = self.tmp / "repo", self.tmp / "fake", self.tmp / "bin"
-        for d in (self.repo, self.fake, tools):
+        for d in (self.fake, tools):
             d.mkdir()
+        handler = _make_fake_reviewer()
         for cli in ("claude", "codex", "agy"):
-            (tools / cli).write_text(FAKE)
-            (tools / cli).chmod(0o755)
+            fakes.install(self, tools, cli, handler, FAKE)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake),
                     "LOGGED_IN": "claude codex", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        if guard_bin := fakes.guard_binary():
+            self.env["DEV_GUARD_BIN"] = guard_bin
         self.env_file = tools / "env.json"
         self.env_file.write_text(json.dumps(self.env))
-        self.git("init", "-q", "-b", "main")
-        (self.repo / "a.py").write_text("old\n")
-        self.configure("yes")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "start")
-        self.git("checkout", "-qb", "work")
-        (self.repo / "a.py").write_text("new\n")
-        self.git("commit", "-qam", "SECRET REASONING")
+        tpl = fakes.template("cross_review", _build_cross_review_template)
+        shutil.copytree(tpl / "repo", self.repo)
         self.answers(answer())
 
     def git(self, *args):
@@ -131,9 +219,9 @@ class CrossReview(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def script(self, *args, **env):
-        self.env_file.write_text(json.dumps({**self.env, **env}))
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, env={**self.env, **env},
-                              capture_output=True, text=True)
+        merged = {**self.env, **env}
+        self.env_file.write_text(json.dumps(merged))
+        return fakes.run_script(SCRIPT, args, self.repo, merged)
 
     def diff(self, *extra, code=0, author="claude", model="opus", **env):
         result = self.script("diff", "--base", "main", "--author", author, "--author-model", model, *extra, **env)
@@ -209,14 +297,17 @@ class Choosing(CrossReview):
 
     def test_only_the_setting_itself_is_consent(self):
         yes = "Send this repo's specs and code to a second provider for review: **yes**\n"
-        for text in (f"<!-- {yes} -->\n{yes.replace('yes', 'no')}", f"<!--\n{yes}-->", f"```\n{yes}```\n",
-                     f"Example: {yes}", yes + yes.replace("yes", "no")):
+        self.assertTrue(cross_review.agreed(yes))
+        cases = (f"<!-- {yes} -->\n{yes.replace('yes', 'no')}", f"<!--\n{yes}-->", f"```\n{yes}```\n",
+                 f"Example: {yes}", yes + yes.replace("yes", "no"))
+        for text in cases:
             with self.subTest(text):
-                (self.repo / "docs/agents/reviewers.md").write_text(text + TEMPLATE.split("## Another model")[1])
-                self.git("commit", "-qam", "x")
-                self.git("branch", "-f", "main")
-                (self.repo / "a.py").write_text(text)
-                self.assertEqual(self.diff("--restart")["kind"], "cross-model")
+                self.assertFalse(cross_review.agreed(text + TEMPLATE.split("## Another model")[1]))
+        (self.repo / "docs/agents/reviewers.md").write_text(cases[0] + TEMPLATE.split("## Another model")[1])
+        self.git("commit", "-qam", "x")
+        self.git("branch", "-f", "main")
+        (self.repo / "a.py").write_text(cases[0])
+        self.assertEqual(self.diff("--restart")["kind"], "cross-model")
 
     def test_cli_that_cannot_start_counts_as_missing(self):
         (self.tmp / "bin/codex").write_text("#!/no/such/interpreter\n")
@@ -242,18 +333,17 @@ class Choosing(CrossReview):
         self.assertIn("is the model that did the work", report["results"][0]["reason"])
 
     def test_similar_model_names_are_different_models(self):
-        self.configure("no")
-        with open(self.repo / "docs/agents/reviewers.md", "a") as f:
-            f.write("\n| Any other Codex model | `gpt-x` |\n")
+        config = TEMPLATE.replace("@CONSENT@", "no") + "\n| Any other Codex model | `gpt-x` |\n"
         for author in ("gpt-x-mini", "gpt"):  # one longer than the reviewer's name, one contained in it
-            report = self.diff("--restart", author="codex", model=author)
-            self.assertEqual(report["results"][0].get("model"), "gpt-x", report)
+            self.assertEqual(cross_review.own_provider("codex", author, config, "why")[:3], ("codex", "gpt-x", "cross-model"))
+        with self.assertRaises(cross_review.NotRun):
+            cross_review.own_provider("codex", "gpt-x", config, "why")
 
     def test_full_model_id_picks_the_same_pair(self):
-        self.configure("no")
+        config = TEMPLATE.replace("@CONSENT@", "no")
         for name in ("claude-opus-5-6", "opus[1m]", "Opus 5.6"):
             with self.subTest(name):
-                self.assertEqual(self.diff("--restart", model=name)["results"][0]["model"], "claude-fable-5")
+                self.assertEqual(cross_review.own_provider("claude", name, config, "why")[:3], ("claude", "fable", "cross-model"))
 
     def test_no_pair_for_codex_is_not_run(self):
         self.configure("no")
@@ -508,20 +598,17 @@ class OpusFallback(CrossReview):
         self.assertEqual(report["round"], 0)
 
     def test_no_switch_on_transient_or_authentication_failures(self):
-        for error in ("fail", "error: 429 rate limit exceeded", "error: temporary capacity issue",
-                      "error: You've hit your rate limit. Retry later.",
-                      "error: Quota exceeded for requests per minute"):
-            self.answers(error)
-            self.diff(author="codex", code=3)
-            self.assertEqual(len(self.calls()), 2)
-            self.assertTrue(all(self.neon in c["args"] for c in self.calls()))
-
-    def test_explicit_model_quota_exhaustion_switches_to_opus(self):
-        for error in ("Your model quota is exhausted", "You have exceeded your model quota."):
-            with self.subTest(error=error):
-                self.answers("error: " + error, "error: " + error, answer())
-                result, = self.diff(author="codex")["results"]
-                self.assertEqual(result["model"], self.opus)
+        self.answers("error: 429 rate limit exceeded")
+        self.diff(author="codex", code=3)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertTrue(all(self.neon in c["args"] for c in self.calls()))
+        for reason in ("login expired", "429 rate limit exceeded", "temporary capacity issue",
+                       "You've hit your rate limit. Retry later.", "Quota exceeded for requests per minute"):
+            with self.subTest(reason=reason):
+                self.assertEqual(cross_review.quota_failures([{"review": "diff", "status": "not run", "reason": reason}]), [])
+        for reason in ("Your model quota is exhausted", "You have exceeded your model quota."):
+            with self.subTest(reason=reason):
+                self.assertEqual(cross_review.quota_failures([{"review": "diff", "status": "not run", "reason": reason}]), ["diff"])
 
     def test_fallback_requires_consent_and_login(self):
         self.answers("out of usage")
@@ -618,7 +705,7 @@ class Running(CrossReview):
 
     def test_timeout_is_not_run(self):
         self.answers("hang")
-        self.assertIn("no answer after 1 seconds", self.diff(code=3, DEV_REVIEW_TIMEOUT="1")["results"][0]["reason"])
+        self.assertIn("no answer after 0.2 seconds", self.diff(code=3, DEV_REVIEW_TIMEOUT="0.2")["results"][0]["reason"])
 
     def test_broken_codex_sandbox_is_reported(self):
         report = self.diff(SANDBOX="0")
@@ -741,9 +828,9 @@ class Settling(CrossReview):
         self.answers("hang", answer(finding("new")))
         running = subprocess.Popen([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude",
                                     "--author-model", "opus"], cwd=self.repo, stdout=subprocess.DEVNULL,
-                                   env={**self.env, "DEV_REVIEW_TIMEOUT": "2"})
+                                   env={**self.env, "DEV_REVIEW_TIMEOUT": "0.35"})
         while not self.calls():
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.settle("F1", "rejected", "--note", "user says no", "--user-decided")
         self.assertIn("still running", self.diff(code=1))
         self.assertEqual(running.wait(), 0)

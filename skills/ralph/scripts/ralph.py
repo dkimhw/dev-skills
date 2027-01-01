@@ -31,7 +31,7 @@ import containment  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
 from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
-                         recover_draft, save_draft, spec_slug)
+                         recover_draft, save_draft, spec_slug, worktree)
 from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
@@ -175,7 +175,10 @@ def watch(command, cwd, env, prompt="", log=None, silent=None, limit=None, hold=
                 raise TimedOut(f"it was stopped after {limit / 60:g} minutes")
             if silent and now - last > silent:
                 raise TimedOut(f"it was stopped after {silent / 60:g} minutes without output")
-            time.sleep(0.05)
+            try:
+                process.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         process.stop()  # also whatever it left running
     for thread in readers:
@@ -257,6 +260,8 @@ class Ralph:
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
+        self.serial_vitest = git("config", "--local", "--bool", "--get", "dev.ralphSerialVitest",
+                                 cwd=self.root, check=False) == "true"
         self.tracker = self.open_tracker()
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
@@ -349,17 +354,17 @@ class Ralph:
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
         slug = spec_slug(spec["title"], self.state.get("after_pr"))
-        options = []
+        fresh = False
         if self.tracker.kind == "github":
             self.claims.base = self.base
             self.claims.check_worktrees(self.id)
             if not self.claims.checkout:
-                options.append("--fresh")
-        made = subprocess.run([sys.executable, str(SKILLS / "worktree/scripts/worktree.py"), "create", self.id, slug, *options,
-                               "--no-setup", "--base", self.base], cwd=self.root, stdout=subprocess.PIPE, text=True)
-        if made.returncode:
+                fresh = True
+        try:
+            self.work = Path(worktree.create(self.id, slug, self.base, str(self.root), setup=False, fresh=fresh))
+        except worktree.Failure as error:
+            print(f"worktree: {error}", file=sys.stderr)
             raise Stop("the worktree could not be made")
-        self.work = Path(made.stdout.strip())
         self.branch = git("branch", "--show-current", cwd=self.work)
         if not self.branch or self.branch == self.base.removeprefix("origin/"):
             raise Stop(f"{self.work} is not on a branch of its own")
@@ -507,10 +512,25 @@ class Ralph:
         return bool(git("status", "--porcelain", cwd=self.work))
 
     def head(self):
-        return git("rev-parse", "HEAD", cwd=self.work)
+        return containment.git_ref(self.work, "HEAD") or git("rev-parse", "HEAD", cwd=self.work)
 
     def done(self):
         """Tickets committed on this branch. Git is the record, so a lost state file repeats nothing."""
+        head = self.head()
+        base = containment.git_ref(self.work, self.base)
+        if base:
+            if head == base:
+                return set()
+            cache = getattr(self, "_done_cache", None)
+            if cache is None:
+                cache = self._done_cache = {}
+            key = (base, head)
+            if key in cache:
+                return set(cache[key])
+            out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{base}..{head}", cwd=self.work)
+            found = frozenset(out.split())
+            cache[key] = found
+            return set(found)
         out = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", f"{self.base}..HEAD", cwd=self.work)
         return set(out.split())
 
@@ -665,6 +685,10 @@ class Ralph:
         if effort := getattr(self.args, "effort", None):
             choice += ["--effort", effort]
         env = containment.clean_env(self.builder)
+        if self.serial_vitest:
+            guard = SKILLS / "ralph/scripts/serial-vitest.cjs"
+            readable.append(str(guard))
+            env.update(NODE_OPTIONS=f'--require="{guard}"', DEV_RALPH_WORKTREE=str(place))
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, self.own_tmp() as own, open(log, "wb") as output:
             if own:  # Claude gives its sandboxed commands a TMPDIR inside the second one
                 env.update(TMPDIR=own, CLAUDE_CODE_TMPDIR=own)
@@ -769,7 +793,9 @@ class Ralph:
                     "Titles of the tickets that come next", "\n".join(f"- {title}" for title in titles)))
 
     def prompt(self, item, current):
-        text = (PROMPTS / "build.md").read_text() + "\n## Checks\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
+        text = (PROMPTS / "build.md").read_text()
+        if self.serial_vitest:
+            text += "\nFor Vitest, name the test file and use `vitest run path/to/file.test.ts --maxWorkers=1`."
         text += "\n\n## Test-driven development\n\n" + (SKILLS / "tdd/SKILL.md").read_text().split("---", 2)[2]
         text += cross_review.fenced("The ticket and its spec", self.material(item))
         text += f"\n\n{later}" if (later := self.later(item)) else ""
@@ -1780,6 +1806,20 @@ class Ralph:
         print(f"Logs: {self.folder}")
 
 
+def limit_memory():
+    """Scope the whole CLI run, including builders, checks and reviewers. Status needs no scope."""
+    if os.environ.pop("DEV_RALPH_SCOPED", None):
+        return
+    limit = git("config", "--local", "--get", "dev.ralphMemoryMax", cwd=os.getcwd(), check=False)
+    if limit is None:
+        return
+    if not re.fullmatch(r"[1-9][0-9]*[MG]", limit):
+        raise Stop("dev.ralphMemoryMax must be a positive number with M or G, such as 7G")
+    os.environ["DEV_RALPH_SCOPED"] = "1"
+    os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "--quiet", f"--property=MemoryMax={limit}",
+                              "--", sys.executable, *sys.argv])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1799,6 +1839,8 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        if args.command == "run":
+            limit_memory()
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()

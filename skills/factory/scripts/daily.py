@@ -590,9 +590,11 @@ class Daily:
 
     def tracker(self):
         """One that knows the repository, without reading any issue."""
-        tracker = Approved(self.factory.root, "1")
-        tracker.identify()
-        return tracker
+        if not getattr(self, "_tracker", None):
+            tracker = Approved(self.factory.root, "1")
+            tracker.identify()
+            self._tracker = tracker
+        return self._tracker
 
     # --- the report issue -----------------------------------------------------------
 

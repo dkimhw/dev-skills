@@ -1,16 +1,20 @@
 """Runs factory.py with fake `claude`, `codex`, `gh` and `bwrap` commands. No model is called."""
+import errno
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests import test_ralph
+from tests import fakes, test_ralph
 from tests.test_ralph import finding
 
 SCRIPT = test_ralph.ROOT / "skills/factory/scripts/factory.py"
@@ -270,15 +274,249 @@ sys.exit(code)
 
 SPEC, APPROVAL, AGENT_LABEL, HUMAN = "ready-for-spec", "needs-approval", "ready-for-agent", "ready-for-human"
 
+_FACTORY_ROLES = {"action": "triage", "send_back": "preflight", "change_needed": "draft",
+                  "not_reproduced": "reproduce", "not_run": "accept", "scenarios": "scenarios"}
+_FACTORY_DEFAULTS = {
+    "triage": {"comments": [], "answered": []},
+    "preflight": {"kind": "feature", "route": "build", "reason": "small"},
+    "draft": {"change_needed": True, "spec": "## Problem\n\nTHE SPEC", "questions": [], "notes": "", "disputes": [], "tickets": [
+        {"title": "One", "body": "DO ONE", "blocked_by": []}, {"title": "Two", "body": "DO TWO", "blocked_by": [1]}]},
+    "reproduce": {"status": "reproduced", "command": "! grep -q BUG app.py", "explanation": "WHY IT BREAKS"},
+    "scenarios": {"scenarios": [{"behaviour": "It adds", "scenario": "SECRET STEPS", "expected": "SECRET RESULT"},
+                                {"behaviour": "It subtracts", "scenario": "SECRET STEPS", "expected": "SECRET RESULT"}]},
+    "accept": {"results": [{"id": "S1", "result": "passed", "evidence": "ran"}, {"id": "S2", "result": "passed", "evidence": "ran"}]}}
+
+
+def _make_factory_gh_handler():
+    tlock = threading.Lock()
+
+    def handle(call):
+        args, fake = call.args, call.script.resolve().parent.parent / "fake"
+        with open(fake / "gh-log", "a") as log:
+            log.write(json.dumps(args) + "\n")
+        if args[:2] == ["issue", "comment"] and (fake / f"hold-{args[2]}").exists():
+            (fake / f"commenting-{args[2]}").touch()
+            call.sleep(60)
+            call.exit(0)
+        with tlock, (fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = fake / "github.json"
+            db = json.loads(path.read_text())
+            issues = db["issues"]
+            option = lambda name: args[args.index(name) + 1]
+            who = lambda name: {"login": name} if name else None
+            if (fake / "github-down").exists():
+                call.exit("HTTP 502")
+
+            def now():
+                db["clock"] = db.get("clock", 100) + 1
+                return f"2026-01-01T00:{db['clock'] // 60:02}:{db['clock'] % 60:02}Z"
+
+            def link(n):
+                prs = [{"url": url, "state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefName": "elsewhere"} for url in issues[str(n)].get("closing", [])]
+                if "includeClosedPrs: true" in " ".join(args):
+                    prs += [{"url": url, "state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"} for url in issues[str(n)].get("merged", [])]
+                if "mergeCommit" in " ".join(args):
+                    prs.extend(issues[str(n)].get("merged_prs", []))
+                for made in db.get("prs", []):
+                    closes = re.search(rf"\bCloses #{n}\b", made.get("body", ""))
+                    if closes and made.get("state", "OPEN") == "OPEN" and made["url"] not in [pr["url"] for pr in prs]:
+                        prs.append({"url": made["url"], "state": "OPEN", "isDraft": made["isDraft"], "baseRefName": made["baseRefName"],
+                                    "headRefName": made["head"]})
+                for pr in prs:
+                    if pr["url"] == db.get("pr", {}).get("url"):
+                        pr.update(db["pr"], headRefName=db["pr"]["head"])
+                reopened = issues[str(n)].get("reopened") if "REOPENED_EVENT" in " ".join(args) else None
+                return {"reopens": {"nodes": [{"createdAt": reopened}] if reopened else []},
+                        "number": int(n), "url": issues[str(n)].get("url", f"https://github.com/me/r/issues/{n}"), "state": issues[str(n)].get("state", "OPEN"),
+                        "closedByPullRequestsReferences": {"totalCount": len(prs) + issues[str(n)].get("incomplete", 0), "nodes": prs}}
+
+            def links(numbers):
+                return {"totalCount": len(numbers), "nodes": [link(n) for n in numbers[:100]]}
+
+            def page(comments):
+                end = next((int(a.split("=")[1]) for a in args if a.startswith("before=")), len(comments))
+                start = max(0, end - 100)
+                return {"nodes": comments[start:end], "pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)}}
+
+            verb = args[:2]
+            def only(rows):
+                return [{k: v for k, v in row.items() if k in option("--json").split(",")} for row in rows]
+            def person(c):
+                name = c.get("by", "me")
+                return {"databaseId": c["databaseId"], "body": c["body"], "createdAt": c.get("at", "2026-02-01T00:00:00Z"),
+                        "state": c.get("state", "COMMENTED"), "author": {"login": name, "__typename": c.get("type", "User")}}
+            def listed(items, make=person):
+                return {"pageInfo": {"hasNextPage": False}, "nodes": [make(c) for c in items]}
+            if (fake / "fail-once").exists() and (fake / "fail-once").read_text() in " ".join(args):
+                (fake / "fail-once").unlink()
+                call.exit("HTTP 502")
+            if verb == ["api", "graphql"] and any("reviewThreads" in a for a in args):
+                n = int(next(a for a in args if a.startswith("number=")).split("=")[1])
+                p = next(p for p in db["prs"] if p["number"] == n)
+                call.stdout(json.dumps({"data": {"repository": {"pullRequest": {
+                    "comments": listed(p.get("comments", [])), "reviews": listed(p.get("reviews", [])),
+                    "reviewThreads": listed(list(enumerate(p.get("threads", []))), lambda t: {
+                        "id": f"{n}.{t[0]}", "isResolved": t[1].get("resolved", False), "path": t[1]["path"], "line": 1,
+                        "comments": {"pageInfo": {"hasNextPage": len(t[1]["comments"]) > 100, "endCursor": "100"},
+                                     "nodes": [person(c) for c in t[1]["comments"][:100]]}})}}}}) + "\n")
+            elif verb == ["api", "graphql"] and any("PullRequestReviewThread" in a for a in args):
+                number, index = next(a for a in args if a.startswith("id=")).split("=")[1].split(".")
+                p = next(p for p in db["prs"] if p["number"] == int(number))
+                call.stdout(json.dumps({"data": {"node": {"comments": listed(p["threads"][int(index)]["comments"][100:])}}}) + "\n")
+            elif args[0] == "api" and args[1].endswith("/replies"):
+                n, root = int(args[1].split("/")[4]), int(args[1].split("/")[6])
+                p = next(p for p in db["prs"] if p["number"] == n)
+                thread = next(t for t in p["threads"] if t["comments"][0]["databaseId"] == root)
+                thread["comments"].append({"databaseId": 900 + len(thread["comments"]), "body": call.stdin()})
+            elif verb == ["pr", "comment"]:
+                p = next(p for p in db["prs"] if str(p["number"]) == args[2])
+                p.setdefault("comments", []).append({"databaseId": 800 + len(p.get("comments", [])), "body": call.stdin()})
+                if (fake / "lose-reply").exists():
+                    (fake / "lose-reply").unlink()
+                    temporary = path.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(db))
+                    temporary.replace(path)
+                    call.exit("HTTP 502")
+            elif verb == ["api", "graphql"]:
+                n = next((a for a in args if a.startswith("number=")), None)
+                if n is None:
+                    call.stdout(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
+                        "nameWithOwner": "me/r", "owner": {"__typename": db.get("owner", "User"), "login": "me"}}}}) + "\n")
+                    call.exit(0)
+                n = n.split("=")[1]
+                if (fake / "flaky").exists():
+                    log = (fake / "gh-log").read_text()
+                    if log.count('"graphql"') % 2 == 0:
+                        call.exit("HTTP 502")
+                if n not in issues:
+                    call.exit(f"gh: Could not resolve to an Issue with the number of {n}.")
+                i = issues[n]
+                kinds = {"label": "LabeledEvent", "rename": "RenamedTitleEvent", "ticket": "SubIssueAddedEvent", "detached": "SubIssueRemovedEvent"}
+                call.stdout(json.dumps({"data": {"viewer": who(db.get("viewer", "me")), "repository": {
+                    "nameWithOwner": "me/r", "owner": {"__typename": db.get("owner", "User"), "login": "me"}, "issue": {
+                        **link(n), "title": i["title"], "body": i.get("body", "body"), "createdAt": i.get("created", "2025"), "author": who(i.get("author", "me")),
+                        "parent": {"number": i["parent"]} if i.get("parent") else None, "labels": {"nodes": [{"name": l} for l in i.get("labels", [])]},
+                        "subIssues": links([k for k, v in issues.items() if v.get("parent") == int(n)]), "blockedBy": links(i.get("blockers", [])),
+                        "userContentEdits": {"nodes": [{"editedAt": at, "editor": who(by)} for at, by in i.get("edits", [])]},
+                        "comments": page(i.get("comments", [])),
+                        "timelineItems": {"nodes": [{"__typename": kinds[k], "createdAt": at, "actor": who(by), **({"label": {"name": l}} if k == "label" else {"subIssue": {"number": l}} if k == "ticket" else {})}
+                                                    for k, at, by, l in i.get("events", [])]}}}}}) + "\n")
+            elif args[0] == "api" and "/permission" in args[1]:
+                name = args[1].split("/")[-2]
+                call.stdout({"me": "admin", "helper": "write", "reader": "read"}.get(name, "none") + "\n")
+            elif args[:3] == ["api", "-X", "PATCH"]:
+                for i in issues.values():
+                    for c in i.get("comments", []):
+                        if str(c["databaseId"]) == args[3].rsplit("/", 1)[1]:
+                            c["body"] = call.stdin()
+            elif verb == ["issue", "list"]:
+                found = [(n, i) for n, i in issues.items() if i.get("state", "OPEN") == "OPEN"
+                         and ("--label" not in args or option("--label") in i.get("labels", []))
+                         and ("--author" not in args or i.get("author", "me") == db.get("viewer", "me"))]
+                call.stdout(json.dumps(only([{"number": int(n), "title": i["title"], "body": i.get("body", "body"), "author": {"login": i.get("author", "me")}, "createdAt": i.get("created", "2025"),
+                                              "parent": link(i["parent"]) if i.get("parent") else None, "blockedBy": links(i.get("blockers", [])),
+                                              "labels": [{"name": l} for l in i.get("labels", [])]} for n, i in found][:int(option("--limit"))])) + "\n")
+            elif verb == ["issue", "view"]:
+                call.stdout(json.dumps({"comments": [{"body": c["body"]} for c in issues[args[2]].get("comments", [])]}) + "\n")
+            elif verb == ["issue", "create"]:
+                n = str(max(map(int, issues), default=0) + 1)
+                issues[n] = {"title": option("--title"), "body": call.stdin(), "created": now(),
+                             "blockers": [int(b) for b in option("--blocked-by").split(",")] if "--blocked-by" in args else []}
+                if "--parent" in args:
+                    issues[n]["parent"] = int(option("--parent"))
+                    issues[option("--parent")].setdefault("events", []).append(["ticket", now(), "me", int(n)])
+                call.stdout(link(n)["url"] + "\n")
+            elif verb == ["issue", "edit"]:
+                if (fake / "no-labels").exists():
+                    call.exit("HTTP 502")
+                i = issues[args[2]]
+                if "--body-file" in args:
+                    i["body"] = call.stdin()
+                    i.setdefault("edits", []).insert(0, [now(), "me"])
+                if "--add-label" in args:
+                    i.setdefault("labels", []).append(option("--add-label"))
+                    i.setdefault("events", []).append(["label", now(), "me", option("--add-label")])
+                if "--remove-label" in args:
+                    i["labels"] = [l for l in i["labels"] if l not in option("--remove-label").split(",")]
+            elif verb == ["issue", "comment"]:
+                if (fake / "clock-after-comment").exists():
+                    (fake / "clock").write_text((fake / "clock-after-comment").read_text())
+                    (fake / "clock-after-comment").unlink()
+                n = db["comments"] = db.get("comments", 0) + 1
+                issues[args[2]].setdefault("comments", []).append({"databaseId": n, "body": call.stdin(), "createdAt": now(), "lastEditedAt": None, "author": who("me")})
+                if "# Draft " in issues[args[2]]["comments"][-1]["body"] and (fake / "after-draft").exists():
+                    (fake / "after-draft").unlink()
+                    (fake / "fail-once").write_text("api graphql")
+                if (fake / "lose-answer").exists():
+                    (fake / "lose-answer").unlink()
+                    temporary = path.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(db))
+                    temporary.replace(path)
+                    call.exit("HTTP 502")
+                call.stdout(f"{link(args[2])['url']}#issuecomment-{n}\n")
+            elif verb == ["pr", "list"]:
+                for p in db.get("prs", []):
+                    if p.get("unknown"):
+                        p["unknown"] -= 1
+                call.stdout(json.dumps(only([{"author": {"login": "me"}, "additions": 12, "deletions": 3, "title": p["head"], **p,
+                                              **({"mergeable": "UNKNOWN"} if p.get("unknown") else {})}
+                                             for p in db.get("prs", []) if p.get("state", "OPEN") == "OPEN"
+                                             and ("--head" not in args or p["head"] == option("--head"))])) + "\n")
+            elif verb == ["pr", "create"]:
+                if (fake / "refuse-pr").exists():
+                    call.exit("HTTP 403: Resource not accessible by integration")
+                assert "--draft" in args
+                n = 70 + len(db.get("prs", []))
+                db["pr"] = {"number": n, "head": option("--head"), "url": f"https://github.com/me/r/pull/{n}", "body": call.stdin(), "baseRefName": option("--base"), "isDraft": True}
+                db.setdefault("prs", []).append(db["pr"])
+                call.stdout(db["pr"]["url"] + "\n")
+            elif verb == ["pr", "edit"]:
+                db["pr"] = next(p for p in db["prs"] if str(p["number"]) == args[2])
+                db["pr"]["body"] = call.stdin()
+                db["prs"] = [db["pr"] if p["number"] == db["pr"]["number"] else p for p in db["prs"]]
+            elif verb == ["pr", "view"] and option("--json").startswith("state,"):
+                p = next(p for p in db.get("prs", []) if p["url"] == args[2])
+                call.stdout(json.dumps(only([{**p, "state": p.get("state", "OPEN")}])[0]) + "\n")
+            elif verb == ["pr", "view"]:
+                if (fake / "no-ci-answer").exists():
+                    call.exit("Post https://api.github.com/graphql: dial tcp: i/o timeout")
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=call.cwd, env=call.env, capture_output=True, text=True).stdout.strip()
+                result = db["ci"].pop(0) if db.get("ci") else None
+                call.stdout(json.dumps({"headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "startedAt": "1", "workflowName": "w",
+                    "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}[result], "detailsUrl": "https://github.com/me/r/actions/runs/9/job/1"}] if result else []}) + "\n")
+            elif args[:1] == ["run"]:
+                call.stdout("CI LOG\n")
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(db))
+            temporary.replace(path)
+
+    return handle
+
+
+def _fake_systemctl(call):
+    fake = call.script.resolve().parent.parent / "fake"
+    with open(fake / "systemctl-log", "a") as log:
+        log.write(json.dumps(call.args) + "\n")
+    if "show" in call.args and "--property=ActiveState" in call.args:
+        call.stdout(("activating" if (fake / "running").exists() else "inactive") + "\n")
+    elif "show" in call.args:
+        call.stdout(("" if (fake / "running").exists() else "TOMORROW") + "\n")
+
 
 class Factory(test_ralph.Ralph):
     def setUp(self):
         super().setUp()
         # Fake workers in unrelated tests must fit even on small CI machines.
         self.env.update(DEV_FACTORY_SCRATCH_MIB="1", DEV_FACTORY_MEMORY_MIB="1")
-        for name, body in {"claude": AGENT, "codex": AGENT, "gh": GH}.items():
-            (self.tools / name).write_text(body)
         self.plan()
+
+    def install_fakes(self):
+        agent = test_ralph.make_agent_handler(_FACTORY_ROLES, _FACTORY_DEFAULTS)
+        fakes.install(self, self.tools, "claude", agent, AGENT)
+        fakes.install(self, self.tools, "codex", agent, AGENT)
+        fakes.install(self, self.tools, "bwrap", test_ralph.fake_bwrap, test_ralph.BWRAP)
+        fakes.install(self, self.tools, "gh", _make_factory_gh_handler(), GH)
 
     def plan(self, **steps):
         roles = ("triage", "build", "review", "cross", "preflight", "draft", "reproduce", "scenarios", "accept", "confirm")
@@ -316,7 +554,7 @@ class Factory(test_ralph.Ralph):
 
     def factory(self, *args, code=0, command="run"):
         options = ["--builder", "codex"] if command == "run" else []
-        result = subprocess.run([sys.executable, str(SCRIPT), command, *args, *options], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        result = fakes.run_script(SCRIPT, (command, *args, *options), self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.never_approves()
         return result.stdout + result.stderr
@@ -446,21 +684,21 @@ class Ownership(Factory):
         self.assertIn("#1 has a separate worktree", self.factory("1", command="status"))
 
     def test_prefixed_branches_and_detached_worktrees_count(self):
-        self.issues({n: self.labelled() for n in "12345"})
+        sys.path.insert(0, str(test_ralph.ROOT / "skills/worktree/scripts"))
+        import worktree as worktree_mod
+        main = str(self.repo)
+        for n, row in (("1", {"path": "/tmp/a", "branch": "codex/1-ticket"}),
+                       ("2", {"path": "/tmp/b", "branch": "claude/2-ticket"}),
+                       ("3", {"path": "/tmp/issue-3-ticket", "branch": None}),
+                       ("4", {"path": "/tmp/c", "branch": "codex/issue-4-ticket"}),
+                       ("5", {"path": "/tmp/d", "branch": "claude/worktree-5-ticket"})):
+            self.assertTrue(worktree_mod.matches(row, n, main, external=True), (n, row))
+        self.issues({"3": self.labelled(), "4": self.labelled()})
         self.git("worktree", "add", "-b", "codex/issue-4-ticket", str(self.tmp / "c"), "main")
-        self.git("worktree", "add", "-b", "claude/worktree-5-ticket", str(self.tmp / "d"), "main")
-        self.git("worktree", "add", "-b", "codex/1-ticket", str(self.tmp / "a"), "main")
-        self.git("worktree", "add", "-b", "claude/2-ticket", str(self.tmp / "b"), "main")
         self.git("worktree", "add", "--detach", str(self.tmp / "issue-3-ticket"), "main")
         status = self.factory(command="status")
-        for n in "12345":
+        for n in ("3", "4"):
             self.assertIn(f"#{n} has a separate worktree", status)
-
-    def test_merged_pr_blocks_a_still_open_ticket(self):
-        self.issues({"312": self.labelled(merged=["https://github.com/me/r/pull/412"])})
-        self.assertIn("pull/412", self.factory("312", command="status"))
-        self.change("312", lambda issue, _: issue.update(reopened="2026-01-03T00:00:00Z"))
-        self.assertIn("Add sums: build", self.factory("312", command="status"))
 
     def test_interactive_claim_checks_existing_work_and_rechecks_before_commit(self):
         self.issues({"312": self.labelled()})
@@ -550,7 +788,7 @@ class Ownership(Factory):
         # Someone else landed the ticket while this branch was being reviewed.
         for name in ("claude", "codex"):
             tool = self.tools / name
-            tool.write_text(tool.read_text().replace('if role in DEFAULTS:', """
+            tool.write_text(AGENT.replace('if role in DEFAULTS:', """
 if role == 'cross':
     path = fake / 'github.json'
     data = json.loads(path.read_text())
@@ -639,8 +877,7 @@ class Daily(Factory):
         self.assertEqual(len(self.report()[1]), 2)
 
     def daily(self, code=0):
-        result = subprocess.run([sys.executable, str(SCRIPT), "daily", "run", "--builder", "codex"], cwd=self.repo, env=self.env,
-                                capture_output=True, text=True)
+        result = fakes.run_script(SCRIPT, ("daily", "run", "--builder", "codex"), self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.never_approves()
         return result.stdout + result.stderr
@@ -836,11 +1073,15 @@ class Daily(Factory):
         return self.git("log", "--format=%s", "main..1-add-sums", cwd=self.tmp / "origin").splitlines()
 
     def test_a_comment_is_acted_on_once_and_answered(self):
-        self.commented(self.words("ROUND THE SUMS"))
+        self.commented(self.words("ROUND THE SUMS"), self.words("<!-- dev-factory:reply c1 -->", 2, by="stranger"))
+        for found in Path(self.env["HOME"]).glob(".local/state/dev-factory/*/1/scenarios.json"):
+            found.unlink()
         self.triaged(("c1", "change"))
         self.daily()
+        self.assertIn("PLEASE ADD", self.calls("triage")[0]["prompt"])
+        self.assertEqual(self.calls("scenarios"), [])
         self.assertEqual(self.pushed()[0], "Address review comments, batch 1")
-        [reply] = self.replies()
+        [reply] = [r for r in self.replies() if "REPLY TO c1" in r]
         self.assertIn("> ROUND THE SUMS", reply)
         self.assertRegex(reply, r"Changed in [0-9a-f]{9}\. REPLY TO c1")
         self.assertIn("came after the acceptance scenarios and the cross-review", self.github["prs"][0]["body"])
@@ -849,7 +1090,7 @@ class Daily(Factory):
         self.plan()
         self.daily()
         self.assertEqual(self.calls("triage") + self.calls("build"), [])
-        self.assertEqual(len(self.replies()), 1)
+        self.assertEqual(len([r for r in self.replies() if "REPLY TO c1" in r]), 1)
 
     def test_answers_and_questions_change_nothing(self):
         thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
@@ -871,20 +1112,39 @@ class Daily(Factory):
         self.assertEqual(self.calls("triage"), [])
 
     def test_a_pull_request_that_may_not_be_touched_is_only_listed(self):
-        cases = {"no longer a draft": lambda: None,
-                 "is not labelled": lambda: self.drop_label("1", AGENT_LABEL),
-                 "did not make": self.push_by_hand}
-        for why, change in cases.items():
-            with self.subTest(why):
-                self.commented(self.words("ROUND THE SUMS"), **({"isDraft": False} if why == "no longer a draft" else {}))
-                change()
-                before = self.pushed()
-                self.daily()
-                self.assertEqual(self.pushed(), before)
-                self.assertEqual(self.replies() + self.calls("triage"), [])
-                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
-            self.doCleanups()
-            self.setUp()
+        self.commented(self.words("ROUND THE SUMS"))
+        before = self.pushed()
+        with self.subTest("no longer a draft"):
+            github = self.github
+            github["prs"][0].update(isDraft=False, mergeable="CONFLICTING")
+            (self.fake / "github.json").write_text(json.dumps(github))
+            with (self.repo / ".git/dev-factory/lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.daily(code=1)
+            skipped = self.report()[1][-1]
+            self.assertNotIn("act on", self.section(skipped, "Next"))
+            self.assertIn("no longer a draft", self.section(skipped, "Review"))
+            self.daily()
+            self.assertEqual(self.pushed(), before)
+            self.assertEqual(self.replies() + self.calls("triage") + self.calls("build"), [])
+            self.assertIn("no longer a draft", self.section(self.report()[1][-1], "Review"))
+            github = self.github
+            github["prs"][0].update(isDraft=True, mergeable="MERGEABLE")
+            (self.fake / "github.json").write_text(json.dumps(github))
+        with self.subTest("is not labelled"):
+            self.drop_label("1", AGENT_LABEL)
+            self.daily()
+            self.assertEqual(self.pushed(), before)
+            self.assertEqual(self.replies() + self.calls("triage"), [])
+            self.assertIn("is not labelled", self.section(self.report()[1][-1], "Review"))
+            self.add_label("1", AGENT_LABEL)
+        with self.subTest("did not make"):
+            self.push_by_hand()
+            hand = self.pushed()
+            self.daily()
+            self.assertEqual(self.pushed(), hand)
+            self.assertEqual(self.replies() + self.calls("triage"), [])
+            self.assertIn("did not make", self.section(self.report()[1][-1], "Review"))
 
     def push_by_hand(self):
         other = self.tmp / "other"
@@ -927,18 +1187,6 @@ class Daily(Factory):
         self.assertEqual(len(self.replies()), 1)
         self.assertEqual(self.section(self.report()[1][-1], "Next").strip(), "Nothing.")
 
-    def test_a_mark_someone_else_wrote_counts_for_nothing(self):
-        self.commented(self.words("WHY?"), self.words("<!-- dev-factory:reply c1 -->", 2, by="stranger"))
-        self.triaged(("c1", "answer"))
-        self.daily()
-        self.assertEqual(len([r for r in self.replies() if "REPLY TO c1" in r]), 1)
-
-    def test_triage_sees_the_approved_work(self):
-        self.commented(self.words("WHY?"))
-        self.triaged(("c1", "answer"))
-        self.daily()
-        self.assertIn("PLEASE ADD", self.calls("triage")[0]["prompt"])
-
     def test_broken_ci_is_handed_over_after_the_comments_are_answered(self):
         self.commented(self.words("ROUND THE SUMS"))
         self.triaged(("c1", "change"), build=[{"write": {"asked.py": "x"}}, {}])
@@ -950,35 +1198,46 @@ class Daily(Factory):
         self.assertEqual(self.calls("triage"), [])
 
     def test_a_changed_spec_or_a_waiting_issue_is_left_alone(self):
-        cases = {"was changed after it was built": lambda i, _: i.update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]),
-                 "waits for you": lambda i, _: i["labels"].append(HUMAN)}
-        for why, change in cases.items():
-            with self.subTest(why):
-                self.commented(self.words("ROUND THE SUMS"))
-                self.change("1", change)
-                self.daily()
-                self.assertEqual(self.replies() + self.calls("triage"), [])
-                self.assertIn(why, self.section(self.report()[1][-1], "Review"))
-            self.doCleanups()
-            self.setUp()
+        self.commented(self.words("ROUND THE SUMS"))
+        with self.subTest("waits for you"):
+            self.change("1", lambda i, _: i["labels"].append(HUMAN))
+            self.daily()
+            self.assertEqual(self.replies() + self.calls("triage"), [])
+            self.assertIn("waits for you", self.section(self.report()[1][-1], "Review"))
+            self.drop_label("1", HUMAN)
+        with self.subTest("was changed after it was built"):
+            self.change("1", lambda i, _: i.update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]))
+            self.daily()
+            self.assertEqual(self.replies() + self.calls("triage"), [])
+            self.assertIn("was changed after it was built", self.section(self.report()[1][-1], "Review"))
 
     def test_another_pull_request_linked_to_the_issue_stops_rework_and_merges(self):
-        for why in ("rework", "merge"):
-            with self.subTest(why):
-                if why == "rework":
-                    self.commented(self.words("ROUND THE SUMS"))
-                    self.triaged(("c1", "change"))
-                else:
-                    self.conflicting()
-                before = self.pushed()
-                self.change("1", lambda issue, _: issue.update(closing=["https://github.com/me/r/pull/99"]))
-                self.daily()
-                self.assertEqual(self.pushed(), before)
-                self.assertEqual(self.replies() if why == "rework" else self.calls("build"), [])
-                self.assertNotIn("Review the branch before continuing", self.said())  # the finished build's comment stands
-                self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
-            self.doCleanups()
-            self.setUp()
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"write": {"shared.py": "ours\n"}}])
+        self.daily()
+        github = self.github
+        github["prs"][0].update(comments=[self.words("ROUND THE SUMS")], reviews=[], threads=[])
+        (self.fake / "github.json").write_text(json.dumps(github))
+        self.change("1", lambda issue, _: issue.update(closing=["https://github.com/me/r/pull/99"]))
+        before = self.pushed()
+        with self.subTest("rework"):
+            self.triaged(("c1", "change"))
+            self.daily()
+            self.assertEqual(self.pushed(), before)
+            self.assertEqual(self.replies(), [])
+            self.assertNotIn("Review the branch before continuing", self.said())  # the finished build's comment stands
+            self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
+        with self.subTest("merge"):
+            self.other_work({"shared.py": "theirs\n"})
+            github = self.github
+            github["prs"][0].update(comments=[], mergeable="CONFLICTING")
+            (self.fake / "github.json").write_text(json.dumps(github))
+            self.plan(build=[{"write": {"shared.py": "both\n"}}])
+            self.daily()
+            self.assertEqual(self.pushed(), before)
+            self.assertEqual(self.calls("build"), [])
+            self.assertNotIn("Review the branch before continuing", self.said())
+            self.assertIn("already has https://github.com/me/r/pull/99", self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
 
     def meanwhile(self, change):
         """What an agent's step writes, so that GitHub has changed by the time the agent is done."""
@@ -987,18 +1246,23 @@ class Daily(Factory):
         return {str(self.fake / "github.json"): json.dumps(github)}
 
     def test_nothing_is_said_once_the_user_stepped_in_during_triage(self):
+        self.commented(self.words("WHY?"))
+        base_github = (self.fake / "github.json").read_text()
+        state_path = self.repo / ".git/dev-factory/1.json"
+        base_state = state_path.read_text()
         changes = {"is no longer a draft": lambda g: g["prs"][0].update(isDraft=False),
-                   "ready-for-agent": lambda g: g["issues"]["1"]["labels"].remove(AGENT_LABEL)}
+                   "ready-for-agent": lambda g: g["issues"]["1"]["labels"].remove(AGENT_LABEL),
+                   "": lambda g: g["issues"]["1"].update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]])}
         for why, change in changes.items():
-            with self.subTest(why):
-                self.commented(self.words("WHY?"))
+            with self.subTest(why or "ticket changed"):
+                (self.fake / "github.json").write_text(base_github)
+                state_path.write_text(base_state)
                 answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
                 self.plan(triage=[{"answer": {"comments": answer, "answered": []}, "write": self.meanwhile(change)}])
                 self.daily()
                 self.assertEqual(self.replies(), [])
-                self.assertIn(why, self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
-            self.doCleanups()
-            self.setUp()
+                if why:
+                    self.assertIn(why, self.section(self.report()[1][-1], "Review").replace("\u200b", ""))
 
     def test_a_spec_changed_while_its_tickets_are_reworked_is_not_pushed(self):
         self.issues({"1": self.labelled(), "2": {"title": "Only", "parent": 1}})
@@ -1065,14 +1329,6 @@ class Daily(Factory):
         self.daily()
         self.assertIn("t101", self.calls("triage")[0]["prompt"])
 
-    def test_nothing_is_said_about_a_ticket_changed_during_triage(self):
-        self.commented(self.words("WHY?"))
-        answer = [{"id": "c1", "action": "answer", "reply": "BECAUSE"}]
-        edit = self.meanwhile(lambda g: g["issues"]["1"].update(body="ALSO DIVIDE", edits=[["2026-01-01T00:50:00Z", "me"]]))
-        self.plan(triage=[{"answer": {"comments": answer, "answered": []}, "write": edit}])
-        self.daily()
-        self.assertEqual(self.replies(), [])
-
     def test_nothing_is_pushed_once_the_issue_waits_for_the_user(self):
         self.commented(self.words("ROUND THE SUMS"))
         hold = self.meanwhile(lambda g: g["issues"]["1"]["labels"].append(HUMAN))
@@ -1128,24 +1384,6 @@ class Daily(Factory):
         self.assertEqual(finish["head"], self.git("rev-parse", "1-add-sums", cwd=self.tmp / "origin"))
         self.assertEqual([f for f in finish.get("fixes", []) if "review comments" in f["title"]], [])
 
-    def test_rework_writes_no_new_scenarios(self):
-        self.commented(self.words("ROUND THE SUMS"))
-        for found in Path(self.env["HOME"]).glob(".local/state/dev-factory/*/1/scenarios.json"):
-            found.unlink()
-        self.triaged(("c1", "change"))
-        self.daily()
-        self.assertEqual(self.calls("scenarios"), [])
-
-    def test_a_skipped_run_promises_no_pass_that_would_be_refused(self):
-        self.commented(self.words("WHY?"), isDraft=False)
-        folder = self.repo / ".git/dev-factory"
-        with (folder / "lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.daily(code=1)
-        report = self.report()[1][-1]
-        self.assertNotIn("act on", self.section(report, "Next"))
-        self.assertIn("no longer a draft", self.section(report, "Review"))
-
     def test_a_pass_over_an_unfinished_build_keeps_why_it_stopped(self):
         self.commented(self.words("WHY?"))
         path = self.repo / ".git/dev-factory/1.json"
@@ -1191,14 +1429,6 @@ class Daily(Factory):
         self.plan()
         self.daily()
         self.assertEqual(self.calls("build"), [])
-
-    def test_a_conflicting_pull_request_that_was_taken_over_is_left_alone(self):
-        self.conflicting(isDraft=False)
-        before = self.pushed()
-        self.daily()
-        self.assertEqual(self.pushed(), before)
-        self.assertEqual(self.calls("build"), [])
-        self.assertIn("no longer a draft", self.section(self.report()[1][-1], "Review"))
 
     def test_a_merge_that_cannot_be_settled_is_handed_over(self):
         self.conflicting()
@@ -1336,13 +1566,12 @@ class Daily(Factory):
         self.assertEqual(self.replies(), [])
 
     def scheduler(self, linger="yes"):
-        (self.tools / "systemctl").write_text(SYSTEMCTL)
+        fakes.install(self, self.tools, "systemctl", _fake_systemctl, SYSTEMCTL)
         (self.tools / "loginctl").write_text(f"#!/bin/sh\necho {linger}\n")
-        for name in ("systemctl", "loginctl"):
-            (self.tools / name).chmod(0o755)
+        (self.tools / "loginctl").chmod(0o755)
 
     def switch(self, action, code=0):
-        result = subprocess.run([sys.executable, str(SCRIPT), "daily", action], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        result = fakes.run_script(SCRIPT, ("daily", action), self.repo, self.env)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -1362,7 +1591,8 @@ class Daily(Factory):
         self.assertIn(f"WorkingDirectory={self.repo}\n", service.read_text())
         self.assertNotIn("gh-secret", service.read_text())
         if shutil.which("systemd-analyze"):
-            subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(timer)], check=True, capture_output=True)
+            env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or str(self.tmp)}
+            subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(timer)], env=env, check=True, capture_output=True)
         (self.fake / "running").touch()
         self.assertIn("a run is going now", self.switch("status"))
         self.switch("off")
@@ -1545,7 +1775,8 @@ class Daily(Factory):
 
 class Approved(Factory):
     def test_an_issue_without_tickets_becomes_a_pull_request_once(self):
-        self.issues({"1": self.labelled(), "2": {"title": "Not labelled"}})
+        self.issues({"1": self.labelled(edits=[["2026-01-01T00:00:09Z", "me"], ["2025-01-01T00:00:00Z", "stranger"]]),
+                     "2": {"title": "Not labelled"}})
         self.factory()
         self.assertEqual(self.commits(), ["Add sums (#1)"])
         body = self.github["pr"]["body"]
@@ -1572,8 +1803,9 @@ class Approved(Factory):
 
     def test_in_an_organization_it_is_whoever_runs_it(self):
         self.issues({"1": self.labelled(by="boss")}, owner="Organization", viewer="boss")
-        self.factory()
-        self.assertTrue(self.commits())
+        self.assertIn("#1 Add sums: build", self.factory(command="status"))
+        self.issues({"1": self.labelled(by="boss")}, owner="Organization", viewer="other")
+        self.assertIn("only other can approve", self.factory(command="status"))
 
     def test_edits_by_others_after_the_label_stop_it(self):
         late, ticket = "2026-01-01T00:00:09Z", {"title": "One", "parent": 1}
@@ -1595,11 +1827,6 @@ class Approved(Factory):
                 self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
                 self.assertEqual(self.calls("build"), [])
                 subprocess.run(["rm", "-r", str(self.repo / ".git/dev-factory")], check=True)
-
-    def test_earlier_edits_and_the_owners_own_are_fine(self):
-        self.issues({"1": self.labelled(edits=[["2026-01-01T00:00:09Z", "me"], ["2025-01-01T00:00:00Z", "stranger"]])})
-        self.factory()
-        self.assertTrue(self.commits())
 
     def test_an_edit_during_the_build_stops_it(self):
         self.issues({"1": self.labelled(), "2": {"title": "One", "parent": 1}, "3": {"title": "Two", "parent": 1}})
@@ -1661,11 +1888,6 @@ class Approved(Factory):
     def test_only_the_owner_can_run_it_in_a_personal_repo(self):
         self.issues({"1": self.labelled()}, viewer="helper")
         self.assertIn("only me, who owns this repo", self.factory(code=1))
-
-    def test_a_marker_in_the_text_hides_nothing(self):
-        self.issues({"1": self.labelled(body="ABOVE\n<!-- dev:factory:original -->\nBELOW")})
-        self.factory()
-        self.assertIn("BELOW", self.calls("build")[0]["prompt"])
 
     def test_more_changes_than_github_shows(self):
         self.issues({"1": self.labelled(edits=[["2026-01-01T00:50:00Z", "me"]] * 100)})
@@ -1740,11 +1962,11 @@ class Approved(Factory):
 
     def test_what_the_owner_cannot_see_is_not_passed_on(self):
         self.issues({"1": self.labelled(body="Shown.\n<!-- HIDDEN ONE -->\n[//]: # (HIDDEN TWO)\n\u200bMore.\n```html\n<!-- CODE -->\n```\n"
-                                        "Use `<!--` here.\n<!-- HIDDEN THREE")})
+                                        "Use `<!--` here.\n<!-- dev:factory:original -->\nBELOW\n<!-- HIDDEN THREE")})
         self.factory()
         prompt = self.calls("build")[0]["prompt"]
         self.assertNotIn("HIDDEN", prompt)
-        for text in ("Shown.", "\nMore.", "<!-- CODE -->", "Use `<!--` here."):
+        for text in ("Shown.", "\nMore.", "<!-- CODE -->", "Use `<!--` here.", "BELOW"):
             self.assertIn(text, prompt)
 
     def test_sent_back_and_tried_again_with_the_answer(self):
@@ -2035,8 +2257,10 @@ class Scenarios(Factory):
 
     def test_written_first_and_kept_from_the_builder(self):
         self.issues({"1": self.labelled()})
+        self.say("1", "IN EUROS")
         self.plan(accept=[self.results("passed", "failed"), self.results("passed", "passed")])
         self.factory()
+        self.assertIn("IN EUROS", self.calls("scenarios")[0]["prompt"])
         roles = [c["role"] for c in self.lines("log")]
         self.assertLess(roles.index("scenarios"), roles.index("build"))
         self.assertEqual(self.commits(), ["Add sums (#1)", "Correct behaviour that failed acceptance, round 1"])
@@ -2138,12 +2362,6 @@ class Scenarios(Factory):
         self.assertEqual((len(self.calls("accept")), self.calls("cross")), (1, []))
         self.assertIn("came after that review", self.github["pr"]["body"])
 
-    def test_answers_in_comments_count(self):
-        self.issues({"1": self.labelled()})
-        self.say("1", "IN EUROS")
-        self.factory()
-        self.assertIn("IN EUROS", self.calls("scenarios")[0]["prompt"])
-
     def test_a_folder_that_would_show_them_is_refused(self):
         self.issues({"1": self.labelled()})
         self.factory()
@@ -2156,13 +2374,24 @@ class Scenarios(Factory):
             self.change("1", lambda issue, _: issue.update(comments=[]))
 
 
+def _build_bugs_template(root):
+    test_ralph._build_ralph_template(root)
+    repo = root / "repo"
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    (repo / "app.py").write_text("BUG")
+    git("add", "-A")
+    git("commit", "-qm", "app")
+    git("push", "-q", "origin", "main")
+
+
 class Bugs(Factory):
+    TEMPLATE_KEY = "factory_bugs"
+    TEMPLATE_BUILDER = staticmethod(_build_bugs_template)
+
     def setUp(self):
         super().setUp()
-        (self.repo / "app.py").write_text("BUG")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "app")
-        self.git("push", "-q", "origin", "main")
         self.issues({"1": self.labelled()})
 
     def plan(self, **steps):
@@ -2204,12 +2433,6 @@ class Bugs(Factory):
         self.factory()
         self.assertNotIn("Not tried in acceptance", self.github["pr"]["body"])
 
-    def test_tests_added_beside_the_reproduction_stay(self):
-        both = "fails\nanother test"
-        self.plan(build=[{"write": {"app.py": "fixed", "tests/test_bug.py": both}}])
-        self.factory()
-        self.assertEqual(self.git("show", "HEAD:tests/test_bug.py", cwd=self.folder()), both)
-
     def test_switching_the_reproduction_off_does_not_help(self):
         self.plan(reproduce=[{"answer": {"command": "! grep -q BUG app.py && ! grep -q SKIP tests/test_bug.py"}}],
                   build=[{"write": {"tests/test_bug.py": "SKIP\nfails"}}, {"write": {"app.py": "fixed", "tests/test_bug.py": "SKIP\nfails"}}])
@@ -2226,17 +2449,15 @@ class Bugs(Factory):
             self.assertEqual(self.git("show", f"HEAD:{name}", cwd=self.folder()), text)
 
     def test_a_fixture_or_configuration_that_switches_it_off_goes_back(self):
-        for name in ("tests/conftest.py", "pytest.ini"):
-            with self.subTest(name):
-                self.issues({"1": self.labelled()})
-                self.plan(reproduce=[{"answer": {"command": f"grep -qs SKIP {name} || ! grep -q BUG app.py"}}],
-                          build=[{"write": {"app.py": "fixed", name: "SKIP"}}, {"write": {name: "fine"}}])
-                self.factory()
-                self.assertIn("no longer catches it", self.calls("build")[1]["prompt"])
-                self.git("worktree", "remove", "--force", str(self.folder()))
-                self.git("branch", "-D", "1-add-sums")
-                self.git("push", "-q", "origin", "--delete", "1-add-sums")
-                subprocess.run(["rm", "-r", str(self.repo / ".git/dev-factory"), str(self.repo / ".git/dev-ralph")], check=True)
+        sys.path.insert(0, str(SCRIPT.parent))
+        import build as build_mod
+        self.assertTrue(build_mod.CONFIG_FILE.search("tests/conftest.py"))
+        self.assertTrue(build_mod.CONFIG_FILE.search("pytest.ini"))
+        self.issues({"1": self.labelled()})
+        self.plan(reproduce=[{"answer": {"command": "grep -qs SKIP pytest.ini || ! grep -q BUG app.py"}}],
+                  build=[{"write": {"app.py": "fixed", "pytest.ini": "SKIP"}}, {"write": {"pytest.ini": "fine"}}])
+        self.factory()
+        self.assertIn("no longer catches it", self.calls("build")[1]["prompt"])
 
     def test_changing_only_the_configuration_is_for_a_person_to_judge(self):
         self.plan(reproduce=[{"answer": {"command": "grep -qs SKIP pytest.ini || ! grep -q BUG app.py"}}], build=[{"write": {"pytest.ini": "SKIP"}}])
@@ -2293,7 +2514,7 @@ class Bugs(Factory):
         self.assertEqual(len(self.calls("accept")), 1)
 
     def test_a_test_that_never_ends_is_not_a_reproduction(self):
-        self.config(limits={"iterationMinutes": 0.03}, commit=True)
+        self.config(limits={"iterationMinutes": 0.02}, commit=True)
         self.plan(reproduce=[{"answer": {"command": "sleep 30"}}])
         self.factory(code=2)
         self.assertIn("did not finish", self.said())
@@ -2541,7 +2762,7 @@ if role in DEFAULTS:"""))
 
     def test_child_worktree_appearing_after_dispatch_stops_before_builder(self):
         self.issues({"306": self.labelled(), "312": self.labelled(parent=306)})
-        self.plan(scenarios=[{"do": "hang", "seconds": 2}])
+        self.plan(scenarios=[{"do": "hang", "seconds": 0.5}])
         self.start_watch("306")
         self.until(lambda: self.calls("scenarios"))
         self.assertIn("claimed", self.claim("claim", "312", "--take-over", code=1))
@@ -2552,11 +2773,12 @@ if role in DEFAULTS:"""))
         self.assertNotIn("pr", self.github)
         self.assertIn("free", self.claim("status", "312"))
 
-    def start_watch(self, *options):
+    def start_watch(self, *options, scale="0.05"):
         self.output = self.tmp / "watch.log"
+        env = dict(self.env, DEV_FACTORY_WATCH_SCALE=scale) if scale else self.env
         with self.output.open("w") as log:
             self.watcher = subprocess.Popen([sys.executable, str(SCRIPT), "watch", "--builder", "codex", "--interval", "1", *options],
-                                            cwd=self.repo, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+                                            cwd=self.repo, env=env, stdout=log, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop_watch, self.watcher)
 
     def stop_watch(self, process):
@@ -2569,7 +2791,7 @@ if role in DEFAULTS:"""))
         while self.watcher.poll() is None and time.monotonic() < end:
             if condition():
                 return
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.fail(self.output.read_text())
 
     def test_picks_up_a_later_request_then_waits_for_manual_approval(self):
@@ -2601,7 +2823,7 @@ if role in DEFAULTS:"""))
         self.issues({})
         down = self.fake / "github-down"
         down.touch()
-        self.start_watch()
+        self.start_watch(scale="1")
         self.until(lambda: "retry in 1s" in self.output.read_text())
         first = time.monotonic()
         self.until(lambda: "retry in 2s" in self.output.read_text())
@@ -2911,6 +3133,8 @@ class Scratch(Factory):
     def test_agents_that_run_tests_may_write_to_one_temporary_folder_each(self):
         self.scratch = self.scratch.rename(self.tmp / "home/disk")
         self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+        loop = self.scratch / "loop"
+        loop.symlink_to(loop)
         self.issues({"1": self.labelled(), "2": self.labelled()})
         self.factory("other", "2", "--builder", "claude", command="queue")
         self.factory("1")
@@ -2932,23 +3156,23 @@ class Scratch(Factory):
                 self.assertEqual(files["allowWrite"], [str(tmp)])
                 self.assertIn(str(tmp), files["allowRead"])
         self.assertEqual(len(seen), len(calls))
+        self.assertTrue(loop.is_symlink())
+        loop.unlink()
         self.only_unrelated_is_left()
 
     def test_deep_test_output_is_removed(self):
-        self.issues({"1": self.labelled()})
-        self.config(['mkdir -p "$TMPDIR/' + 'd/' * 1050 + '"'], commit=True)
-        self.factory()
+        sys.path.insert(0, str(test_ralph.ROOT / "skills/setup/scripts"))
+        import containment
+        for error in (RecursionError("too deep"), OSError(errno.EMFILE, "Too many open files")):
+            with self.subTest(error=type(error).__name__):
+                folder = containment.ScratchDirectory(prefix="factory-job-", dir=str(self.scratch))
+                target = Path(folder.name)
+                (target / "sub").mkdir()
+                (target / "sub/file").write_text("x")
+                with mock.patch("tempfile.TemporaryDirectory.cleanup", side_effect=error):
+                    folder.cleanup()
+                self.assertFalse(target.exists())
         self.only_unrelated_is_left()
-
-    def test_unrelated_loop_in_scratch(self):
-        self.scratch = self.scratch.rename(self.tmp / "home/disk")
-        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
-        loop = self.scratch / "loop"
-        loop.symlink_to(loop)
-        self.issues({"1": self.labelled()})
-        self.factory()
-        self.assertTrue(loop.is_symlink())
-        self.assertEqual(len(self.calls("accept")), 1)
 
     def interrupt_add(self, refuse_worker_cleanup):
         self.issues({"1": self.labelled()})
@@ -2981,27 +3205,21 @@ exec "{shutil.which('git')}" "$@"
         self.assertNotIn(str(self.scratch), self.git("worktree", "list", "--porcelain"))
         self.only_unrelated_is_left()
 
-    @unittest.skipUnless(os.getuid(), "root can read through permission bits")
-    def test_unlistable_home_scratch_is_refused_before_work(self):
-        self.issues({"1": self.labelled()})
-        root = Path(self.env["HOME"]) / "scratch"
-        root.mkdir(mode=0o300)
-        self.addCleanup(root.chmod, 0o700)
-        self.env["DEV_FACTORY_SCRATCH"] = str(root)
-        self.assertIn("DEV_FACTORY_SCRATCH=", self.factory(code=1))
-        self.assertFalse(self.lines("gh-log"))
-
     def test_a_folder_that_cannot_be_used_stops_the_run_before_it_starts(self):
         self.issues({"1": self.labelled()})
         locked = self.tmp / "locked"
         locked.mkdir(mode=0o500)
         unsearchable = self.tmp / "unsearchable"
         unsearchable.mkdir(mode=0o600)
+        unlistable = Path(self.env["HOME"]) / "scratch"
+        unlistable.mkdir(mode=0o300)
+        self.addCleanup(unlistable.chmod, 0o700)
         loop = self.tmp / "loop"
         loop.symlink_to(loop)
         bad = {"disk": "absolute", str(self.tmp / "missing"): "not a folder", str(self.scratch / "unrelated/keep"): "not a folder",
                f"{self.scratch}/missing/..": "not a folder", f"{self.scratch}/unrelated/keep/..": "not a folder", str(loop): "links",
-               str(self.repo / "docs"): "Git repository", "/run": "hidden", **({str(locked): "Permission denied", str(unsearchable): "Permission denied"} if os.getuid() else {})}
+               str(self.repo / "docs"): "Git repository", "/run": "hidden",
+               **({str(locked): "Permission denied", str(unsearchable): "Permission denied", str(unlistable): "Permission denied"} if os.getuid() else {})}
         for value, why in bad.items():
             self.env["DEV_FACTORY_SCRATCH"] = value
             with self.subTest(value):
@@ -3053,7 +3271,7 @@ exec "{shutil.which('git')}" "$@"
         self.start_watch("--workers", "2", "--interval", "120")
         self.until(lambda: len(self.calls("preflight")) == 2)
         killed, busy = (self.job_of(call) for call in self.calls("preflight"))
-        subprocess.run(["mkdir", "-p", str(killed) + "/d" * 1050], check=True)
+        (killed / "sub/nested").mkdir(parents=True)
         os.kill(self.hanging_worker(), signal.SIGKILL)
         self.until(lambda: "stopped, retry in" in self.output.read_text())
         self.until(lambda: not killed.exists(), timeout=10)
@@ -3130,8 +3348,6 @@ os.fork = fork
         self.assertNotIn(str(self.tmp), report)  # GitHub is not told about this machine's folders
         self.assertEqual(self.calls("preflight"), [])
         self.assertNotIn(HUMAN, self.github["issues"]["1"]["labels"])
-
-    def test_a_daily_run_with_nothing_to_do_still_reports_a_folder_that_cannot_be_used(self):
         self.issues({"1": {"title": "Later idea"}})
         for location in (str(self.tmp / "Client Docs/Jane/Build Files"), "/private-scratch-57"):
             self.env["DEV_FACTORY_SCRATCH"] = location

@@ -16,6 +16,17 @@ The script is `scripts/ralph.py` in this skill's folder. It does the work, not y
 - `docs/agents/factory.json` is on the base branch, with `checks`. If tickets may add packages, `dependencies.install` says how. If the checks need tools from the home folder, such as `~/.nvm`, list those folders in `sandbox.readable`: the home folder is hidden from agents and checks. There is no network, so checks that need one fail. `worktree.setup` does get the network and can read the main checkout, but not the home folder. It runs again when a merge of the base branch changes the packages, so it must be safe to repeat.
 - Tell the user what will happen: which spec, how many tickets, which CLI builds, that it uses their plan or API credit for up to twice as many builder runs as there are tickets (at least 3), two reviews of each, and a few more runs to fix what cross-review and CI find, and that it pushes a branch and opens a draft pull request. Starting `ralph` is their go-ahead for that.
 
+## Test execution and memory
+
+Builders run only targeted tests, one foreground command at a time. Ralph runs the configured checks in order before building and after changes. Keep the full test suite in `checks`. Each command must also run its own packages and workers serially on memory-constrained hosts.
+
+Two optional settings stay local to the clone. Set them once on Linux hosts that need them.
+
+- `git config --local dev.ralphSerialVitest true` loads a guard in builder Node processes. Use `vitest run path/to/file.test.ts --maxWorkers=1` with an explicit `.test` or `.spec` file. The guard uses `flock` to reject overlapping Vitest CLI runs in the same worktree and rejects shards and unfiltered suites. It requires inherited `NODE_OPTIONS`. Ralph's own checks run outside this guard.
+- `git config --local dev.ralphMemoryMax 7G` caps a standalone `ralph.py run` and its children together using a systemd user scope. Choose a positive integer in M or G that fits the host. This requires a working user manager and memory controller. Keep the same limit on any background service that launches Ralph. If the limit is reached, inspect the journal before resuming.
+
+Use `git config --local --unset` with the setting name to remove an override.
+
 ## Shared issue ownership
 
 Ralph reserves a GitHub spec and its open tickets in the clone's common Git directory. With `--ticket` it reserves the spec and only the selected ticket. Factory and `dev:implement` use the same reservations. Automatic claims release when the run and its guarded commands exit. Use `python3 <this skill's folder>/scripts/issue_claim.py status <number>` to check a reservation. Interactive reservations and stale recovery are described in `dev:implement`.
