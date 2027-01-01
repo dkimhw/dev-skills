@@ -475,7 +475,7 @@ from pathlib import Path
 env = os.environ
 with open(Path(sys.argv[0]).parent.parent / "fake/agy-env", "a") as log:
     log.write(json.dumps(dict(env)) + "\n")
-if env.get("SSH_CONNECTION"):
+if any(env.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
     signed_in = Path(env["HOME"], "agy-login").exists()
 else:
     signed_in = bool(env.get("DBUS_SESSION_BUS_ADDRESS")) and Path(env.get("XDG_RUNTIME_DIR", "/missing"), "agy-keyring").exists()
@@ -524,7 +524,9 @@ class AntigravityLogin(CrossReview):
 
     def test_headless_login(self):
         (self.tmp / "agy-login").touch()
-        self.check_agreement(self.headless, True)
+        for session in (self.headless, {"SSH_CLIENT": "192.0.2.1 5000 22"}, {"SSH_TTY": "/dev/pts/42"}):
+            with self.subTest(session=sorted(session)):
+                self.check_agreement(session, True)
 
     def test_desktop_login(self):
         (self.runtime / "agy-keyring").touch()
@@ -548,11 +550,14 @@ class AntigravityLogin(CrossReview):
         settings = [shlex.split(line.split("=", 1)[1])[0] for line in unit.read_text().splitlines() if line.startswith("Environment=")]
         found = dict(setting.split("=", 1) for setting in settings)
         self.assertFalse(set(self.private) & set(found))
+        self.assertFalse({"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} & set(found))
+        for value in session.values():
+            self.assertNotIn(value, unit.read_text())
         return {**self.desktop, **found}
 
     def test_nightly_run_turned_on_in_a_headless_session(self):
         (self.tmp / "agy-login").touch()
-        self.check_agreement(self.scheduled(self.headless), True)
+        self.check_agreement(self.scheduled({**self.headless, "SSH_CLIENT": "192.0.2.1 5000 22", "SSH_TTY": "/dev/pts/42"}), True)
 
     def test_nightly_run_turned_on_in_a_desktop_session(self):
         (self.runtime / "agy-keyring").touch()

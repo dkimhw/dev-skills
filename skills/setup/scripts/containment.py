@@ -32,7 +32,10 @@ LOGIN = {"claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE
 def clean_env(cli=None):
     """Only what programs need to run, plus the CLI's own login: no GitHub, cloud or registry tokens."""
     wanted = KEEP | (NETWORK | LOGIN[cli] if cli else set())
-    return {k: v for k, v in os.environ.items() if k in wanted or k.upper() in wanted & NETWORK or k.startswith("LC_")}
+    env = {k: v for k, v in os.environ.items() if k in wanted or k.upper() in wanted & NETWORK or k.startswith("LC_")}
+    if cli == "agy" and os.environ.get("DEV_FACTORY_SSH") == "1":
+        env["SSH_CONNECTION"] = "1"
+    return env
 
 
 MARK = "DEV_RUN_LOCK"
