@@ -1,6 +1,7 @@
 """Runs test_database.py with real PostgreSQL servers in a temporary folder."""
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -146,10 +147,71 @@ class Databases(Case):
         self.remove(folder)
         self.assertEqual(self.databases(), [])
 
+    def test_a_folder_that_was_replaced_by_a_link_does_not_lead_to_the_database_of_another_run(self):
+        other = self.start(f"{SQL} 'show data_directory' > other.part; mv other.part other; while ! test -e go; do sleep 0.05; done; {SQL} 'select 42'")
+        theirs = Path(self.until("other")).parent
+        _, err = self.finish(self.start(f"mine=$(dirname $({SQL} 'show data_directory')); mv $mine $mine-moved; ln -s {theirs} $mine"), 1)
+        self.assertTrue((theirs / "data/PG_VERSION").exists())
+        self.assertIn("moved or replaced", err)
+        *_, moved = shlex.split(err.splitlines()[-1])
+        self.assertRegex(moved, "-moved$")
+        self.assertFalse((Path(moved) / "data/postmaster.pid").exists())
+        self.remove(moved)
+        self.assertFalse(Path(moved).exists())
+        (self.notes / "go").touch()
+        self.assertEqual(self.finish(other)[0].strip(), "42")
+
+    def test_a_copy_of_a_kept_database_is_not_taken_for_one(self):
+        folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
+        copy = self.tmp / "test-db-copy"
+        shutil.copytree(folder, copy)
+        self.assertIn("left alone", self.remove(copy, code=1))
+        self.assertTrue((copy / "data/PG_VERSION").exists())
+
+    def test_a_server_that_cannot_be_inspected_is_not_taken_for_a_stopped_one(self):
+        # Linux denies a look at the working directory of a program whose file the user may not read.
+        # Not called `bin`: PostgreSQL would look for its libraries next to it.
+        programs, hidden = self.tmp / "programs", self.tmp / "hidden/postgres"
+        programs.mkdir()
+        hidden.parent.mkdir()
+        for name in ("initdb", "pg_ctl"):
+            shutil.copy(PROGRAMS / name, programs / name)
+        shutil.copy(PROGRAMS / "postgres", hidden)
+        hidden.chmod(0o111)
+        (programs / "postgres").write_text(f'#!/bin/bash\nexec -a "$0" {shlex.quote(str(hidden))} "$@"\n')
+        (programs / "postgres").chmod(0o755)
+        self.env["PATH"] = f"{programs}:{self.env['PATH']}"
+        _, err = self.finish(self.start(f"head -1 $({SQL} 'show data_directory')/postmaster.pid > pid", "--stop-timeout", "1"), 1)
+        pid = int(self.until("pid"))
+        self.addCleanup(lambda: Path(f"/proc/{pid}").exists() and os.kill(pid, signal.SIGKILL))
+        with self.assertRaises(PermissionError):
+            os.stat(f"/proc/{pid}/cwd")
+        folder = self.kept(err)
+        self.assertRegex(err, rf"cannot be read: .*\b{pid}\b")
+        self.assertIn("cannot be read", self.remove(folder, code=1))
+        self.assertTrue((folder / "data/PG_VERSION").exists())
+        os.kill(pid, signal.SIGINT)
+        self.remove(folder)
+        self.assertEqual(self.databases(), [])
+
     def test_links_are_removed_and_what_they_point_to_is_kept(self):
         self.finish(self.start(f"ln -s {self.tmp}/home $({SQL} 'show data_directory')/linked"))
         self.assertEqual(self.databases(), [])
         self.assertEqual((self.tmp / "home/keep").read_text(), "mine")
+
+    def test_databases_are_removed_on_python_before_3_11(self):
+        # There, rmtree has no dir_fd.
+        older = self.tmp / "older"
+        older.mkdir()
+        (older / "sitecustomize.py").write_text(
+            "import shutil\nnew = shutil.rmtree\n"
+            "def rmtree(path, ignore_errors=False, onerror=None):\n    return new(path, ignore_errors, onerror)\n"
+            "rmtree.avoids_symlink_attacks = new.avoids_symlink_attacks\nshutil.rmtree = rmtree\n")
+        self.env["PYTHONPATH"] = str(older)
+        self.finish(self.start("true"))
+        self.assertEqual(self.databases(), [])
+        self.remove(self.kept(self.finish(self.start("exit 3"), 3)[1]))
+        self.assertEqual(self.databases(), [])
 
     def test_the_users_own_server_is_out_of_reach(self):
         self.env.update(PGHOSTADDR="192.0.2.1", PGSERVICE="production", PGPORT="1", DATABASE_URL="postgresql://production")
@@ -183,10 +245,15 @@ class Places(Case):
         target.mkdir()
         (target / "run.lock").touch()
         link.symlink_to(target)
-        for folder in (self.scratch, self.scratch / "unrelated", plain, link, self.tmp / "test-db-missing"):
+        project = self.scratch / "test-db-project"
+        (project / "data").mkdir(parents=True)
+        (project / "run.lock").touch()
+        (project / "data/keep").write_text("mine")
+        for folder in (self.scratch, self.scratch / "unrelated", plain, link, target, project, self.tmp / "test-db-missing"):
             with self.subTest(folder.name):
                 self.assertIn("left alone", self.remove(folder, code=1))
         self.assertTrue(plain.exists() and link.is_symlink() and (target / "run.lock").exists())
+        self.assertEqual((project / "data/keep").read_text(), "mine")
         self.databases()
 
 

@@ -29,7 +29,8 @@ import ralph  # noqa: E402,F401  (first: scratch needs it)
 import scratch  # noqa: E402
 from ralph import Stop  # noqa: E402
 
-PREFIX, LOCK = "test-db-", "run.lock"  # the lock is held while a run uses the folder
+PREFIX, LOCK = "test-db-", "run.lock"  # the lock is held while a run uses the folder, and says which folder it is for
+FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GRACE = 10  # seconds a cancelled command gets to end by itself
 
 
@@ -49,64 +50,127 @@ def programs():
     return None
 
 
-def identity(path):
-    """What stays with a folder whatever its name. A link is never followed."""
-    info = os.lstat(path)
+def identity(info):
+    """What stays with a folder whatever its name."""
     return info.st_dev, info.st_ino
 
 
-def using(data):
-    """The processes that work in this data folder: PostgreSQL's all do, and no other server's."""
-    found = []
-    for process in Path("/proc").glob("[0-9]*"):
+class Owned:
+    """The folder of one run. It is held open, as its path may lead to another run's folder later."""
+
+    def __init__(self, path):
+        self.path, self.data = path, None
+        self.fd = os.open(path, FOLDER)
+
+    def open_data(self):
+        self.data = os.open("data", FOLDER, dir_fd=self.fd)
+
+    def record(self):
+        """What the lock says. A copy of the folder, or another folder in its place, does not match it."""
+        return " ".join(["test_database.py", *(str(os.fstat(fd).st_ino) for fd in (self.fd, self.data) if fd is not None)])
+
+    def is_at(self, path):
         try:
-            info = (process / "cwd").stat()
+            return identity(os.lstat(path)) == identity(os.fstat(self.fd))
         except OSError:
-            continue  # it ended, or belongs to someone else
-        if (info.st_dev, info.st_ino) == data:
-            found.append(int(process.name))
-    return found
+            return False
+
+    def where(self):
+        """Its path, also if it was moved."""
+        now = Path(os.readlink(f"/proc/self/fd/{self.fd}"))
+        return now if self.is_at(now) else self.path
 
 
-def stop_server(folder, data, seconds):
-    """Stop the server that uses this folder, if one does. Returns the processes that are left, so none if it worked."""
+def may_be_postgres(pid):
+    """Whether a process that cannot be looked into may be a server of this user."""
+    process = Path("/proc", str(pid))
     try:
-        pid = int((folder / "data/postmaster.pid").read_text().split("\n")[0])
+        try:
+            lines = (process / "status").read_text(errors="replace").splitlines()
+        except PermissionError:
+            return process.stat().st_uid == os.getuid()
+    except (FileNotFoundError, ProcessLookupError):
+        return False  # it ended
+    status = dict(line.split(":", 1) for line in lines if ":" in line)
+    return str(os.getuid()) in status["Uid"].split() and any(name in status["Name"] for name in ("postgres", "postmaster"))
+
+
+def using(data):
+    """The processes that work in this open data folder: PostgreSQL's all do, and no other server's. Then the processes
+    that may do so but do not let themselves be looked into, so that nobody takes those for stopped."""
+    found, unclear, wanted = [], [], identity(os.fstat(data))
+    for pid in (int(name) for name in os.listdir("/proc") if name.isdecimal()):
+        try:
+            if identity(os.stat(f"/proc/{pid}/cwd")) == wanted:
+                found.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # it ended
+        except OSError:
+            if may_be_postgres(pid):
+                unclear.append(pid)
+    return found, unclear
+
+
+def stop_server(data, seconds):
+    """Stop the server that uses this open data folder, if one does. Returns what `using` still finds."""
+    try:
+        with open("postmaster.pid", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, dir_fd=data)) as file:
+            pid = int(file.readline())
         process = os.pidfd_open(pid)
     except (OSError, ValueError):
         pass  # it is not running
     else:
         try:
             # The file may be old, and its number may belong to something else by now.
-            if pid in using(data):
+            if pid in using(data)[0]:
                 signal.pidfd_send_signal(process, signal.SIGINT)  # "fast": ends connections, then shuts down cleanly
         except ProcessLookupError:
             pass
         finally:
             os.close(process)
     end = time.monotonic() + seconds
-    while (left := using(data)) and time.monotonic() < end:
+    while any(left := using(data)) and time.monotonic() < end:
         time.sleep(0.05)
     return left
 
 
-def delete(folder):
-    """Returns why it could not be removed, or None. Links in it are removed, not followed."""
-    data = folder / "data"
+def empty(folder):
+    """Delete what is in this open folder. Links in it are removed, not followed."""
+    # The lock goes last, so that `remove` still knows the folder if this fails.
+    for name in sorted(os.listdir(folder), key=lambda name: name == LOCK):
+        if stat.S_ISDIR(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+            shutil.rmtree(f"/proc/self/fd/{folder}/{name}")  # the open folder, wherever it is now. dir_fd needs Python 3.11
+        else:
+            os.unlink(name, dir_fd=folder)
+
+
+def delete(owned):
+    """Returns why it could not be removed, or None."""
     try:
-        if data.is_dir() and not data.is_symlink():
-            shutil.rmtree(data)  # first, so that `remove` still knows the folder if this fails
-        shutil.rmtree(folder)
+        if not owned.is_at(owned.path):
+            return "the folder was moved or replaced"
+        if owned.data is not None:
+            if identity(os.stat("data", dir_fd=owned.fd, follow_symlinks=False)) != identity(os.fstat(owned.data)):
+                return "its data folder was moved or replaced"
+            empty(owned.data)
+            os.rmdir("data", dir_fd=owned.fd)
+        empty(owned.fd)
+        os.rmdir(owned.path)  # takes only an empty folder, so no database if the path changed just now
     except OSError as error:
         return error.strerror or str(error)
 
 
-def report(folder, left, why=None):
-    if left:
-        say(f"could not be stopped. These processes still use it: {', '.join(map(str, left))}")
-    elif why:
+def report(owned, left, why=None):
+    found, unclear = left
+    if found:
+        say(f"could not be stopped. These processes still use it: {', '.join(map(str, found))}")
+    if unclear:
+        say("may still be running. It is not known what these PostgreSQL processes use, as their working directory "
+            f"cannot be read: {', '.join(map(str, unclear))}. Stop the one that uses it before you remove it")
+    if why:
         say(f"stopped, but could not be removed: {why}")
-    say(f"{'kept' if left or why else 'stopped and kept'} in {folder}")
+    folder = owned.where()
+    say(f"{'kept' if any(left) or why else 'stopped and kept'} in {folder}")
     say("to remove it: " + shlex.join([sys.executable, str(Path(__file__).resolve()), "remove", str(folder)]))
 
 
@@ -136,18 +200,20 @@ def own_folder():
     chosen = os.environ.get(scratch.NAME)
     if not chosen:
         raise Stop(f"set {scratch.NAME} to an existing folder on disk, such as ~/.cache/factory-scratch, for its files")
-    folder = Path(scratch.make_folder(chosen, PREFIX, tempfile.mkdtemp))
+    owned = Owned(Path(scratch.make_folder(chosen, PREFIX, tempfile.mkdtemp)))
     try:
-        lock = os.open(folder / LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=owned.fd)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        (folder / "data").mkdir(mode=0o700)
+        os.mkdir("data", mode=0o700, dir_fd=owned.fd)
+        owned.open_data()
+        os.write(lock, owned.record().encode())
     except OSError as error:
-        delete(folder)
+        delete(owned)
         raise scratch.Invalid(chosen, error.strerror)
-    kind = subprocess.run(["stat", "-f", "-c", "%T", str(folder)], capture_output=True, text=True).stdout.strip()
+    kind = subprocess.run(["stat", "-f", "-c", "%T", str(owned.path)], capture_output=True, text=True).stdout.strip()
     if kind in ("tmpfs", "ramfs"):
         say(f"warning: {scratch.NAME}={chosen} is in memory ({kind}), not on disk")
-    return folder, lock
+    return owned, lock
 
 
 def clean_env():
@@ -180,7 +246,7 @@ def start_server(folder, data, lock):
         if not call("pg_ctl", "-l", str(log), "-w", "-s", "start").returncode:
             return {"PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "postgres", "PGPASSWORD": password, "PGDATABASE": "postgres",
                     "DATABASE_URL": f"postgresql://postgres:{password}@127.0.0.1:{port}/postgres"}
-        if using(data):
+        if any(using(data)):
             break
     raise Stop(f"the server did not start:\n{log.read_text(errors='replace').strip()[-2000:] if log.exists() else ''}")
 
@@ -204,10 +270,10 @@ def run_command(command, env, lock, cancelled):
 
 def run(command, seconds):
     cancelled = Cancelled()
-    folder, lock = own_folder()
-    data, used, code = identity(folder / "data"), False, 1
+    owned, lock = own_folder()
+    used, code, kept = False, 1, True
     try:
-        env = start_server(folder, data, lock)
+        env = start_server(owned.path, owned.data, lock)
         if not cancelled.by:
             code = run_command(command, env, lock, cancelled)
             used = True
@@ -216,35 +282,40 @@ def run(command, seconds):
         code = 127
     except (Stop, OSError) as error:
         say(error)
-    left = stop_server(folder, data, seconds)
+    left = stop_server(owned.data, seconds)
     worked = not code and not cancelled.by
-    if left or used and not worked:
-        report(folder, left)
-    elif why := delete(folder):  # it was of use, or nothing ran that could have left something to look at
-        report(folder, left, why)
-        left = True
+    if any(left) or used and not worked:
+        report(owned, left)
+    elif why := delete(owned):  # it was of use, or nothing ran that could have left something to look at
+        report(owned, left, why)
+    else:
+        kept = False
     if cancelled.by:
         return 128 + cancelled.by
-    return code or int(bool(left))
+    return code or int(kept)
 
 
 def remove(given, seconds):
     folder = Path(os.path.abspath(given))
     try:
-        info = os.lstat(folder)
-        if not folder.name.startswith(PREFIX) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            raise Stop(f"{folder} was not made by this script for you. It was left alone")
-        lock = os.open(folder / LOCK, os.O_RDWR | os.O_NOFOLLOW)
+        owned = Owned(folder)
+        lock = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW, dir_fd=owned.fd)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop(f"{folder} is still in use by a run. It was left alone")
+        with contextlib.suppress(FileNotFoundError):  # an earlier removal may have come that far
+            owned.open_data()
+        # Anyone may use such names, so go by what the run wrote down.
+        made, record = owned.record().split(), os.pread(lock, 200, 0).decode(errors="replace").split()
     except OSError as error:
         raise Stop(f"{folder} has no test database: {error.strerror}. It was left alone")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Stop(f"{folder} is still in use by a run. It was left alone")
-    left = stop_server(folder, identity(folder / "data"), seconds) if os.path.lexists(folder / "data") else []
-    why = None if left else delete(folder)
-    if left or why:
-        report(folder, left, why)
+    if os.fstat(owned.fd).st_uid != os.getuid() or len(record) != 3 or record[:len(made)] != made:
+        raise Stop(f"{folder} was not made by this script for you. It was left alone")
+    left = ([], []) if owned.data is None else stop_server(owned.data, seconds)
+    why = None if any(left) else delete(owned)
+    if any(left) or why:
+        report(owned, left, why)
         return 1
     say(f"removed {folder}")
     return 0
@@ -258,8 +329,8 @@ def main():
         p.add_argument("--stop-timeout", type=float, default=60, help="seconds the server gets to shut down (default: 60)")
         p.add_argument("command" if name == "run" else "folder", nargs="+" if name == "run" else None)
     args = parser.parse_args()
-    if sys.platform != "linux":
-        parser.error("this needs Linux")
+    if sys.platform != "linux" or not os.path.isdir("/proc/self/cwd"):
+        parser.error("this needs Linux with /proc")
     try:
         sys.exit(run(args.command, args.stop_timeout) if args.action == "run" else remove(args.folder, args.stop_timeout))
     except Stop as error:

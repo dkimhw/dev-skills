@@ -21,6 +21,8 @@ It needs Linux and PostgreSQL's server programs (`initdb`, `pg_ctl`). Without a 
 | The command succeeds | Stopped, checked to be stopped, and removed |
 | The command fails, or you cancel it | Stopped and kept, with its `log` and the server's `password` in the folder |
 | The server does not stop within 60 seconds (`--stop-timeout`) | Left running and kept, and the run fails |
+| The system does not let the script look into a PostgreSQL process of yours | Kept, and the run fails: that process may be this server. The message names it |
+| The run's folder was moved or replaced | Stopped and kept where it is now, and the run fails |
 
 Whenever something is kept, the last line is the command that removes it:
 
@@ -28,7 +30,7 @@ Whenever something is kept, the last line is the command that removes it:
 python3 <this skill's folder>/scripts/test_database.py remove <folder>
 ```
 
-Run it when you have seen what you need, also after each expected red run. It refuses a folder that a run still uses or that is not a test database, and stops a server that was left running before it removes anything. Use it instead of `rm` or `pkill`, which can hit another run's database.
+Run it when you have seen what you need, also after each expected red run. It refuses a folder that a run still uses or that this script did not make (a copy counts as such: `run.lock` says which folder it belongs to), and stops a server that was left running before it removes anything. Use it instead of `rm` or `pkill`, which can hit another run's database.
 
 After `kill -9` or a power loss nothing is printed. Look for `test-db-*` in the chosen folder and use `remove` on those you know to be yours.
 
