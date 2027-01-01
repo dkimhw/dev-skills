@@ -295,6 +295,8 @@ class Factory(Rework):
 
     def hand_over(self, text, *remove):
         """Kept until GitHub has it, so a failure is repeated on the next pass."""
+        if pin := self.state.get("pinned"):
+            pin["automatic"] = None  # a clean handover still belongs to the builder that started it
         self.state["handover"] = {"text": text, "remove": list(remove)}
         self.state["building"] = False  # it gives up its place under the review cap
         self.save()
@@ -350,14 +352,8 @@ class Factory(Rework):
         ralph = self.builder
         self.state["pinned"] = {"builder": ralph.builder, "model": ralph.chosen_model, "effort": getattr(ralph.args, "effort", None),
                                 "resolved": bool(ralph.fixed),  # whether the model is the exact one, and not an alias or a default
-                                "automatic": self.automatic, "base": ralph.base, "branch": ralph.branch, "work": str(ralph.work)}
+                                "automatic": None if ralph.settled else self.automatic, "base": ralph.base, "branch": ralph.branch}
         self.save()
-
-    def has_work(self, pin):
-        """Whether the build has commits or unfinished changes, which are its builder's. Yes if git cannot tell."""
-        if git("rev-list", "-n1", f"{pin['base']}..refs/heads/{pin['branch']}", cwd=self.root, check=False) != "":
-            return True
-        return Path(pin["work"]).is_dir() and git("status", "--porcelain", "--untracked-files=normal", cwd=pin["work"], check=False) != ""
 
     def choice(self):
         """The builder, model and effort for what is about to start, or to go on, on this issue."""
@@ -371,7 +367,7 @@ class Factory(Rework):
             self.automatic = None if builder else {"model": model}
             return {"builder": builder, "model": model, "effort": effort}
         self.automatic = pin.get("automatic")
-        if self.automatic and not self.has_work(pin):  # it may still go to either, as on its first try
+        if self.automatic and not pin.get("resolved") and not Build.has_work(self.root, pin["base"], pin["branch"]):  # it may still go to either, as on its first try
             pin = {"builder": None, "model": self.automatic["model"], "effort": pin["effort"]}
         same = builder in (None, pin["builder"])
         if not same or model not in (None, pin["model"]):

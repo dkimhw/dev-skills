@@ -2816,7 +2816,7 @@ if role in DEFAULTS:""", 1)
         return [c for c in self.calls(role) if Path(c["cwd"]).name.startswith(f"{number}-")]
 
     def model_of(self, call):
-        return call["args"][call["args"].index("--model") + 1] if "--model" in call["args"] else None
+        return next((call["args"][call["args"].index(key) + 1] for key in ("--model", "-m") if key in call["args"]), None)
 
     def test_a_switch_while_both_workers_are_busy_applies_to_the_next_issue_only(self):
         self.issues({str(n): self.labelled() for n in range(1, 4)})
@@ -2939,7 +2939,10 @@ if role in DEFAULTS:""", 1)
         self.switch("codex")
         self.assertEqual(self.github["issues"]["1"]["labels"], [APPROVAL])  # switching approves nothing
         self.assertFalse(self.calls("build"))
-        self.add_label("1", AGENT_LABEL)
+        # Serialize the approval with the fake GitHub server's read-modify-write.
+        with (self.fake / "github.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.add_label("1", AGENT_LABEL)
         self.until(lambda: "pr" in self.github)
         self.assertEqual({c["cli"] for c in self.calls("build")}, {"codex"})
         self.assertEqual({self.model_of(c) for c in self.calls("build")}, {None, "gpt-x"})  # the default, by name once it is known
@@ -2950,7 +2953,11 @@ if role in DEFAULTS:""", 1)
         for n in (2, 3):
             self.change(str(n), lambda issue, _: issue["labels"].clear())
         self.switch("claude", "--model", "sonnet")
-        started = lambda n: self.until(lambda: APPROVAL in self.github["issues"][str(n)]["labels"])
+        def started(n):
+            # Wait for the worker to finish saving the draft before stopping the watcher.
+            self.until(lambda: f"#{n} waiting: the draft waits for your approval" in self.output.read_text())
+            self.assertIn(APPROVAL, self.github["issues"][str(n)]["labels"])
+
         self.start_watch(builder=())
         started(1)
         self.stop_watch(self.watcher)
@@ -2998,7 +3005,14 @@ if role in DEFAULTS:""", 1)
 
     def test_concurrent_switches_and_dispatch_never_mix_a_builder_with_the_model_of_another(self):
         self.issues({str(n): self.labelled(SPEC) for n in range(1, 7)})
+        self.hold("draft", "repo")
         self.start_watch("--workers", "2", builder=("--builder", "claude", "--model", "sonnet"))
+        self.until(lambda: len(self.calls("draft")) == 2)
+        self.switch("codex", "--model", "gpt-y")
+        self.release("repo")
+        self.until(lambda: len(self.calls("draft")) >= 3)
+        third = self.calls("draft")[2]
+        self.assertEqual((third["cli"], self.model_of(third)), ("codex", "gpt-y"))
         for _ in range(3):
             clients = [subprocess.Popen([sys.executable, str(SCRIPT), "builder", *choice], cwd=self.repo, env=self.env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -3133,6 +3147,76 @@ factory.main()
         (self.fake / "out-claude").unlink()
         self.run_with()
         self.assertEqual(self.builds(1)[-1]["cli"], "claude")
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def resumed_with_claude(self):
+        """Settle the handover of an automatic build. While Claude is out of usage it waits, although Codex is not."""
+        self.drop_label("1", HUMAN)
+        (self.fake / "out-claude").write_text("probe build")
+        self.run_with(code=1)
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+        self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
+
+    def test_scenario_handover_keeps_automatic_builder(self):
+        self.issues({"1": self.labelled()})
+        self.plan(scenarios=[{"answer": {"scenarios": []}}] * 4 + [{}])
+        self.run_with(code=1)
+        self.run_with(code=1)
+        self.assertIn(HUMAN, self.github["issues"]["1"]["labels"])
+        self.drop_label("1", HUMAN)
+        (self.fake / "out-claude").write_text("probe build")
+        self.run_with(code=1)
+        self.assertFalse(self.calls("build"))
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({c["cli"] for c in self.calls("build")}, {"claude"})
+
+    def test_invalid_answer_keeps_the_reported_model(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "invalid"}}, {}])
+        self.run_with("--builder", "codex")
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], [None, "gpt-x"])
+
+    def test_an_automatic_build_keeps_its_builder_and_model_through_a_handover(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, {}])
+        self.run_with(code=2)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.folder()), "")
+        self.moved_alias()
+        self.resumed_with_claude()
+        self.assertEqual([self.model_of(c) for c in self.calls("build")], ["opus", "claude-opus-5"])
+        self.assertIn("Built by claude-opus-5.", self.github["pr"]["body"])
+
+    def test_an_automatic_build_keeps_its_builder_through_a_handover_without_any_answer(self):
+        self.issues({"1": self.labelled()})
+        self.config(limits={"noOutputMinutes": 0.005, "attemptsPerTicket": 1}, commit=True)
+        self.plan(build=[{"do": "hang"}, {}])
+        self.run_with(code=2)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.config(commit=True)
+        self.resumed_with_claude()
+
+    def test_an_automatic_build_is_not_moved_to_the_other_cli_after_handing_over_a_ticket(self):
+        self.issues({"1": self.labelled(), "2": {"title": "First", "parent": 1}, "3": {"title": "Second", "parent": 1}})
+        out = {"do": "crash", "write": {}}  # out of usage, with nothing written
+        self.plan(build=[{"outcome": {"status": "needs_human", "question": "WHICH?"}}, out, out, {}])
+        self.run_with(code=1)
+        self.assertEqual([c["cli"] for c in self.calls("build")], ["claude"] * 3)
+
+    def test_unfinished_changes_keep_their_builder_after_their_worktree_was_moved(self):
+        self.issues({"1": self.labelled()})
+        self.plan(build=[{"do": "crash"}, {"do": "crash"}, {}])  # each leaves a new file, and is then out of usage
+        self.run_with(code=1)
+        moved = self.folder().with_name("1-moved")
+        self.git("worktree", "move", str(self.folder()), str(moved))
+        (self.fake / "out-claude").write_text("probe build")  # an automatic choice would now be codex
+        self.run_with(code=1)
+        (self.fake / "out-claude").unlink()
+        self.run_with()
+        self.assertEqual({(c["cli"], c["cwd"]) for c in self.calls("build")[2:]}, {("claude", str(moved))})
         self.assertEqual({c["cli"] for c in self.calls("cross")}, {"codex"})
 
     def test_new_files_count_as_work_where_git_is_set_to_hide_them(self):

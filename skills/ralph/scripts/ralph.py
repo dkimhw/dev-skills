@@ -812,6 +812,7 @@ class Ralph:
                     outcome = json.loads(answer.read_text())
                 except (OSError, ValueError):
                     outcome = None
+        self.reported_model = used
         if code or not used or not valid(outcome):
             self.problem = cross_review.last_line(out if code == 0 or not err.strip() else err)
             return None
