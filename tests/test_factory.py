@@ -1100,6 +1100,19 @@ class Daily(Factory):
         self.assertEqual(self.calls("triage") + self.calls("build"), [])
         self.assertEqual(len([r for r in self.replies() if "REPLY TO c1" in r]), 1)
 
+    def test_what_a_session_found_stays_in_the_description_after_a_comment(self):
+        self.commented(self.words("ROUND THE SUMS"))
+        work = next(line.split(" ", 1)[1] for line in self.git("worktree", "list", "--porcelain").splitlines()
+                    if line.startswith("worktree ") and "1-add-sums" in line)
+        script = Path(__file__).parents[1] / "skills/ralph/scripts/gates.py"
+        saved = subprocess.run([sys.executable, str(script), "record", "1", "code-review", "failed", "--since", "origin/main",
+                                "--finding", "blocker: a.py:1 loses rows"], cwd=work, env=self.env, capture_output=True, text=True)
+        self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+        self.triaged(("c1", "change"))
+        self.daily()
+        self.assertEqual(self.pushed()[0], "Address review comments, batch 1")
+        self.assertIn("loses rows", self.section(self.github["prs"][0]["body"], "Needs you"))
+
     def test_answers_and_questions_change_nothing(self):
         thread = {"path": "a.py", "comments": [self.words("WHY THIS?", 7)]}
         self.commented(self.words("ALSO ADD DIVISION", 2), threads=[thread])

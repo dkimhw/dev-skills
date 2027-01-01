@@ -257,9 +257,10 @@ class Ralph:
         self.iterations, self.handed, self.coming, self.tried = 0, set(), [], set()
         self.deadline = float("inf")
         self.spent = set()  # CLIs found to be out of usage
+        self.open_gates = []  # see `held_open`
         self.lock = ()  # the open lock file, which everything that works in the worktree holds too
 
-    # The factory changes these five. See skills/factory/scripts/build.py.
+    # The factory changes these six. See skills/factory/scripts/build.py.
 
     def open_tracker(self):
         return open_tracker(self.root, self.args.spec)
@@ -268,6 +269,17 @@ class Ralph:
         """Raise if this may no longer be published."""
         if self.tracker.kind == "github":
             self.reserve_tickets(self.tracker.tickets())
+
+    def confirm_issue(self):
+        """Raise if a person put the spec on hold, or took back an approval that was there. Each step asks, because a run takes hours."""
+        labels = self.tracker.spec()["labels"]
+        if HUMAN in labels:
+            raise Stop(f"#{self.id} waits for a person (`{HUMAN}`), so nothing more is built or published. Only the user removes that label")
+        approval = gates.approval_now(self.id, labels, self.evidence.read().get("approval"))
+        if approval.result == "failed":
+            raise Stop(f"{approval.text}, so nothing more is built or published. Only the user can approve it again")
+        if approval.result == "passed":
+            self.evidence.approved()
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
@@ -626,11 +638,21 @@ class Ralph:
         return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
 
     def run_checks(self):
-        """Return what failed, or None."""
+        """Return what failed, or None. Each begins on the staged files, because those are what is committed."""
+        staged, changed = git("write-tree", cwd=self.work), ""
         for command in self.checks:
             good, output = self.contained(command, limit=self.left())
             if not good:
-                return f"`{command}` failed:\n{output}"
+                return f"`{command}` failed:\n{output}" + (f"\n\nBefore that, {changed}. They were put back." if changed else "")
+            try:
+                same = gates.tree_of(self.work) == staged
+            except gates.Failure:  # it left something that git cannot read
+                same = False
+            if not same:
+                self.drop_unstaged()
+                changed = changed or f"the files changed while `{command}` ran"
+                say(f"  The files changed while `{command}` ran, so they were put back. A check should only look, and git should ignore what it writes")
+        self.changed_by_checks = changed
         return None
 
     def note(self, gate, result, item=None, **more):
@@ -638,14 +660,17 @@ class Ralph:
         merge = (item or {}).get("merge")  # the markers git left are in no commit that stays
         scope = {**self.scope, **(gates.scope_of(item) if item and not item.get("fix") else {})}
         self.evidence.add(gate, result, git("write-tree", cwd=self.work), start=merge["before"] if merge else self.head(), head=self.head(),
+                          merging=merge and merge["base"],
                           base=git("rev-parse", f"{self.base}^{{commit}}", cwd=self.work), scope=scope, by="ralph", branch=self.branch,
                           base_ref=self.base, repository=gates.repository(self.root), **more)
 
     def checked(self):
         """Run the checks and save what they answered. Returns what failed, or None."""
+        self.changed_by_checks = ""
         failure = self.run_checks()
-        self.note(gates.CHECKS, "failed" if failure else "passed", detail=plain(failure.splitlines()[0]) if failure else
-                  ", ".join(f"`{c}`" for c in self.checks))
+        changed = self.changed_by_checks  # one that repairs the files says nothing about them as they are committed
+        self.note(gates.CHECKS, "failed" if failure else "unavailable" if changed else "passed", detail=plain(
+            failure.splitlines()[0] if failure else changed) or ", ".join(f"`{c}`" for c in self.checks))
         return failure
 
     def empty_files(self):
@@ -1333,7 +1358,7 @@ class Ralph:
         """Say what earlier sessions left open, from their saved results. The run itself asks GitHub about the rest."""
         try:
             saved = gates.Resume(self.root, self.id, self.base)
-            found = saved.local()
+            found = saved.local(saved.scope())
         except (gates.Failure, worktree.Failure, cross_review.Failure) as error:  # the run decides for itself what to repeat
             say(f"The saved results could not be compared with the worktree: {error}")
             return
@@ -1342,6 +1367,24 @@ class Ralph:
                 say(f"Saved {gate.name}: {gate.result}. {gate.text}")
                 for finding in gate.findings:
                     say(f"  {finding['id']} ({finding['severity']}) {finding['location']}: {finding['problem']}")
+
+    def held_open(self):
+        """What the saved results still have against the finished branch, apart from what this run reports of its own work. Sessions
+        save theirs in the same place, and a review says nothing about an issue that was reworded after it."""
+        try:
+            saved = gates.Resume(self.root, self.id, self.base)
+            found = saved.local(saved.scope())
+        except (gates.Failure, worktree.Failure, cross_review.Failure) as error:
+            return [f"The saved results could not be compared with the finished branch: {plain(str(error))}"]
+        own = [f for work in self.works() for f in work["findings"]] + self.state["finish"].get("review", {}).get("findings", [])
+        named = {(f["location"], f["problem"]) for f in own if f["state"] in ("unresolved", "escalated", "open")}
+        left = []
+        for gate in found:
+            left += [f"{gate.name} {f['id']} ({f['severity']}, {f['state']}) at {plain(f['location'])}: {plain(f['problem'])}"
+                     for f in gate.findings if (f["location"], f["problem"]) not in named]
+            if gate.reworded or gate.result == "failed" and not gate.findings or gate.name == gates.CHECKS and gate.result == "unavailable":
+                left.append(f"{gate.name}: {plain(gate.text)}")
+        return left
 
     def run(self):
         known = bool(self.evidence.read()["entries"])
@@ -1522,6 +1565,7 @@ class Ralph:
                 subprocess.run(["gh", "repo", "view"], cwd=self.root, capture_output=True).returncode:
             say(f"There is no GitHub repository to push to. The finished branch is {self.branch}, in {self.work}")
             finish["ci"] = "not run: there is no GitHub repository"
+            self.open_gates = self.held_open()
         else:
             number = self.publish(tickets, waiting)
             self.follow_ci(number)
@@ -1582,6 +1626,7 @@ class Ralph:
             if found and not current:
                 raise Busy("The draft closed during the push")
             found = current
+        self.open_gates = self.held_open()  # each time, because the factory publishes without `finish`
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
@@ -1711,7 +1756,7 @@ class Ralph:
                   for f in review.get("findings", []) if f["state"] in ("open", "escalated") and f["severity"] != "minor"]
         if finish.get("ci", "passed") not in ("passed", NO_CI):
             found.append(f"CI {plain(finish['ci'])}")
-        return found + self.more_needs()
+        return found + self.open_gates + self.more_needs()
 
     def without_record(self, ticket):
         """What to say about a ticket that is on the branch while ralph's own record of it is gone."""
@@ -1793,6 +1838,7 @@ class Ralph:
 
     def reserve_tickets(self, tickets):
         if self.tracker.kind == "github":
+            self.confirm_issue()
             wanted = (self.args.ticket or "").lstrip("#")
             own = own_pr(self.state)
             selected = [t for t in tickets if not t["closed"] and (not wanted or wanted == t["id"])]

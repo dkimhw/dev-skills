@@ -54,6 +54,16 @@ def open_tracker(root, spec):
     return GitHub(root, spec)
 
 
+def run_gh(root, *args, check=True, text=None):
+    try:
+        result = subprocess.run(["gh", *args], cwd=root, capture_output=True, text=True, timeout=120, input=text)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise TrackerError(f"gh {args[0]} {args[1]}: {error}")
+    if result.returncode and check:
+        raise TrackerError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
+    return result.stdout
+
+
 class GitHub:
     kind = "github"
 
@@ -68,13 +78,7 @@ class GitHub:
         return self.meaning.get(label) or (f"{label} (not used here)" if label in self.names else label)
 
     def gh(self, *args, check=True, text=None):
-        try:
-            result = subprocess.run(["gh", *args], cwd=self.root, capture_output=True, text=True, timeout=120, input=text)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise TrackerError(f"gh {args[0]} {args[1]}: {error}")
-        if result.returncode and check:
-            raise TrackerError(f"gh {args[0]} {args[1]}: {result.stderr.strip()}")
-        return result.stdout
+        return run_gh(self.root, *args, check=check, text=text)
 
     def linked(self, found, what):
         """Linked issues, refusing a partial list, because a missing one would look finished."""
@@ -174,6 +178,8 @@ class Local:
     def hand_over(self, ticket, text, again=False):
         path = self.files()[ticket.removeprefix(f"{self.id}-")]
         body = path.read_text()
+        if again and text.splitlines()[-1] in body:  # the status was written with it, and may have been answered since
+            return
         body, changed = re.subn(r"^Status:.*$", f"Status: {HUMAN}", body, count=1, flags=re.M | re.I)
         if not changed:
             body = f"Status: {HUMAN}\n{body}"

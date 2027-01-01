@@ -1,13 +1,18 @@
 """Resumes work with gates.py in fresh processes: fake `gh` data, a real git, and nothing remembered. No model is called."""
 import json
+import os
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from tests import test_ralph
 from tests.test_ralph import ROOT, finding
 
 SCRIPT = ROOT / "skills/ralph/scripts/gates.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import gates  # noqa: E402
+from gates import cross_review  # noqa: E402
 URL = "https://github.com/o/r/pull/7"
 WRITES = {("issue", "edit"), ("issue", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "ready"), ("pr", "merge"), ("pr", "comment")}
 
@@ -48,6 +53,17 @@ class Gates(test_ralph.Ralph):
             gh.write_bytes(kept)
             (self.tmp / "gone").rename(origin)
         return back
+
+    def refuse(self, *verb, error="HTTP 502"):
+        """`gh` fails for this, and answers everything else."""
+        front = self.tmp / "front"  # before the fake, which has to stay where it is
+        front.mkdir(exist_ok=True)
+        (front / "gh").write_text(f"""#!/bin/sh
+if [ "$1 $2" = "{' '.join(verb)}" ]; then echo "{error}" >&2; exit 1; fi
+exec "{self.tools / 'gh'}" "$@"
+""")
+        (front / "gh").chmod(0o755)
+        self.env["PATH"] = f"{front}:{self.env['PATH']}"
 
     def move_main(self, name="other.py"):
         self.git("checkout", "-q", "main")
@@ -115,6 +131,21 @@ class Interactive(Gates):
         found = self.resume()
         self.assertEqual((found["work"], found["checks"], found["code-review"], found["cross-review"]), ("passed", "passed", "passed", "pending"))
         self.assertIn("dev:cross-review", self.next)
+
+    def test_an_edit_in_the_same_moment_as_the_commit_is_seen(self):
+        """Git reads a file again if it is as new as the index, so the age of the index has to be kept."""
+        self.finished()
+        self.git("config", "core.trustctime", "false", cwd=self.work)  # the only time that a test cannot set
+        index = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=self.work))
+        for path in (self.work / "a.py", index):
+            os.utime(path, (10 ** 9, 10 ** 9))
+        self.git("update-index", "--refresh", cwd=self.work)
+        self.write("two\n")  # as long as what was there
+        for path in (self.work / "a.py", index):
+            os.utime(path, (10 ** 9, 10 ** 9))
+        found = self.resume()
+        self.assertEqual((found["work"], found["checks"]), ("pending", "pending"))
+        self.assertEqual(cross_review.revision("origin/main", self.work)["tree"], gates.tree_of(self.work))
 
     def test_everything_passed_leaves_merging_to_the_user(self):
         self.finished()
@@ -230,6 +261,25 @@ class Interactive(Gates):
         self.update(issue={"labels": ["ready-for-human"]})
         self.assertEqual(self.resume()["hold"], "failed")
         self.assertIn("Stop", self.next)
+
+    def test_a_decision_on_the_issue_counts_although_the_rest_cannot_be_read(self):
+        self.update(issue={"labels": ["ready-for-agent"]})
+        self.write()
+        self.gates("checks", "1")
+        self.gates("record", "1", "code-review", "passed")
+        self.resume()
+        self.update(issue={"labels": ["ready-for-human"]})
+        self.refuse("pr", "list")
+        found = self.resume()
+        self.assertEqual((found["hold"], found["approval"], found["pull request"], found["CI"]), ("failed", "failed", "unavailable", "unavailable"))
+        self.assertIn("Stop", self.next)
+        self.assertRegex(self.kept, r"commit \(hold, approval")
+
+    def test_a_hold_on_the_issue_counts_although_its_tickets_cannot_be_read(self):
+        self.update(issue={"labels": ["ready-for-human"], "total": 9})  # gh lists fewer than there are
+        self.assertEqual(self.resume()["hold"], "failed")
+        self.update(issue={"labels": []})
+        self.assertEqual(self.resume()["hold"], "unavailable")  # one of them may be held
 
     def test_offline_restart_and_recovery(self):
         self.update(issue={"labels": ["ready-for-agent"]})
@@ -379,16 +429,84 @@ class Interactive(Gates):
         self.gates("record", "1", "code-review", "passed")
         self.commit()
         self.publish()
-        command = [sys.executable, str(ROOT / "skills/cross-review/scripts/cross_review.py"), "diff", "--base", "origin/main", "--author", "claude",
-                   "--author-model", "opus", "--restart"]
         for more, expected in (([], "pending"), (["--issue", "1"], "passed")):
-            result = subprocess.run([*command, *more], cwd=self.work, env=self.env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.cross_review(*more)
             self.assertEqual(self.resume(code=0 if more else 2)["cross-review"], expected)
         self.update(issue={"body": "SOMETHING ELSE"})
         self.gates("record", "1", "code-review", "passed")
         self.assertEqual(self.resume()["cross-review"], "pending")
         self.assertIn("--issue 1", self.next)
+
+    def cross_review(self, *more):
+        command = [sys.executable, str(ROOT / "skills/cross-review/scripts/cross_review.py"), "diff", "--base", "origin/main", "--author", "claude",
+                   "--author-model", "opus", "--restart", *more]
+        result = subprocess.run(command, cwd=self.work, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_cross_review_for_an_issue_is_given_its_text(self):
+        self.write()
+        self.commit()
+        spec = self.tmp / "spec.md"
+        for text, times in ((None, 1), ("NOTES", 1), ("# The Spec\n\nSPEC  TEXT\n\nNOTES", 0)):
+            spec.write_text(text or "")
+            self.cross_review("--issue", "1", *(["--spec", str(spec)] if text else []))
+            prompt = self.calls("cross")[-1]["prompt"]
+            self.assertEqual(prompt.count("SPEC TEXT"), times)  # not once more if it is there already
+            self.assertIn(text or "The Spec", prompt)
+        db = self.github
+        db["issues"]["1"]["tickets"] = [2]
+        db["issues"]["2"] = {"title": "First", "body": "TICKET TEXT"}
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.cross_review("--issue", "1")
+        self.assertIn("TICKET TEXT", self.calls("cross")[-1]["prompt"])
+
+    def test_a_cross_review_does_not_claim_an_issue_that_cannot_be_read(self):
+        self.write()
+        self.commit()
+        self.resume()
+        self.refuse("issue", "view")
+        command = [sys.executable, str(ROOT / "skills/cross-review/scripts/cross_review.py"), "diff", "--base", "origin/main", "--author", "claude",
+                   "--author-model", "opus", "--issue", "1"]
+        result = subprocess.run(command, cwd=self.work, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not be read", result.stderr)
+        self.assertEqual(self.calls("cross"), [])
+
+    def test_a_cross_review_for_another_issue_proves_nothing_about_this_one(self):
+        self.write()
+        self.commit()
+        db = self.github
+        db["issues"]["2"] = {"title": "Something else", "tickets": []}
+        (self.fake / "github.json").write_text(json.dumps(db))
+        self.cross_review("--issue", "2")
+        self.assertEqual(self.resume()["cross-review"], "pending")
+        self.assertIn("held against #2, not against #1", self.text)
+        self.offline()
+        self.assertEqual(self.resume()["cross-review"], "pending")
+
+    def test_checks_that_change_the_files_prove_nothing_about_them(self):
+        for commands in (["echo fixed > a.py"], ["echo fixed > a.py", "echo one > a.py"]):  # also if they are put back after that
+            self.write()
+            self.assertIn("files changed", self.gates("checks", "1", *(part for c in [*commands, "true"] for part in ("--run", c)), code=2))
+            self.write()
+            self.assertEqual(self.resume()["checks"], "unavailable")
+        self.gates("checks", "1", "--run", "true")
+        self.assertEqual(self.resume()["checks"], "passed")
+
+    def test_a_new_base_without_new_files_still_needs_the_checks_again(self):
+        self.finished()
+        self.git("checkout", "-q", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Nothing")
+        self.git("push", "-q", "origin", "main")
+        self.git("fetch", "-q", "origin", cwd=self.work)
+        self.gates("checks", "1")  # of the same files, but without that commit
+        self.git("merge", "-q", "--no-edit", "origin/main", cwd=self.work)
+        self.publish()
+        found = self.resume()
+        self.assertEqual((found["base"], found["checks"], found["code-review"]), ("passed", "pending", "passed"))
+        self.assertIn("checks 1", self.next)
+        self.gates("checks", "1")
+        self.resume(code=0)
 
     def test_a_second_review_of_the_same_code_keeps_the_first_ones_findings(self):
         self.write()
@@ -458,6 +576,68 @@ class Unattended(Gates):
         self.assertRegex(self.ralph(), r"(?s)Saved code-review: failed.*drops a row")
         self.assertEqual(self.resume(code=0)["code-review"], "passed")
 
+    def relabel(self, *labels):
+        self.update(issue={"labels": list(labels)})
+
+    def test_a_run_stops_once_its_approval_is_withdrawn_or_it_is_put_on_hold(self):
+        self.relabel("ready-for-agent")
+        self.plan([{"do": "crash", "write": {}}])
+        self.ralph(code=1)
+        for labels, why in (((), "no longer is"), (("ready-for-agent", "ready-for-human"), "waits for a person")):
+            self.plan()
+            self.relabel(*labels)
+            self.assertIn(why, self.ralph(code=1))
+            self.assertEqual((self.calls("build"), self.written()), ([], []))
+        self.relabel("ready-for-agent")
+        self.ralph()
+
+    def test_an_approval_that_goes_during_the_run_stops_it_before_the_next_step(self):
+        self.issues({"2": {"title": "First"}, "3": {"title": "Second"}})
+        self.relabel("ready-for-agent")
+        labels = self.fake / "github.json"
+        drop = f"import json; p = {str(labels)!r}; db = json.load(open(p)); db['issues']['1']['labels'] = []; json.dump(db, open(p, 'w'))"
+        script = self.tmp / "drop.py"
+        script.write_text(drop)
+        self.config(checks=[f"test -z \"$(ls file*.py 2>/dev/null)\" || {sys.executable} {script}"], commit=True)
+        self.assertIn("no longer is", self.ralph(code=1))
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(self.written(), [])
+
+    def test_what_one_check_repairs_does_not_help_the_next_one(self):
+        self.config(["test ! -f a.py || sed -i s/BAD/good/ a.py", "! grep BAD a.py"], commit=True)
+        self.plan([{"write": {"a.py": "BAD line"}}, {"write": {"a.py": "good line"}}])
+        self.ralph()
+        self.assertEqual(len(self.calls("build")), 2)
+        self.assertRegex(self.calls("build")[1]["prompt"], r"(?s)BAD line.*files changed while `test ! -f a.py")
+        self.assertEqual(self.git("show", "HEAD:a.py", cwd=self.work), "good line")
+        self.assertEqual(self.resume(code=0)["checks"], "passed")
+
+    def test_checks_of_a_run_that_change_the_files_need_you(self):
+        self.config(["test ! -f a.py || echo more >> a.py", "true"], commit=True)
+        self.plan([{"write": {"a.py": "x"}}])
+        self.assertRegex(self.ralph(code=2), r"Needs you: checks: .*the files changed while `test ! -f a.py")
+        self.assertEqual(self.git("show", "HEAD:a.py", cwd=self.work), "x")
+        self.assertEqual(self.resume()["checks"], "unavailable")
+
+    def test_a_review_by_a_session_keeps_a_run_from_finishing_well(self):
+        self.ralph()
+        self.gates("record", "1", "code-review", "failed", "--since", "origin/main", "--finding", "blocker: a.py:1 loses rows")
+        self.plan()
+        out = self.ralph(code=2)
+        self.assertRegex(out, r"Needs you: code-review R\d+ \(blocker, open\) at a.py:1: loses rows")
+        self.assertIn("loses rows", self.github["pr"]["body"].split("## Review")[0])
+        self.assertEqual(self.ralph(code=2).count("Needs you: code-review"), 1)
+
+    def test_a_ticket_that_was_reworded_after_its_review_needs_you(self):
+        self.ralph()
+        self.change_ticket("2", body="SOMETHING ELSE")
+        self.plan()
+        out = self.ralph(code=2)
+        self.assertRegex(out, r"Needs you: code-review: .*the text of #\W?2 has changed")
+        self.assertRegex(out, r"Needs you: cross-review: .*the text of #\W?2 has changed")
+        self.change_ticket("2", body="body")
+        self.ralph()
+
     def test_a_draft_does_not_hide_a_failed_cross_review(self):
         self.plan([{}, {"outcome": {"disputes": [{"id": "F1", "evidence": "spec says so"}]}}], cross=[{"findings": [finding("two", "blocker")]}, {}])
         self.ralph(code=2)
@@ -501,18 +681,51 @@ class Unattended(Gates):
         self.ralph(code=2)
         self.assertEqual(self.resume()["cross-review"], "unavailable")
 
-    def test_a_spec_in_local_files_needs_no_github(self):
+    def local_spec(self):
         (self.repo / "docs/agents/issue-tracker.md").write_text("# Issue tracker: Local Markdown\n")
         issues = self.repo / ".scratch/cart/issues"
         issues.mkdir(parents=True)
         (issues.parent / "spec.md").write_text("# Cart\n\nSPEC")
         (issues / "01-add.md").write_text("# Add\n\nStatus: ready-for-agent\n")
-        run = [sys.executable, str(test_ralph.SCRIPT), "run", ".scratch/cart", "--ticket", "cart-01", "--builder", "codex"]
+        return issues
+
+    def local_run(self, *more, code=0):
+        run = [sys.executable, str(test_ralph.SCRIPT), "run", ".scratch/cart", "--builder", "codex", *more]
         result = subprocess.run(run, cwd=self.repo, env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_a_spec_in_local_files_needs_no_github(self):
+        self.local_spec()
+        self.local_run("--ticket", "cart-01")
+        self.refuse("repo", "view")
+        self.assertIn("  pull request: unavailable", self.gates("resume", ".scratch/cart", code=2, cwd=self.repo))
+        self.refuse("repo", "view", error="none of the git remotes configured for this repository point to a known GitHub host")
         text = self.gates("resume", ".scratch/cart", code=2, cwd=self.repo)
         for gate in ("work: passed", "checks: passed", "code-review: passed", "cross-review: pending", "pull request: skipped", "approval: skipped"):
             self.assertIn(f"  {gate}", text)
+
+    def test_the_draft_of_a_spec_in_local_files_is_looked_at_too(self):
+        self.local_spec()
+        self.local_run()
+        self.gates("resume", ".scratch/cart", cwd=self.repo)
+        check = {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "startedAt": "1", "status": "COMPLETED", "conclusion": "FAILURE"}
+        for change, gate in (({"statusCheckRollup": [check]}, "CI"), ({"statusCheckRollup": [], "reviewDecision": "CHANGES_REQUESTED"}, "reviews on GitHub"),
+                             ({"state": "CLOSED"}, "pull request")):
+            self.update(pr=change)
+            self.assertIn(f"  {gate}: failed", self.gates("resume", ".scratch/cart", code=2, cwd=self.repo))
+
+    def test_a_handover_in_local_files_is_not_repeated(self):
+        ticket = self.local_spec() / "01-add.md"
+        self.plan([{"outcome": {"status": "needs_human", "question": "Which?"}}])
+        self.local_run(code=2)
+        written = ticket.read_text()
+        path = self.repo / ".git/dev-ralph/cart/state.json"
+        state = json.loads(path.read_text())
+        state["handover"] = {"ticket": "cart-01", "text": written.split("## Comments\n\n")[1].strip(), "tried": True}  # as it is if killed right after
+        path.write_text(json.dumps(state))
+        self.local_run(code=2)
+        self.assertEqual(ticket.read_text(), written)
 
     def test_tickets_that_are_left(self):
         self.ralph()

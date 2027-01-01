@@ -29,7 +29,7 @@ for folder in ("cross-review/scripts", "factory/scripts"):
     sys.path.insert(0, str(SKILLS / folder))
 import cross_review  # noqa: E402
 from issue_claim import containment, interactive_file, own_pr, worktree  # noqa: E402
-from tracker import AGENT, HUMAN, TRUSTED, TrackerError, latest_checks, open_tracker  # noqa: E402
+from tracker import AGENT, HUMAN, TRUSTED, TrackerError, latest_checks, open_tracker, run_gh  # noqa: E402
 
 PROGRESS = ".ralph-progress.md"  # a builder's note to the next one, named in build.md; never part of the work
 CHECKS, CODE, CROSS = "checks", "code-review", "cross-review"
@@ -79,7 +79,7 @@ def tree_of(work):
         index, copy = Path(work, git("rev-parse", "--git-path", "index", cwd=work)), Path(tmp, "index")
         env = {"GIT_INDEX_FILE": str(copy)}
         if index.exists():
-            shutil.copy(index, copy)
+            shutil.copy2(index, copy)  # with its time, by which git knows which files may have changed right after it was written
         git("add", "-u", cwd=work, env=env)
         names = git("ls-files", "-z", "--others", "--exclude-standard", cwd=work, env=env).split("\0")
         new = "".join(f"{name}\0" for name in names if name and is_work(Path(work, name)))
@@ -94,6 +94,10 @@ def scope_of(*tickets):
 
 def serious(findings):
     return [f for f in findings if f["severity"] != "minor"]
+
+
+def why_not(error):
+    return str(error) or type(error).__name__
 
 
 def now():
@@ -139,9 +143,10 @@ class Evidence:
             temporary.write_text(json.dumps(data, indent=2))
             temporary.replace(self.path)
 
-    def add(self, gate, result, tree, *, base, start=None, head=None, detail="", findings=(), scope=None, by="session", **about):
-        """`start` is the commit that a review's diff began at; `base` is where the base branch was. `about` describes the work."""
-        entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "base": base, "detail": detail,
+    def add(self, gate, result, tree, *, base, start=None, head=None, merging=None, detail="", findings=(), scope=None, by="session", **about):
+        """`start` is the commit that a review's diff began at; `base` is where the base branch was. `merging` is a commit that
+        was being merged in, so it is in the files but not in `head`. `about` describes the work."""
+        entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "merging": merging, "base": base, "detail": detail,
                  "scope": scope or {}, "by": by, "at": now(), "findings": []}
 
         def key(e):
@@ -182,6 +187,15 @@ def cross_entries(subjects):
         latest = {(r["from"], r["tree"]): r for r in rounds}  # a round that went over the same again replaces the one before
         found += [{**r, "gate": CROSS, "result": "failed" if serious(r["findings"]) else "passed"} for r in latest.values()]
     return found
+
+
+def approval_now(issue, labels, seen):
+    """Whether a GitHub issue is approved, where everyone who can label it may do that. `seen` is when it was last seen approved."""
+    if AGENT in labels:
+        return Gate("approval", "passed", f"#{issue} is labelled `{AGENT}`")
+    if seen:
+        return Gate("approval", "failed", f"#{issue} was labelled `{AGENT}` on {seen[:10]}, and no longer is")
+    return Gate("approval", "skipped", f"#{issue} was never seen with `{AGENT}`, so the user's own request is the approval")
 
 
 class Gate:
@@ -242,6 +256,7 @@ class Resume:
         self.head = commit_at(f"refs/heads/{self.branch}", self.root) if self.branch else None
         self.tree = tree_of(self.work) if self.work and self.head else self.tree_at(self.head)
         self.dirty = self.tree != self.tree_at(self.head)
+        self.merging = commit_at("MERGE_HEAD", self.work) if self.work else None
         self.tip = commit_at(self.base, self.root)
         self.fork = self.forked_from(self.tip)
 
@@ -321,10 +336,20 @@ class Resume:
     def checks_on_this(self):
         return next((e for e in self.entries(CHECKS) if e["tree"] == self.tree and e["result"] in RAN), None)
 
-    def checks(self, moved=None):
+    def had_base(self, entry):
+        """Whether the base branch was in these files as far as it is now. Merging it can change that and none of the files."""
+        now = git("merge-base", self.tip, self.merging, cwd=self.root, check=False) if self.tip and self.merging else None
+        if not now or self.fork and self.ancestor(now, self.fork):
+            now = self.fork
+        return not now or any(c and self.ancestor(now, c) for c in (entry["head"], entry.get("merging")))
+
+    def checks(self, moved=None, merged=False):
+        """`merged` if the pull request was. Then the base branch holds the work, and there is nothing left to keep up with."""
         entry = self.checks_on_this()
         if not entry:
             return self.unproven(CHECKS, self.entries(CHECKS))
+        if entry["result"] == "passed" and not moved and not merged and not self.had_base(entry):
+            moved = "the base branch was merged in after that"
         if entry["result"] == "passed" and moved:
             return Gate(CHECKS, "pending", f"They passed {self.at(entry)}, but {moved}")
         return Gate(CHECKS, entry["result"], f"{self.at(entry)}: {entry['detail']}")
@@ -343,11 +368,19 @@ class Resume:
         path = self.cover(ran, self.tree, None if self.dirty else self.head) if self.fork else None
         if path:
             left = [f for n, e in enumerate(path) for f in self.left_on(ran, e["tree"], tip=n == 0)]
-            changed = sorted({i for e in path for i, was in (e.get("scope") or {}).items() if scope and scope.get(i, was) != was})
             if left:
                 return Gate(gate, "failed", f"{len(left)} unresolved, from the review {self.at(path[0])}", left)
+            if other := next((e["scope"] for e in path if e.get("scope") and self.id not in e["scope"]), None):
+                found = Gate(gate, "pending", f"It was held against {', '.join(map(self.tracker.ref, sorted(other)))}, not against {self.tracker.ref(self.id)}")
+                found.reworded = True
+                return found
+            # One that is gone counts as changed, unless the tickets could not be read.
+            changed = sorted({i for e in path for i, was in (e.get("scope") or {}).items()
+                              if scope and scope.get(i) != was and (i in scope or self.all_read)})
             if changed or scope and not all(e.get("scope") for e in path):
-                why = f"the text of {', '.join(map(self.tracker.ref, changed))} has changed since" if changed else \
+                gone = [i for i in changed if i not in scope]
+                why = f"{', '.join(map(self.tracker.ref, gone))} is not part of this any more" if gone else \
+                    f"the text of {', '.join(map(self.tracker.ref, changed))} has changed since" if changed else \
                     f"it was not saved what {self.tracker.ref(self.id)} said then"
                 found = Gate(gate, "pending", f"It passed {self.at(path[0])}, but {why}")
                 found.reworded = True
@@ -375,36 +408,40 @@ class Resume:
             return [Gate(name, "unavailable", f"Not tried at {state['head'][:9]}: {'; '.join(untried)}")]
         return [Gate(name, "passed", f"at {state['head'][:9]}")]
 
-    def local(self):
-        """Only what this clone knows, for a run that asks GitHub itself."""
-        return [self.checks(), self.review(CODE), self.review(CROSS)] if self.head else []
+    def local(self, scope=None):
+        """Only what this clone knows, for a run that asks GitHub itself. `scope` is what the issue says now."""
+        return [self.checks(), self.review(CODE, scope), self.review(CROSS, scope)] if self.head else []
 
     # --- GitHub, now --------------------------------------------------------------
 
+    all_read = False  # whether `ask_issue` could read the tickets too
+
     def approval(self, raw, labels):
-        """(gate, tickets). The tickets are None if what they say was not approved."""
-        name = "approval"
+        """(gate, tickets, trouble). The tickets are None if what they say was not approved, or if `trouble` kept them from being read."""
+        name, tickets, trouble = "approval", None, None
         if self.factory:
             from approval import Untrusted, Withdrawn
             try:
                 since, tickets = self.tracker.approved_at(raw), self.tracker.tickets()
             except (Withdrawn, Untrusted) as error:
-                return Gate(name, "failed", str(error)), None
-            return Gate(name, "passed", f"{self.tracker.approver} gave it on {since[:10]}"), tickets
-        tickets, seen = self.tracker.tickets(), self.saved.get("approval")
+                return Gate(name, "failed", str(error)), None, None
+            except NO_ANSWER as error:  # someone else may have changed one of them
+                return Gate(name, "unavailable", f"The tickets could not be read: {why_not(error)}"), None, error
+            return Gate(name, "passed", f"{self.tracker.approver} gave it on {since[:10]}"), tickets, None
+        try:
+            tickets = self.tracker.tickets()
+        except NO_ANSWER as error:
+            trouble = error
         if self.tracker.kind != "github":
-            return Gate(name, "skipped", "This tracker has none"), tickets
-        if AGENT in labels:
-            return Gate(name, "passed", f"#{self.id} is labelled `{AGENT}`"), tickets
-        if seen:
-            return Gate(name, "failed", f"#{self.id} was labelled `{AGENT}` on {seen[:10]}, and no longer is"), tickets
-        return Gate(name, "skipped", f"#{self.id} was never seen with `{AGENT}`, so the user's own request is the approval"), tickets
+            return Gate(name, "skipped", "This tracker has none"), tickets, trouble
+        return approval_now(self.id, labels, self.saved.get("approval")), tickets, trouble
 
     def ask_issue(self):
-        """(hold, approval, tickets, scope), all from now."""
+        """(hold, approval, tickets, issues), all from now. What the issue itself says counts also if its tickets cannot be read."""
         raw = self.tracker.fetch(self.id) if self.factory else None
         spec = self.tracker.plain_issue(raw) if raw else self.tracker.spec()
-        approval, tickets = self.approval(raw, spec.get("labels", []))
+        approval, tickets, trouble = self.approval(raw, spec.get("labels", []))
+        self.all_read = tickets is not None
         if approval.result == "passed":
             self.evidence.approved()
         issues = {t["id"]: t for t in [*(tickets or []), spec]}
@@ -413,28 +450,49 @@ class Resume:
             hold = Gate("hold", "failed", f"#{self.id} is closed")
         elif held:
             hold = Gate("hold", "failed", f"{', '.join(sorted(held))} waits for a person (`{HUMAN}`)")
+        elif trouble:
+            hold = Gate("hold", "unavailable", f"The tickets could not be read: {why_not(trouble)}")
         else:
             hold = Gate("hold", "passed", "Nothing waits for a person")
         scope = scope_of(*issues.values())
-        if self.saved.get("scope") != scope:
+        if self.all_read and self.saved.get("scope") != scope:
             with self.evidence.edit() as data:
                 data["scope"] = scope
-        return hold, approval, tickets, scope
+        return hold, approval, tickets, list(issues.values())
 
     def scope(self):
         """What the issue says now or, if it cannot be read, what it said when it was last seen."""
         try:
-            return self.ask_issue()[3]
+            issues = self.ask_issue()[3]
+            if self.all_read:
+                return scope_of(*issues)
+            trouble = "its tickets are not known"
         except NO_ANSWER as error:
-            print(f"The issue could not be read, so this is saved with its text as last seen, if it ever was: {error}", file=sys.stderr)
-            return self.saved.get("scope")
+            trouble = why_not(error)
+        print(f"The issue could not be read, so its text as last seen is used, if it ever was: {trouble}", file=sys.stderr)
+        return self.saved.get("scope")
+
+    def on_github(self):
+        """Whether the work can have a pull request. Where the tickets are says nothing about that. Raises if it cannot be told."""
+        if self.tracker.kind == "github" or self.known_pr:
+            return True
+        url = git("remote", "get-url", "origin", cwd=self.root, check=False)
+        if not url:
+            return False
+        try:
+            run_gh(self.root, "repo", "view")
+        except TrackerError as error:
+            if "none of the git remotes" in str(error) or not shutil.which("gh") and "github" not in url.lower():
+                return False
+            raise
+        return True
 
     def ask_pull_request(self):
         """This branch's pull requests: an open one first, then the one that is known to be ours."""
         if not self.branch:
             return []
-        found = [p for p in json.loads(self.tracker.gh("pr", "list", "--head", self.branch, "--state", "all", "--limit", "50",
-                                                       "--json", PR_FIELDS)) if not p["isCrossRepository"]]
+        found = [p for p in json.loads(run_gh(self.root, "pr", "list", "--head", self.branch, "--state", "all", "--limit", "50",
+                                              "--json", PR_FIELDS)) if not p["isCrossRepository"]]
         opened = [p for p in found if p["state"] == "OPEN"]
         ended = [p for p in found if p["state"] != "OPEN" and (
             p["url"] == self.known_pr or self.head and self.ancestor(p["headRefOid"], self.head))]
@@ -530,12 +588,11 @@ class Resume:
         if not tip:
             return Gate("base", "failed", f"{name} does not exist any more"), None
         # The pull request may go into another branch than before. Then other changes are part of it.
-        known = commit_at(tip, self.root) or commit_at(f"refs/remotes/origin/{name}", self.root)
-        self.fork = self.forked_from(known)
+        self.tip = commit_at(tip, self.root) or commit_at(f"refs/remotes/origin/{name}", self.root)
+        self.fork = self.forked_from(self.tip)
         if self.head and self.ancestor(tip, self.head):
             return Gate("base", "passed", f"{name} is at {tip[:9]}, which is in the branch"), None
-        merging = commit_at("MERGE_HEAD", self.work) if self.work else None
-        if merging and self.ancestor(tip, merging):
+        if self.merging and self.ancestor(tip, self.merging):
             return Gate("base", "passed", f"{name} is at {tip[:9]}, which is being merged in"), None
         if pr and pr["mergeable"] == "CONFLICTING":
             return Gate("base", "failed", f"The pull request conflicts with {name}"), f"the branch conflicts with {name}"
@@ -565,29 +622,34 @@ class Resume:
 
     def gates(self):
         """Every gate, in the order in which work passes them."""
-        tickets, scope, found, offline = None, None, [], None
+        tickets, scope, found, published, away = None, None, [], True, None
         try:
-            hold, approval, tickets, scope = self.ask_issue()
-            if self.tracker.kind == "github":
+            hold, approval, tickets, issues = self.ask_issue()
+            scope = scope_of(*issues)
+        except NO_ANSWER as error:
+            seen = self.saved.get("approval")
+            hold = Gate("hold", "unavailable", f"The issue could not be read: {why_not(error)}")
+            approval = Gate("approval", "unavailable", f"It was last seen on {seen[:10]}" if seen else "It cannot be seen now")
+        try:  # on its own, so that a failure here takes back nothing that the issue said
+            if published := self.on_github():
                 found = self.ask_pull_request()
         except NO_ANSWER as error:
-            offline = f"GitHub could not be asked: {str(error) or type(error).__name__}"
-            seen = self.saved.get("approval")
-            hold = Gate("hold", "unavailable", offline)
-            approval = Gate("approval", "unavailable", f"It was last seen on {seen[:10]}" if seen else "It cannot be seen now")
+            away = f"GitHub could not be asked: {why_not(error)}"
         pr = found[0] if found else None
         base, moved = self.base_branch(pr)
-        if offline:
-            remote = [Gate(PR, "unavailable", f"The last one known is {self.known_pr}" if self.known_pr else "It is unknown whether there is one"),
+        if away:
+            last = f"The last one known is {self.known_pr}" if self.known_pr else "It is unknown whether there is one"
+            remote = [Gate(PR, "unavailable", f"{last}. {away}"),
                       Gate("CI", "unavailable", "It cannot be seen now"), Gate(REVIEWS, "unavailable", "They cannot be seen now")]
-        elif self.tracker.kind == "github":
+        elif published:
             remote = [self.pull_request(found), self.ci(pr), self.reviews(pr)]
         else:
-            remote = [Gate(name, "skipped", "This spec is not on GitHub") for name in (PR, "CI", REVIEWS)]
+            remote = [Gate(name, "skipped", "This repository is not on GitHub") for name in (PR, "CI", REVIEWS)]
+        over = bool(pr) and pr["state"] == "MERGED"
         # Uncommitted work is committed first. A new base is merged in after that, and then checked with it.
-        ours = [self.checks(None if self.dirty else moved), self.review(CODE, scope), self.review(CROSS, scope)] if self.head else [
+        ours = [self.checks(None if self.dirty else moved, over), self.review(CODE, scope), self.review(CROSS, scope)] if self.head else [
             Gate(name, "pending", "There is nothing to run it on") for name in (CHECKS, CODE, CROSS)]
-        merged = bool(pr) and pr["state"] == "MERGED" and pr["headRefOid"] == self.head
+        merged = over and pr["headRefOid"] == self.head
         return [hold, approval, self.committed(tickets, merged), base, *ours, *self.acceptance(), *remote]
 
     # --- what now -------------------------------------------------------------------
@@ -719,8 +781,8 @@ class Session(Resume):
             raise Failure(f"{self.branch} has nothing in common with {self.base}. Name its base branch with --base")
 
     def save(self, gate, result, **more):
-        return self.evidence.add(gate, result, self.tree, base=self.tip, head=self.head, scope=self.scope(), branch=self.branch,
-                                 base_ref=self.base, repository=repository(self.root), **more)
+        return self.evidence.add(gate, result, self.tree, base=self.tip, head=self.head, merging=self.merging, scope=self.scope(),
+                                 branch=self.branch, base_ref=self.base, repository=repository(self.root), **more)
 
 
 def run_checks(root, args):
@@ -732,18 +794,22 @@ def run_checks(root, args):
         raise Failure(f"{worktree.CONFIG} cannot be read on {session.base}")
     if not commands:
         raise Failure(f"{worktree.CONFIG} lists no checks on {session.base}. Name each with --run")
-    failed = None
+    result, detail = "passed", ", ".join(f"`{c}`" for c in commands)
     for command in commands:
         print(f"$ {command}", flush=True)
-        if subprocess.run(command, shell=True, cwd=session.work, stdin=subprocess.DEVNULL).returncode:
-            failed = command
+        good = not subprocess.run(command, shell=True, cwd=session.work, stdin=subprocess.DEVNULL).returncode
+        changed = tree_of(session.work) != session.tree  # after each, because a later one may put the files back
+        if changed:
+            print("The files changed meanwhile, so nothing is proven about what is here now. See `git status`, then run it again.", file=sys.stderr)
+        if not good:  # it began on the files as they were, so this is true of them
+            result, detail = "failed", f"`{command}` failed"
+        elif changed:  # the rest would run on other files
+            result, detail = "unavailable", f"the files changed while `{command}` ran"
+        if result != "passed":
             break
-    if tree_of(session.work) != session.tree:
-        print("The files changed meanwhile, so this does not cover what is here now. See `git status`, then run it again.", file=sys.stderr)
-    session.save(CHECKS, "failed" if failed else "passed",
-                 detail=f"`{failed}` failed" if failed else ", ".join(f"`{c}`" for c in commands))
-    print("failed" if failed else "passed")
-    return 2 if failed else 0
+    session.save(CHECKS, result, detail=detail)
+    print(result)
+    return 0 if result == "passed" else 2
 
 
 def record(root, args):

@@ -133,6 +133,9 @@ class Build(Ralph):
     def opening(self, text):
         return f"{PR_MARK}\n{text}"  # outside what is rewritten, so it stays
 
+    def confirm_issue(self):
+        """Nothing more: reading the issue raises if its approval is gone, and the factory looks for holds itself."""
+
     def confirm_approval(self):
         # Reading them raises if the approval is gone, or if anyone else changed something.
         tickets = self.tracker.tickets()
