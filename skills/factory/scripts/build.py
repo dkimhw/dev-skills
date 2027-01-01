@@ -132,6 +132,28 @@ class Build(Ralph):
             if opened.is_relative_to(private) or private.is_relative_to(opened):
                 raise Stop(f"`sandbox.readable` opens {folder}, where the acceptance scenarios are kept. Name smaller folders")
 
+    @property
+    def chosen_model(self):
+        """The model its builder is started with, or None for Codex's own default."""
+        return self.model or ("opus" if self.builder == "claude" else None)
+
+    def chosen(self):
+        """Called when a build is ready to start, and when the other CLI took over. The factory replaces it, to record who builds."""
+
+    def choose_builder(self):
+        """It is asked again once a build starts. One that took over in the pre-flight stays, if the base still allows it."""
+        if not self.spent or not self.may_switch_to(self.builder):
+            super().choose_builder()
+
+    def fall_back(self, reason):
+        """Only while nothing is built: a branch has one author, or it is unclear who may review it."""
+        if hasattr(self, "work") and (self.commits()[0] or self.dirty()):
+            return False
+        if not super().fall_back(reason):
+            return False
+        self.chosen()
+        return True
+
     def consult(self, prompt, schema, folder, good=lambda answer: True):
         """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
         if self.builder == "agy":  # another process may have fetched a newer base before this checkout was made
@@ -181,7 +203,14 @@ class Build(Ralph):
                                f"`{self.branch}` and its worktree.")
 
     def prepare(self):
+        if not git("for-each-ref", f"refs/heads/{self.state.get('branch') or self.id + '-*'}", cwd=self.root):
+            # Started over. Said now, because a branch of the same name may be made without getting any further.
+            self.state.update(branch=None, author=None, model=None)
+            self.save()
         super().prepare()
+        self.state["branch"] = self.branch  # once it is gone, the next build is a new one
+        self.save()
+        self.chosen()  # only now: what never got this far has nothing that ties it to a builder
         tickets = self.tracker.tickets()
         if self.tracker.single:  # it is its own ticket, so it is not repeated as the spec
             self.spec = self.tracker.around()

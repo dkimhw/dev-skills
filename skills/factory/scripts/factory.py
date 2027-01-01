@@ -5,6 +5,7 @@
   queue   submit NAME ISSUE for the next available worker
   cancel  withdraw a waiting request by name
   watch   keep polling GitHub until interrupted
+  builder change who builds new work in `watch`, without restarting it
   status  show what a pass would do, and change nothing
   daily   `daily run` makes one unattended pass and reports it on the repo's report issue;
           `daily on`, `off` and `status` schedule that for each night
@@ -143,7 +144,7 @@ class Jobs:
             if "started" in job and job["number"] not in active:
                 self.update(job, "interrupted, awaiting retry")
 
-    def show(self, issues):
+    def show(self, issues, describe=lambda number: None):
         position = 0
         jobs = self.read()
         idle = jobs and self.idle()
@@ -160,10 +161,45 @@ class Jobs:
             seconds = int(job.get("started", time.time()) - job["submitted"])
             state = "running" if running else f"waiting, position {position}, {job['reason']}"
             print(f"{job['name']} #{number} {state}, waited {seconds}s")
+            describe(number)
         return jobs
 
 
+class Selection:
+    """Who `watch` has build new work. One choice per clone, which every linked worktree shares."""
+
+    def __init__(self, folder):
+        self.path = folder / "builder.json"
+
+    def read(self):
+        """(builder, model), each None if nothing was chosen."""
+        try:
+            saved = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return None, None
+        return saved["builder"], saved["model"]
+
+    def save(self, builder, model):
+        # Replaced in one step, so that a reader never sees a builder with the model of another.
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"builder": builder, "model": model}))
+            tmp.replace(self.path)
+
+
+def in_words(builder, model):
+    """A builder and its model in words."""
+    if not builder:
+        return "automatic, claude or codex" + (f", model {model}" if model else "")
+    return f"{builder}, " + (f"model {model}" if model else "its default model")
+
+
 class Factory(Rework):
+    job = None  # the named request being worked on, whose settings come before the defaults
+    marker = None  # the open `.running` file of the issue being worked on
+    automatic = None  # if no builder was named for this build: the model that was asked for
+
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
@@ -174,6 +210,7 @@ class Factory(Rework):
         self.folder = containment.git_folder(self.root) / "dev-factory"
         self.folder.mkdir(exist_ok=True)
         self.jobs = Jobs(self.folder)
+        self.selection = Selection(self.folder)
         self.waits = capacity.Waits(self.folder)
         self.remote_timeout = REMOTE_TIMEOUT if args.command in UNATTENDED else None
         self.held = {}  # pull requests that rework was not allowed to touch, and why
@@ -266,6 +303,87 @@ class Factory(Rework):
             say(f"  Needs you: {waiting['text'].splitlines()[0]}")
             self.state["handover"] = None
             self.save()
+
+    # --- who builds --------------------------------------------------------------------
+
+    def switch(self):
+        """Change who builds new work. The watcher reads the choice when it starts something, so nothing running notices."""
+        cli = self.args.builder
+        for name in ("checks", cli):
+            good, why = sandbox_check.check(name)
+            if not good:
+                raise Stop(f"{self.unswitched()}. The sandbox for {name} does not work: {why}. See setup")
+        if not cross_review.logged_in(cli):
+            raise Stop(f"{self.unswitched()}. {cli} is not logged in")
+        self.selection.save(cli, self.args.model)
+        print(f"Builder for new work: {in_words(cli, self.args.model)}. What has started keeps its builder")
+
+    def unswitched(self):
+        return f"not switched to {self.args.builder}, so new work still goes to: {in_words(*self.selection.read())}"
+
+    def pinned(self, number):
+        """What this issue's build started with, or None if there is no build. One author, so that it is known who may review it."""
+        try:
+            path, ralph = self.folder / f"{number}.json", self.folder.parent / "dev-ralph" / number / "state.json"
+            pin = (json.loads(path.read_text()) if path.exists() else {}).get("pinned")
+            saved = json.loads(ralph.read_text()) if ralph.exists() else {}
+            branch, author, used = saved.get("branch"), saved.get("author"), saved.get("model")
+        except (ValueError, AttributeError):
+            return None  # the check of who owns the issue says so
+        if branch and git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=self.root, check=False) is None:
+            return None  # it was deleted to start over
+        if pin and branch:  # Codex names its default model only once it has run
+            return {**pin, "model": pin["model"] or (used if author == pin["builder"] else None)}
+        if author and (branch or git("for-each-ref", f"refs/heads/{number}-*", cwd=self.root)):  # started by ralph, or before pins
+            return {"builder": author, "model": used, "effort": None}
+        return None
+
+    def pin(self):
+        ralph = self.builder
+        self.state["pinned"] = {"builder": ralph.builder, "model": ralph.chosen_model, "effort": getattr(ralph.args, "effort", None),
+                                "automatic": self.automatic, "base": ralph.base, "branch": ralph.branch, "work": str(ralph.work)}
+        self.save()
+
+    def has_work(self, pin):
+        """Whether the build has commits or unfinished changes, which are its builder's. Yes if git cannot tell."""
+        if git("rev-list", "-n1", f"{pin['base']}..refs/heads/{pin['branch']}", cwd=self.root, check=False) != "":
+            return True
+        return Path(pin["work"]).is_dir() and git("status", "--porcelain", cwd=pin["work"], check=False) != ""
+
+    def choice(self):
+        """The builder, model and effort for what is about to start, or to go on, on this issue."""
+        builder, model = self.selection.read() if self.args.command == "watch" else (self.args.builder, self.args.model)
+        job = self.job or {"builder": None, "model": None, "effort": None}
+        if job["builder"]:
+            builder, model = job["builder"], None
+        model, effort = job["model"] or model, job["effort"]
+        pin = self.pinned(self.number)
+        if not pin:
+            self.automatic = None if builder else {"model": model}
+            return {"builder": builder, "model": model, "effort": effort}
+        self.automatic = pin.get("automatic")
+        if self.automatic and not self.has_work(pin):  # it may still go to either, as on its first try
+            pin = {"builder": None, "model": self.automatic["model"], "effort": pin["effort"]}
+        same = builder in (None, pin["builder"])
+        if not same or model not in (None, pin["model"]):
+            say(f"  Going on with {in_words(pin['builder'], pin['model'])}, which this build started with")
+        return {"builder": pin["builder"], "model": pin["model"], "effort": effort if effort and same else pin["effort"]}
+
+    def note_builder(self):
+        """For `status`, in the file whose lock says that this worker is alive."""
+        self.marker.seek(0)
+        self.marker.truncate()
+        self.marker.write(json.dumps({"builder": self.builder.builder, "model": self.builder.chosen_model}))
+        self.marker.flush()
+
+    def show_builder(self, number):
+        """Who works on an issue, or goes on with it later."""
+        found = self.pinned(number)
+        if self.worker_status(number) == "running":
+            with contextlib.suppress(FileNotFoundError, ValueError):  # it has only just started, or ended
+                found = json.loads((self.folder / f"{number}.running").read_text())
+        if found:
+            print(f"   Builder: {in_words(found['builder'], found['model'])}")
 
     # --- deciding ----------------------------------------------------------------------
 
@@ -479,13 +597,15 @@ class Factory(Rework):
         return step, why
 
     def show(self):
-        jobs = self.jobs.show(self.args.issues)
+        print(f"Builder for new work: {in_words(*self.selection.read())}")
+        jobs = self.jobs.show(self.args.issues, self.show_builder)
         named = {job["number"] for job in jobs}
         running = {job["number"] for job in jobs if "started" in job}
         delayed = self.waits.current()
         for number, (since, reason) in delayed.items():
             if not self.args.issues or number in {n.lstrip("#0") for n in self.args.issues}:
                 print(f"#{number} waiting: {reason}, waited {int(time.time() - since)}s")
+                self.show_builder(number)
         code = 0
         try:
             numbers = self.candidates()
@@ -494,6 +614,7 @@ class Factory(Rework):
             for number in self.marked():
                 if state := self.worker_status(number):
                     print(f"#{number}: {state} (local status only)")
+                    self.show_builder(number)
             return 1
         for number in numbers:
             if number in delayed or number in running or (number in named and self.worker_status(number) != "running"):
@@ -505,10 +626,12 @@ class Factory(Rework):
                 continue
             except TROUBLE as error:
                 print(f"#{number}: {self.worker_status(number) or 'stopped'} ({error})")
+                self.show_builder(number)
                 code = 1
                 continue
             step, why = self.status(number)
             print(f"#{number} {self.issue['title']}: {step} ({why})")
+            self.show_builder(number)
             if (self.state.get("paused") or {}).get("reason"):
                 print(f"   Last stopped by: {self.state['paused']['reason']}")
             private = Path.home() / ".local/state/dev-factory"
@@ -534,6 +657,7 @@ class Factory(Rework):
             # never contend with the nonblocking repo lock, even during daily.
             fcntl.flock(activity, fcntl.LOCK_EX)
             if self.args.command == "watch":
+                self.start_selection()
                 return Watch(self).run()
             git("fetch", "--quiet", "origin", cwd=self.root)
             sandbox_check.check = functools.lru_cache(sandbox_check.check)  # once per pass is enough
@@ -578,6 +702,19 @@ class Factory(Rework):
                     return 1
             return worst
 
+    def start_selection(self):
+        """What `watch` was started with becomes the choice, until `builder` changes it. Without that the saved one stands."""
+        builder, model = self.selection.read()
+        if self.args.builder:
+            builder, model = self.args.builder, self.args.model
+        elif self.args.model:
+            model = self.args.model
+        if problem := agy_builder.refused(argparse.Namespace(**{**vars(self.args), "builder": builder, "model": model})):
+            raise Stop(problem)
+        if self.args.builder or self.args.model:
+            self.selection.save(builder, model)
+        say(f"Builder for new work: {in_words(builder, model)}")
+
     def wait_for_capacity(self, delayed, changed):
         def refresh(reason):
             self.waits.report(dict.fromkeys(self.waits.waiting, reason))
@@ -593,12 +730,8 @@ class Factory(Rework):
 
     def run_job(self, job, folder=None):
         # A fresh Factory keeps a one-shot run's defaults intact for the next issue.
-        args = argparse.Namespace(**vars(self.args))
-        if job["builder"]:
-            args.builder, args.model = job["builder"], None
-        args.model = job["model"] or args.model
-        args.effort = job["effort"]
-        worker = Factory(args)
+        worker = Factory(argparse.Namespace(**vars(self.args)))
+        worker.job = job
         code = worker.work_on(job["number"], folder=folder)
         finished = worker.complete or (code in (0, 2) and worker.step not in (None, "wait", "withdrawn")
                                        and not worker.blocked)
@@ -626,8 +759,8 @@ class Factory(Rework):
     def work_on(self, number, upkeep=None, folder=None):
         marker = self.folder / f"{number}.running"
         resumed, self.blocked = marker.exists(), False
-        with scratch.job_folder(folder) as self.scratch, marker.open("w") as file, Claims(self.root, self.args.base) as self.claims:
-            fcntl.flock(file, fcntl.LOCK_EX)
+        with scratch.job_folder(folder) as self.scratch, marker.open("w") as self.marker, Claims(self.root, self.args.base) as self.claims:
+            fcntl.flock(self.marker, fcntl.LOCK_EX)
             if self.args.command != "watch":
                 self.waits.report({})
             code = self.process(number, upkeep)
@@ -723,12 +856,14 @@ class Factory(Rework):
 
     def ralph(self):
         """Ralph for this issue, with the base branch, its config and a builder settled."""
-        options = {**vars(self.args), "spec": self.number, "ticket": None}
+        options = {**vars(self.args), **self.choice(), "spec": self.number, "ticket": None}
         self.builder = Build(argparse.Namespace(**options))
         self.builder.scratch = self.scratch
         if self.remote_timeout:
             self.builder.remote_timeout = self.remote_timeout
         self.builder.configure()
+        self.note_builder()
+        self.builder.chosen = self.note_builder
         return self.builder
 
     def ask(self, prompt, schema, folder, good=lambda answer: True):
@@ -963,6 +1098,7 @@ class Factory(Rework):
         self.progress("building.")
         self.state["building"] = True  # it holds a place under the review cap until its pull request does
         self.save()
+        ralph.chosen = lambda: (self.note_builder(), self.pin())
         self.watch_tickets(ralph)
         code = ralph.run_alone(self.claims)
         self.tracker.label = AGENT
@@ -1009,6 +1145,21 @@ class Factory(Rework):
 WATCH_SCALE = float(os.environ.get("DEV_FACTORY_WATCH_SCALE", "1"))
 
 
+interrupted = False
+
+
+def interrupt(*_):
+    global interrupted
+    interrupted = True
+    raise KeyboardInterrupt
+
+
+def stop_if_interrupted():
+    """Python discards what a signal handler raises while an object is being finalized, so the watcher also looks here."""
+    if interrupted:
+        raise KeyboardInterrupt
+
+
 class Watch:
     """One scheduler owns the repository lock. Each issue gets its own copy of Factory and Ralph."""
 
@@ -1033,6 +1184,7 @@ class Watch:
                     self.retries.pop("poll", None)
                 except TROUBLE as error:
                     self.back_off("poll", error)
+                    stop_if_interrupted()
                     time.sleep(self.retries["poll"][1] * WATCH_SCALE)
                 else:
                     self.wait_for_work()
@@ -1058,6 +1210,7 @@ class Watch:
         end = time.monotonic() + self.interval * WATCH_SCALE
         workers = [worker.sentinel for worker, _ in self.running.values()]
         while time.monotonic() < end:
+            stop_if_interrupted()
             if any(j["id"] not in self.seen for j in self.factory.jobs.read()):
                 break
             if wait(workers, min(0.5 * WATCH_SCALE, max(0, end - time.monotonic()))):
@@ -1293,6 +1446,10 @@ def main():
     cancel = commands.add_parser("cancel")
     cancel.add_argument("name")
     cancel.set_defaults(issues=[])
+    switch = commands.add_parser("builder", help="change who builds new work in `watch`")
+    switch.add_argument("builder", choices=["claude", "codex"])
+    switch.add_argument("--model", help="the builder's model (default: opus, or Codex's own default)")
+    switch.set_defaults(issues=[])
     for name in ("run", "watch", "status", "daily"):
         p = commands.add_parser(name)
         if name == "daily":
@@ -1320,15 +1477,17 @@ def main():
     if problem := agy_builder.refused(args):
         parser.error(problem)
 
-    def interrupt(*_):
-        raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:  # a shell may have it ignored
+        signal.signal(signal.SIGINT, interrupt)
     try:
         factory = Factory(args)
         if args.command == "queue":
             return factory.jobs.submit(args)
         if args.command == "cancel":
             return factory.jobs.cancel(args.name)
+        if args.command == "builder":
+            return factory.switch()
         if args.command == "status":
             code = factory.show()
         elif args.command == "daily":
