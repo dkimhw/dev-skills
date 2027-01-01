@@ -30,6 +30,7 @@ import scratch  # noqa: E402
 from ralph import Stop  # noqa: E402
 
 PREFIX, LOCK = "test-db-", "run.lock"  # the lock is held while a run uses the folder, and says which folder it is for
+EMPTIED = "emptied"  # what the lock says as well once the data folder has nothing left in it
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GRACE = 10  # seconds a cancelled command gets to end by itself
 
@@ -59,7 +60,7 @@ class Owned:
     """The folder of one run. It is held open, as its path may lead to another run's folder later."""
 
     def __init__(self, path):
-        self.path, self.data = path, None
+        self.path, self.data, self.lock = path, None, None
         self.fd = os.open(path, FOLDER)
 
     def open_data(self):
@@ -153,6 +154,8 @@ def delete(owned):
             if identity(os.stat("data", dir_fd=owned.fd, follow_symlinks=False)) != identity(os.fstat(owned.data)):
                 return "its data folder was moved or replaced"
             empty(owned.data)
+            with contextlib.suppress(OSError):  # without it, `remove` refuses if the rest fails
+                os.pwrite(owned.lock, f"{owned.record()} {EMPTIED}".encode(), 0)
             os.rmdir("data", dir_fd=owned.fd)
         empty(owned.fd)
         os.rmdir(owned.path)  # takes only an empty folder, so no database if the path changed just now
@@ -161,6 +164,8 @@ def delete(owned):
 
 
 def report(owned, left, why=None):
+    # The run is over. Closing the lock is not enough: what the command left in a session of its own may hold it open too.
+    fcntl.flock(owned.lock, fcntl.LOCK_UN)
     found, unclear = left
     if found:
         say(f"could not be stopped. These processes still use it: {', '.join(map(str, found))}")
@@ -202,18 +207,18 @@ def own_folder():
         raise Stop(f"set {scratch.NAME} to an existing folder on disk, such as ~/.cache/factory-scratch, for its files")
     owned = Owned(Path(scratch.make_folder(chosen, PREFIX, tempfile.mkdtemp)))
     try:
-        lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=owned.fd)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        owned.lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=owned.fd)
+        fcntl.flock(owned.lock, fcntl.LOCK_EX)
         os.mkdir("data", mode=0o700, dir_fd=owned.fd)
         owned.open_data()
-        os.write(lock, owned.record().encode())
+        os.write(owned.lock, owned.record().encode())
     except OSError as error:
         delete(owned)
         raise scratch.Invalid(chosen, error.strerror)
     kind = subprocess.run(["stat", "-f", "-c", "%T", str(owned.path)], capture_output=True, text=True).stdout.strip()
     if kind in ("tmpfs", "ramfs"):
         say(f"warning: {scratch.NAME}={chosen} is in memory ({kind}), not on disk")
-    return owned, lock
+    return owned
 
 
 def clean_env():
@@ -221,19 +226,24 @@ def clean_env():
     return {name: value for name, value in os.environ.items() if not name.startswith("PG")}
 
 
-def start_server(folder, data, lock):
+def start_server(owned):
     """Returns the environment to reach it with."""
-    def call(name, *args, **options):
+    def new_file(name):
+        return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=owned.fd)
+
+    def call(name, *args, files):
+        # By what is open here and inherited, not by path, which may lead to another cluster by now.
         # In a session of its own, so that Ctrl-C does not reach it.
-        return subprocess.run([str(where / name), "-D", str(folder / "data"), *args], env=clean_env(), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True, **options)
+        return subprocess.run([str(where / name), "-D", f"/proc/self/fd/{owned.data}", *args], env=clean_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
+                              pass_fds=(owned.data, *files))
     where = programs()
     if not where:
         raise Stop("PostgreSQL's initdb and pg_ctl are not installed or not in PATH")
-    password, secret, log = secrets.token_hex(16), folder / "password", folder / "log"
-    with open(secret, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
-        file.write(password)
-    made = call("initdb", "-U", "postgres", "-E", "UTF8", "-A", "scram-sha-256", f"--pwfile={secret}", "--no-sync", pass_fds=(lock,))
+    password, secret, log = secrets.token_hex(16), new_file("password"), new_file("log")
+    os.write(secret, password.encode())
+    made = call("initdb", "-U", "postgres", "-E", "UTF8", "-A", "scram-sha-256", f"--pwfile=/proc/self/fd/{secret}", "--no-sync",
+                files=(secret, owned.lock))
     if made.returncode:
         raise Stop(f"initdb failed:\n{made.stdout.strip()[-2000:]}")
     for _ in range(3):  # another program may take the port first
@@ -241,14 +251,15 @@ def start_server(folder, data, lock):
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         # Other users can reach the port, hence the password. Some sandboxes refuse Unix sockets, and their paths must be short.
-        with open(folder / "data/postgresql.auto.conf", "w") as file:
+        with open("postgresql.auto.conf", "w", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600, dir_fd=owned.data)) as file:
             file.write(f"port = {port}\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\n")
-        if not call("pg_ctl", "-l", str(log), "-w", "-s", "start").returncode:
+        if not call("pg_ctl", "-l", f"/proc/self/fd/{log}", "-w", "-s", "start", files=(log,)).returncode:
             return {"PGHOST": "127.0.0.1", "PGPORT": str(port), "PGUSER": "postgres", "PGPASSWORD": password, "PGDATABASE": "postgres",
                     "DATABASE_URL": f"postgresql://postgres:{password}@127.0.0.1:{port}/postgres"}
-        if any(using(data)):
+        if any(using(owned.data)):
             break
-    raise Stop(f"the server did not start:\n{log.read_text(errors='replace').strip()[-2000:] if log.exists() else ''}")
+    written = os.pread(log, os.fstat(log).st_size, 0).decode(errors="replace")
+    raise Stop(f"the server did not start:\n{written.strip()[-2000:]}")
 
 
 def run_command(command, env, lock, cancelled):
@@ -270,12 +281,12 @@ def run_command(command, env, lock, cancelled):
 
 def run(command, seconds):
     cancelled = Cancelled()
-    owned, lock = own_folder()
+    owned = own_folder()
     used, code, kept = False, 1, True
     try:
-        env = start_server(owned.path, owned.data, lock)
+        env = start_server(owned)
         if not cancelled.by:
-            code = run_command(command, env, lock, cancelled)
+            code = run_command(command, env, owned.lock, cancelled)
             used = True
     except FileNotFoundError as error:
         say(error)
@@ -299,19 +310,21 @@ def remove(given, seconds):
     folder = Path(os.path.abspath(given))
     try:
         owned = Owned(folder)
-        lock = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW, dir_fd=owned.fd)
+        owned.lock = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW, dir_fd=owned.fd)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(owned.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop(f"{folder} is still in use by a run. It was left alone")
         with contextlib.suppress(FileNotFoundError):  # an earlier removal may have come that far
             owned.open_data()
         # Anyone may use such names, so go by what the run wrote down.
-        made, record = owned.record().split(), os.pread(lock, 200, 0).decode(errors="replace").split()
+        made, record = owned.record().split(), os.pread(owned.lock, 200, 0).decode(errors="replace").split()
     except OSError as error:
         raise Stop(f"{folder} has no test database: {error.strerror}. It was left alone")
-    if os.fstat(owned.fd).st_uid != os.getuid() or len(record) != 3 or record[:len(made)] != made:
+    if os.fstat(owned.fd).st_uid != os.getuid() or len(record) not in (3, 4) or record[:len(made)] != made:
         raise Stop(f"{folder} was not made by this script for you. It was left alone")
+    if owned.data is None and record[3:] != [EMPTIED]:  # its server may still run
+        raise Stop(f"{folder} was left alone: its data folder was moved or deleted. If it was moved, move it back to {folder / 'data'} and try again")
     left = ([], []) if owned.data is None else stop_server(owned.data, seconds)
     why = None if any(left) else delete(owned)
     if any(left) or why:

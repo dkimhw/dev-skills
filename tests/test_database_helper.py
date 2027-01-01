@@ -17,6 +17,8 @@ import test_database  # noqa: E402
 
 PROGRAMS = test_database.programs()
 SQL = f"{shlex.quote(str(PROGRAMS))}/psql -XqAtc" if PROGRAMS else ""
+PID = f"$({SQL} \"select pg_read_file('postmaster.pid')\" | head -1)"  # of the server
+DATA = f"$(readlink /proc/{PID}/cwd)"  # its data folder
 
 
 class Case(unittest.TestCase):
@@ -69,7 +71,7 @@ class Databases(Case):
         jobs = {}
         for name in ("one", "two"):
             jobs[name] = self.start(
-                f"{SQL} 'create table t as select 42 as x' && {SQL} 'show data_directory' > {name}.part && mv {name}.part {name}.data; "
+                f"{SQL} 'create table t as select 42 as x' && echo {DATA} > {name}.part && mv {name}.part {name}.data; "
                 f"echo $TMPDIR; while ! test -e {name}.go; do sleep 0.05; done; {SQL} 'select x from t'")
         one, two = (Path(self.until(f"{name}.data")) for name in jobs)
         self.assertNotEqual(one.parent, two.parent)
@@ -94,7 +96,7 @@ class Databases(Case):
         return folder
 
     def test_the_database_of_a_failed_command_is_stopped_and_kept_until_it_is_removed(self):
-        _, err = self.finish(self.start(f"cp $({SQL} 'show data_directory')/postmaster.pid pid; exit 3"), 3)
+        _, err = self.finish(self.start(f"cp {DATA}/postmaster.pid pid; exit 3"), 3)
         folder = self.kept(err)
         self.assertIn("stopped and kept", err)
         self.assertFalse((folder / "data/postmaster.pid").exists())
@@ -136,7 +138,7 @@ class Databases(Case):
         self.assertEqual(self.databases(), [])
 
     def test_a_database_that_does_not_stop_is_reported_and_left_alone(self):
-        stuck = f"pid=$(head -1 $({SQL} 'show data_directory')/postmaster.pid); echo $pid > pid; kill -STOP $pid"
+        stuck = f"pid={PID}; echo $pid > pid; kill -STOP $pid"
         _, err = self.finish(self.start(stuck, "--stop-timeout", "1"), 1)
         folder, pid = self.kept(err), int(self.until("pid"))
         self.addCleanup(lambda: Path(f"/proc/{pid}").exists() and os.kill(pid, signal.SIGKILL))
@@ -148,9 +150,9 @@ class Databases(Case):
         self.assertEqual(self.databases(), [])
 
     def test_a_folder_that_was_replaced_by_a_link_does_not_lead_to_the_database_of_another_run(self):
-        other = self.start(f"{SQL} 'show data_directory' > other.part; mv other.part other; while ! test -e go; do sleep 0.05; done; {SQL} 'select 42'")
+        other = self.start(f"echo {DATA} > other.part; mv other.part other; while ! test -e go; do sleep 0.05; done; {SQL} 'select 42'")
         theirs = Path(self.until("other")).parent
-        _, err = self.finish(self.start(f"mine=$(dirname $({SQL} 'show data_directory')); mv $mine $mine-moved; ln -s {theirs} $mine"), 1)
+        _, err = self.finish(self.start(f"mine=$(dirname {DATA}); mv $mine $mine-moved; ln -s {theirs} $mine"), 1)
         self.assertTrue((theirs / "data/PG_VERSION").exists())
         self.assertIn("moved or replaced", err)
         *_, moved = shlex.split(err.splitlines()[-1])
@@ -160,6 +162,69 @@ class Databases(Case):
         self.assertFalse(Path(moved).exists())
         (self.notes / "go").touch()
         self.assertEqual(self.finish(other)[0].strip(), "42")
+
+    def test_a_folder_that_is_replaced_during_startup_does_not_lead_to_another_cluster(self):
+        theirs = self.kept(self.finish(self.start("exit 3"), 3)[1])
+        before = {p.relative_to(theirs): p.stat().st_mtime_ns for p in theirs.rglob("*")}
+        programs = self.tmp / "programs"
+        programs.mkdir()
+        (programs / "initdb").write_text(
+            f'#!/bin/sh -e\n{shlex.quote(str(PROGRAMS))}/initdb "$@"\ncd {self.scratch}\n'
+            f'for mine in test-db-*; do test $mine = {theirs.name} || break; done\nmv $mine moved\nln -s {theirs} $mine\n')
+        (programs / "pg_ctl").write_text(f'#!/bin/sh\nexec {shlex.quote(str(PROGRAMS))}/pg_ctl "$@"\n')
+        for program in programs.iterdir():
+            program.chmod(0o755)
+        self.env["PATH"] = f"{programs}:{self.env['PATH']}"
+        out, err = self.finish(self.start(f"echo {DATA}"), 1)
+        moved = self.scratch / "moved"
+        self.assertEqual(out.strip(), str(moved / "data"))
+        self.assertIn("moved or replaced", err)
+        self.assertEqual({p.relative_to(theirs): p.stat().st_mtime_ns for p in theirs.rglob("*")}, before)
+        self.assertFalse((moved / "data/postmaster.pid").exists())
+        self.remove(moved)
+        self.assertFalse(moved.exists())
+
+    def test_a_running_server_whose_data_folder_was_renamed_is_left_alone(self):
+        command = f"pid={PID}; data={DATA}; echo $pid > pid; kill -STOP $pid; mv $data $data.old"
+        folder = self.kept(self.finish(self.start(command, "--stop-timeout", "1"), 1)[1])
+        pid = int(self.until("pid"))
+        self.addCleanup(lambda: Path(f"/proc/{pid}").exists() and os.kill(pid, signal.SIGKILL))
+        self.assertIn("data folder was moved", self.remove(folder, code=1))
+        self.assertTrue((folder / "data.old/PG_VERSION").exists())
+        self.assertTrue(Path(f"/proc/{pid}").exists())
+        (folder / "data.old").rename(folder / "data")
+        os.kill(pid, signal.SIGCONT)
+        self.remove(folder)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertEqual(self.databases(), [])
+
+    def test_a_removal_that_failed_halfway_can_be_repeated(self):
+        folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
+        stubborn = folder / "stubborn"
+        stubborn.mkdir()
+        (stubborn / "file").touch()
+        stubborn.chmod(0)
+        self.addCleanup(lambda: stubborn.exists() and stubborn.chmod(0o700))
+        self.assertIn("could not be removed", self.remove(folder, code=1))
+        self.assertFalse((folder / "data").exists())
+        stubborn.chmod(0o700)
+        self.remove(folder)
+        self.assertEqual(self.databases(), [])
+
+    def test_a_detached_process_of_the_command_does_not_block_the_removal(self):
+        for how, code in (("exit 3", 3), ("touch ready; sleep 60", 128 + signal.SIGTERM)):
+            with self.subTest(how):
+                running = self.start(f"setsid sh -c 'echo $$ > worker; exec sleep 60' > /dev/null 2>&1 & while ! test -s worker; do sleep 0.05; done; {how}")
+                if code != 3:
+                    self.until("ready")
+                    running.send_signal(signal.SIGTERM)
+                folder = self.kept(self.finish(running, code)[1])
+                worker = int(self.until("worker"))
+                self.addCleanup(os.kill, worker, signal.SIGKILL)
+                (self.notes / "worker").unlink()
+                self.assertTrue(Path(f"/proc/{worker}").exists())
+                self.remove(folder)
+                self.assertEqual(self.databases(), [])
 
     def test_a_copy_of_a_kept_database_is_not_taken_for_one(self):
         folder = self.kept(self.finish(self.start("exit 3"), 3)[1])
@@ -181,7 +246,7 @@ class Databases(Case):
         (programs / "postgres").write_text(f'#!/bin/bash\nexec -a "$0" {shlex.quote(str(hidden))} "$@"\n')
         (programs / "postgres").chmod(0o755)
         self.env["PATH"] = f"{programs}:{self.env['PATH']}"
-        _, err = self.finish(self.start(f"head -1 $({SQL} 'show data_directory')/postmaster.pid > pid", "--stop-timeout", "1"), 1)
+        _, err = self.finish(self.start(f"echo {PID} > pid", "--stop-timeout", "1"), 1)
         pid = int(self.until("pid"))
         self.addCleanup(lambda: Path(f"/proc/{pid}").exists() and os.kill(pid, signal.SIGKILL))
         with self.assertRaises(PermissionError):
@@ -195,7 +260,7 @@ class Databases(Case):
         self.assertEqual(self.databases(), [])
 
     def test_links_are_removed_and_what_they_point_to_is_kept(self):
-        self.finish(self.start(f"ln -s {self.tmp}/home $({SQL} 'show data_directory')/linked"))
+        self.finish(self.start(f"ln -s {self.tmp}/home {DATA}/linked"))
         self.assertEqual(self.databases(), [])
         self.assertEqual((self.tmp / "home/keep").read_text(), "mine")
 

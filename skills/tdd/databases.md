@@ -14,6 +14,7 @@ It needs Linux and PostgreSQL's server programs (`initdb`, `pg_ctl`). Without a 
 
 - Each run has its own server, in its own private `test-db-*` folder. Runs can share the chosen folder.
 - The command finds the server through `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`. Any other `PG*` variables of yours are left out. The server is empty, so the command also runs the migrations.
+- The server knows its folder by an open handle, so `SHOW data_directory` gives a `/proc/self/fd/` path. For the real one, use `readlink` on `/proc/<server's process number>/cwd`.
 - Only the database goes there. `TMPDIR` and other temporary files stay as they are.
 
 | How it ends | The database |
@@ -30,7 +31,7 @@ Whenever something is kept, the last line is the command that removes it:
 python3 <this skill's folder>/scripts/test_database.py remove <folder>
 ```
 
-Run it when you have seen what you need, also after each expected red run. It refuses a folder that a run still uses or that this script did not make (a copy counts as such: `run.lock` says which folder it belongs to), and stops a server that was left running before it removes anything. Use it instead of `rm` or `pkill`, which can hit another run's database.
+Run it when you have seen what you need, also after each expected red run. It refuses a folder that a run still uses or that this script did not make (a copy counts as such: `run.lock` says which folder it belongs to), and stops a server that was left running before it removes anything. If the `data` folder inside was moved, it removes nothing until you move it back. Use it instead of `rm` or `pkill`, which can hit another run's database.
 
 After `kill -9` or a power loss nothing is printed. Look for `test-db-*` in the chosen folder and use `remove` on those you know to be yours.
 
