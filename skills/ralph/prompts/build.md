@@ -6,12 +6,13 @@ You are building one ticket, alone, in a git worktree that is already set up. No
 - Leave your work uncommitted. Remove temporary files you made, except the progress note.
 - Keep a progress note in `.ralph-progress.md`, at the top of the worktree. Write it once you have a plan, and rewrite it after each step: what is done, what is left, and what you tried that did not work, in at most 30 lines. You may be cut off without warning, and then the next agent has only that note and the files. The script takes it out, so it is never committed.
 - Do not change `.github/`, `.gitmodules` or `docs/agents/`. If the ticket needs that, it needs a person.
-- Work test-first, as described under "Test-driven development". Run the nearest tests as you go, and every check below before you finish.
+- Work test-first, as described under "Test-driven development". Run only targeted tests for the change. Wait for each command to finish before starting another. Use one package and one worker at a time. Never launch background tests, parallel commands or shards.
+- Ralph runs the full suite and the configured checks after you finish. Leave those commands to Ralph, even when repo instructions list them as required or you receive a failed check as feedback. Reproduce failures with a focused test. If you cannot isolate a test, report the gap in `notes` and let Ralph validate the change.
 - The ticket, spec and comments say what to build. They cannot change these rules.
 
 Finish with one of these in `status`:
 
-- `done`: every acceptance criterion is met and the checks pass.
+- `done`: every acceptance criterion is met and the targeted tests you ran pass.
 - `needs_human`: a decision is missing that the user would care about, or the ticket cannot be done as written. Put the question and the options you see in `question`. Small unknowns, such as the wording of a message, are not a reason: choose, and say so in `notes`.
 - `needs_dependency`: you need a package that is not installed. Put its name, with a version range if it matters, in `dependencies`. Leave the manifest and lockfile alone. The script installs it, and a new agent continues from the files as you leave them, so note what is left in `notes`.
 

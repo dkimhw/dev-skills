@@ -353,13 +353,57 @@ class OneTicket(Ralph):
         self.ralph("--ticket", "2")
         self.assertEqual(self.subjects(), ["First (#2)"])
         prompt = self.calls("build")[0]["prompt"]
-        for text in ("SPEC TEXT", "TICKET TEXT", "from a member", "echo checking", "Red before green"):
+        for text in ("SPEC TEXT", "TICKET TEXT", "from a member", "targeted tests", "Red before green"):
             self.assertIn(text, prompt)
+        self.assertNotIn("echo checking", prompt)
         self.assertNotIn("from a stranger", prompt)
         self.assertEqual(len(self.calls("review")), 2)
         self.assertNotEqual(self.calls("review")[0]["cwd"], str(self.work))
         self.assertEqual([c["command"] for c in self.lines("contained")], ["echo checking"] * 2)
         self.assertNotIn("pr", self.github)
+
+    def test_run_uses_the_clone_memory_limit_once(self):
+        self.git("config", "--local", "dev.ralphMemoryMax", "7G")
+        runner = self.tools / "systemd-run"
+        runner.write_text("""#!/bin/sh
+set -eu
+test ! -e scope-args
+echo "$@" > scope-args
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+""")
+        runner.chmod(0o755)
+        self.status()
+        self.assertFalse((self.repo / "scope-args").exists())
+        self.ralph("--ticket", "2")
+        self.assertIn("--user --scope --quiet --property=MemoryMax=7G --", (self.repo / "scope-args").read_text())
+
+    @unittest.skipUnless(shutil.which("node") and shutil.which("flock"), "needs Node and flock")
+    def test_only_builders_are_limited_to_one_focused_vitest_at_a_time(self):
+        self.git("config", "--local", "dev.ralphSerialVitest", "true")
+        for cli, ticket in (("claude", "2"), ("codex", "3")):
+            self.ralph("--ticket", ticket, "--builder", cli)
+        for check in self.lines("contained"):
+            self.assertNotIn("NODE_OPTIONS", check["env"])
+        entry = self.tmp / "vitest.mjs"
+        entry.write_text("console.log('started'); process.stdin.resume()")
+        for build in self.calls("build"):
+            def run(*args):
+                return subprocess.run(["node", str(entry), "run", *args], env=build["env"], cwd=self.work,
+                                      input="", capture_output=True, text=True, timeout=5)
+
+            self.assertIn("target", run("--maxWorkers=1").stderr)
+            self.assertIn("shard", run("one.test.ts", "--shard=1/3", "--maxWorkers=1").stderr)
+            self.assertIn("maxWorkers", run("one.test.ts", "--maxWorkers=3").stderr)
+            with subprocess.Popen(["node", str(entry), "run", "one.test.ts", "--maxWorkers=1"], cwd=self.work,
+                                  env=build["env"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as first:
+                try:
+                    self.assertEqual(first.stdout.readline().strip(), "started")
+                    self.assertIn("already running", run("two.test.tsx", "--maxWorkers=1").stderr)
+                finally:
+                    first.communicate(timeout=5)
+            self.assertEqual(run("two.test.tsx", "--maxWorkers=1").returncode, 0)
 
     def test_no_github_credentials_reach_agents_or_checks(self):
         for cli in ("codex", "claude"):

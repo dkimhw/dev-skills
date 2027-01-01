@@ -257,6 +257,8 @@ class Ralph:
     def __init__(self, args):
         self.args = args
         self.root = Path(git("worktree", "list", "--porcelain", cwd=os.getcwd()).splitlines()[0].split(" ", 1)[1])
+        self.serial_vitest = git("config", "--local", "--bool", "--get", "dev.ralphSerialVitest",
+                                 cwd=self.root, check=False) == "true"
         self.tracker = self.open_tracker()
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
@@ -665,6 +667,10 @@ class Ralph:
         if effort := getattr(self.args, "effort", None):
             choice += ["--effort", effort]
         env = containment.clean_env(self.builder)
+        if self.serial_vitest:
+            guard = SKILLS / "ralph/scripts/serial-vitest.cjs"
+            readable.append(str(guard))
+            env.update(NODE_OPTIONS=f'--require="{guard}"', DEV_RALPH_WORKTREE=str(place))
         with tempfile.TemporaryDirectory(prefix="ralph-") as tmp, self.own_tmp() as own, open(log, "wb") as output:
             if own:  # Claude gives its sandboxed commands a TMPDIR inside the second one
                 env.update(TMPDIR=own, CLAUDE_CODE_TMPDIR=own)
@@ -769,7 +775,9 @@ class Ralph:
                     "Titles of the tickets that come next", "\n".join(f"- {title}" for title in titles)))
 
     def prompt(self, item, current):
-        text = (PROMPTS / "build.md").read_text() + "\n## Checks\n\n" + "\n".join(f"- `{c}`" for c in self.checks)
+        text = (PROMPTS / "build.md").read_text()
+        if self.serial_vitest:
+            text += "\nFor Vitest, name the test file and use `vitest run path/to/file.test.ts --maxWorkers=1`."
         text += "\n\n## Test-driven development\n\n" + (SKILLS / "tdd/SKILL.md").read_text().split("---", 2)[2]
         text += cross_review.fenced("The ticket and its spec", self.material(item))
         text += f"\n\n{later}" if (later := self.later(item)) else ""
@@ -1780,6 +1788,20 @@ class Ralph:
         print(f"Logs: {self.folder}")
 
 
+def limit_memory():
+    """Scope the whole CLI run, including builders, checks and reviewers. Status needs no scope."""
+    if os.environ.pop("DEV_RALPH_SCOPED", None):
+        return
+    limit = git("config", "--local", "--get", "dev.ralphMemoryMax", cwd=os.getcwd(), check=False)
+    if limit is None:
+        return
+    if not re.fullmatch(r"[1-9][0-9]*[MG]", limit):
+        raise Stop("dev.ralphMemoryMax must be a positive number with M or G, such as 7G")
+    os.environ["DEV_RALPH_SCOPED"] = "1"
+    os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "--quiet", f"--property=MemoryMax={limit}",
+                              "--", sys.executable, *sys.argv])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1799,6 +1821,8 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        if args.command == "run":
+            limit_memory()
         ralph = Ralph(args)
         if args.command == "status":
             return ralph.show()
