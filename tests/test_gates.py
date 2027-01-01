@@ -355,6 +355,38 @@ class Interactive(Gates):
         self.resume()
         self.assertRegex(self.kept, r"commit \(approval.*publish \(approval.*merge \(approval")
 
+    def test_a_withdrawal_is_not_forgotten_with_the_record(self):
+        self.finished()
+        path = self.repo / ".git/dev-gates/1.json"
+        for code, lose in ((0, lambda: path.rename(self.tmp / "aside")), (2, lambda: path.write_text("{")),
+                           (2, lambda: path.write_text('{"entries": []}')), (2, lambda: shutil.rmtree(path.parent))):
+            self.update(issue={"labels": ["ready-for-agent"]})
+            self.assertEqual(self.resume(code=code)["approval"], "passed")
+            self.update(issue={"labels": []})
+            self.assertEqual(self.resume()["approval"], "failed")
+            lose()
+            for _ in range(2):  # the first one saves something again, and that is no approval
+                self.assertEqual(self.resume()["approval"], "pending")
+                self.assertIn("authorize 1 --user-decided", self.next)
+                self.assertRegex(self.kept, r"merge \(approval")
+            self.assertIn("only the user", self.gates("authorize", "1", code=1))
+            self.gates("authorize", "1", "--user-decided")
+            self.assertEqual(self.resume()["approval"], "skipped")
+        self.update(issue={"labels": ["ready-for-agent"]})
+        self.resume()
+        self.update(issue={"labels": []})
+        self.assertIn("only that label", self.gates("authorize", "1", "--user-decided", code=1))
+        self.assertEqual(self.resume()["approval"], "failed")
+
+    def test_a_withdrawal_is_not_forgotten_while_origin_was_another_repository(self):
+        self.update(issue={"labels": ["ready-for-agent"]})
+        self.resume()
+        self.update(issue={"labels": []})
+        shutil.copytree(self.tmp / "origin", self.tmp / "other")
+        for origin, expected in (("other", "skipped"), ("origin", "pending")):
+            self.git("remote", "set-url", "origin", str(self.tmp / origin))
+            self.assertEqual(self.resume()["approval"], expected)
+
     def test_a_hold_stops_everything(self):
         self.finished()
         self.update(issue={"labels": ["ready-for-human"]})
@@ -442,6 +474,20 @@ class Interactive(Gates):
                                            ({"state": "CHANGES_REQUESTED"}, "", "failed"), ({"state": "DISMISSED"}, "REVIEW_REQUIRED", "pending")):
             self.update(pr={"statusCheckRollup": [check], "reviews": [{**review, **change}], "reviewDecision": decision})
             self.assertEqual(self.resume(code=0 if expected == "passed" else 2)["reviews on GitHub"], expected)
+
+    def test_an_approval_of_an_unknown_commit_has_to_be_checked(self):
+        self.finished()
+        head = self.git("rev-parse", "HEAD", cwd=self.work)
+        review = {"author": {"login": "ana"}, "authorAssociation": "MEMBER", "state": "APPROVED", "submittedAt": "1", "commit": None}
+        self.update(pr={"reviews": [review], "reviewDecision": "APPROVED"})
+        self.assertEqual(self.resume()["reviews on GitHub"], "pending")
+        self.assertIn(f"does not say which commit ana approved. Check whether it was {head[:9]}", self.text)
+        self.update(pr={"reviews": [review, {**review, "author": {"login": "bo"}, "commit": {"oid": head}}]})
+        self.assertEqual(self.resume(code=0)["reviews on GitHub"], "passed")
+
+    def test_whether_it_was_merged_does_not_depend_on_the_wording(self):
+        for state, text, expected in (("MERGED", "reworded", True), (None, "it was merged", False)):
+            self.assertEqual(gates.Resume.merged(None, [gates.Gate(gates.PR, "passed", text, state=state)]), expected)
 
     def test_a_fix_for_ci_is_checked_reviewed_and_committed_first(self):
         self.finished()
@@ -585,6 +631,69 @@ class Interactive(Gates):
         self.assertEqual(self.resume()["code-review"], "failed")
         self.assertIn("R1 (blocker, open)", self.text)
 
+    def test_a_full_review_does_not_drop_a_finding_on_an_earlier_commit(self):
+        self.write()
+        self.gates("record", "1", "code-review", "failed", "--finding", "blocker: a.py:1 loses rows")
+        self.commit()
+        self.write("two\n", "b.py")
+        self.gates("record", "1", "code-review", "passed", "--since", "origin/main")
+        for step in (lambda: None, self.commit):
+            step()
+            self.assertEqual(self.resume()["code-review"], "failed")
+            self.assertIn("R1 (blocker, open) a.py:1", self.text)
+            self.assertIn("Settle R1.", self.next)
+        self.gates("settle", "1", "R1", "fixed", "--note", "b.py keeps them")
+        self.assertEqual(self.resume()["code-review"], "passed")
+
+    def test_a_finding_that_was_fixed_before_the_commit_needs_no_more(self):
+        self.write()
+        self.gates("record", "1", "code-review", "failed", "--finding", "blocker: a.py:1 loses rows")
+        self.write("two\n")
+        self.gates("record", "1", "code-review", "passed")
+        self.commit()
+        self.assertEqual(self.resume()["code-review"], "passed")
+
+    def test_the_review_copy_uses_the_recorded_tree_if_the_checkout_changes(self):
+        self.write()
+        self.commit()
+        self.write("review this\n")
+        tree, _ = cross_review.snapshot(self.work)
+        self.write("later edit\n")
+        (self.tmp / "copy").mkdir()
+        copy = cross_review.copy_tracked(self.work, self.tmp / "copy", tree)
+        self.assertEqual((copy / "a.py").read_text(), "review this\n")
+        self.assertEqual((self.work / "a.py").read_text(), "later edit\n")
+
+    def test_both_reviews_and_gates_see_the_same_files(self):
+        self.write()
+        self.commit()
+        self.write("two\n")
+        self.git("add", "-A", cwd=self.work)
+        expected = self.git("write-tree", cwd=self.work)
+        self.git("reset", "-q", cwd=self.work)
+        ran, monitor = self.tmp / "ran", self.tmp / "monitor"
+        monitor.write_text(f"#!/bin/sh\ntouch {ran}\n")
+        monitor.chmod(0o755)
+        folder = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work))
+        self.git("config", "core.fsmonitor", str(monitor))
+
+        def trees():
+            with mock.patch.object(gates.cross_review.tempfile, "tempdir", "/nonexistent"):  # neither may need it
+                return cross_review.revision("origin/main", self.work)["tree"], gates.tree_of(self.work)
+        for missing in (False, True):
+            if missing:
+                (folder / "index").unlink()
+            self.assertEqual(trees(), (expected, expected))
+            self.write("new\n", "b.py")  # only the gates count what git does not know, and the review names it
+            tracked, everything = trees()
+            self.assertEqual(tracked, expected)
+            self.assertNotEqual(everything, expected)
+            self.assertEqual(cross_review.snapshot(self.work), (expected, ["b.py"]))
+            (self.work / "b.py").unlink()
+            self.assertEqual((folder / "index").exists(), not missing)
+        self.assertFalse(ran.exists())
+        self.assertEqual(list(folder.glob("dev-index-*")), [])
+
     def test_since_is_read_in_the_worktree(self):
         self.move_main()  # so that HEAD~1 of the main checkout is where the branch began
         for name in ("a.py", "b.py"):
@@ -626,11 +735,49 @@ class Interactive(Gates):
         self.assertEqual(self.resume()["cross-review"], "pending")
         self.assertIn("--issue 1", self.next)
 
-    def cross_review(self, *more):
+    def cross_review(self, *more, code=0):
         command = [sys.executable, str(ROOT / "skills/cross-review/scripts/cross_review.py"), "diff", "--base", "origin/main", "--author", "claude",
                    "--author-model", "opus", "--restart", *more]
         result = subprocess.run(command, cwd=self.work, env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_an_unanswered_retry_does_not_silently_reuse_a_pass_on_the_same_revision(self):
+        self.write()
+        self.commit()
+        self.cross_review("--issue", "1")
+        self.assertEqual(self.resume()["cross-review"], "passed")
+        self.plan(cross=[{"do": "crash"}])
+        self.cross_review("--issue", "1", code=3)
+        self.assertEqual(self.resume()["cross-review"], "unavailable")
+        self.assertIn("usage limit reached", self.text)
+        self.assertIn("passed", self.text)
+        self.plan()
+        self.cross_review("--issue", "1")
+        self.assertEqual(self.resume()["cross-review"], "passed")
+
+    def test_a_cross_review_that_nobody_answered_is_told_from_none(self):
+        self.write()
+        self.commit()
+        self.assertEqual(self.resume()["cross-review"], "pending")
+        self.assertIn("cross-review: pending. There is no saved result", self.text)
+        self.plan(cross=[{"do": "crash"}])
+        self.cross_review("--issue", "1", code=3)
+        self.assertEqual(self.resume()["cross-review"], "unavailable")
+        self.assertIn("usage limit reached", self.text)
+        self.plan()
+        self.cross_review("--issue", "1")
+        self.assertEqual(self.resume()["cross-review"], "passed")
+        first = self.git("rev-parse", "HEAD", cwd=self.work)
+        self.write("two\n")
+        self.commit()
+        self.plan(cross=[{"do": "crash"}])
+        self.cross_review("--issue", "1", code=3)  # with --restart, which may not take the earlier round back
+        self.assertEqual(self.resume()["cross-review"], "unavailable")
+        self.assertIn(f"The last result that there is, passed, is at {first[:9]}", self.text)
+        self.write("three\n")
+        self.commit()
+        self.assertEqual(self.resume()["cross-review"], "pending")
+        self.assertRegex(self.text, rf"passed, is at {first[:9]} and does not cover .*The last attempt, at \w+, could not be run")
 
     def test_a_cross_review_for_an_issue_is_given_its_text(self):
         self.write()
@@ -778,6 +925,19 @@ class Unattended(Gates):
             self.assertIn(why, self.ralph(code=1))
             self.assertEqual((self.calls("build"), self.written()), ([], []))
         self.relabel("ready-for-agent")
+        self.ralph()
+
+    def test_a_run_does_not_take_a_lost_record_for_a_request(self):
+        self.relabel("ready-for-agent")
+        self.plan([{"do": "crash", "write": {}}])
+        self.ralph(code=1)
+        self.relabel()
+        (self.repo / ".git/dev-gates/1.json").unlink()
+        self.plan()
+        for _ in range(2):
+            self.assertIn("lost or damaged", self.ralph(code=1))
+        self.assertEqual((self.calls("build"), self.written()), ([], []))
+        self.gates("authorize", "1", "--user-decided")
         self.ralph()
 
     def test_an_approval_seen_together_with_a_hold_is_remembered(self):
@@ -1043,12 +1203,14 @@ class Unattended(Gates):
         self.ralph()
         (self.repo / ".git/dev-gates/1.json").unlink()
         (self.repo / ".git/dev-ralph/1/state.json").unlink()
+        self.gates("authorize", "1", "--user-decided")
         self.ralph(code=2)
         self.assertIn("#2: there is no record of its review", self.github["pr"]["body"])
 
     def test_lost_evidence_keeps_a_finished_run_from_finishing_well(self):
         self.ralph()
         (self.repo / ".git/dev-gates/1.json").unlink()
+        self.gates("authorize", "1", "--user-decided")
         self.plan()
         for _ in range(2):
             out = self.ralph(code=2)
@@ -1076,6 +1238,7 @@ class Unattended(Gates):
         (self.repo / ".git/dev-gates/1.json").unlink()
         for path in (self.repo / ".git/dev-cross-review").glob("*.json"):
             path.unlink()
+        self.gates("authorize", "1", "--user-decided")
         for gate in ("code-review", "cross-review"):
             self.gates("record", "1", gate, "unavailable", "--note", f"no {gate}er")
         self.plan()

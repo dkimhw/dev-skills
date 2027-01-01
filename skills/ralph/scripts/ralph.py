@@ -279,13 +279,16 @@ class Ralph:
     def confirm_issue(self):
         """Raise if a person put the spec on hold, or took back an approval that was there. Each step asks, because a run takes hours."""
         labels = self.tracker.spec()["labels"]
-        approval = gates.approval_now(self.id, labels, self.evidence.read().get("approval"))
+        approval = gates.approval_now(self.id, labels, self.evidence.read())
         if approval.result == "passed":  # saved before anything can stop the run, or it would not be missed once it is gone
             self.evidence.approved()
         if HUMAN in labels:
             raise Stop(f"#{self.id} waits for a person (`{HUMAN}`), so nothing more is built or published. Only the user removes that label")
         if approval.result == "failed":
             raise Stop(f"{approval.text}, so nothing more is built or published. Only the user can approve it again")
+        if approval.result == "pending":
+            raise Stop(f"{approval.text}, so nothing more is built or published. If you still want it, label it `{AGENT}`, or run "
+                       f"`python3 {gates.__file__} authorize {self.id} --user-decided`")
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""

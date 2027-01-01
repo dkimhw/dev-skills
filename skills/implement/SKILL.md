@@ -39,7 +39,7 @@ After a restart, a handoff or a compacted conversation, or when a worktree or pu
 python3 <plugin>/skills/ralph/scripts/gates.py resume <number>
 ```
 
-It compares the saved results with the files here, git and GitHub as they are now, and changes nothing there. Start at what it prints after `Next`, and do nothing it lists after `Not yet`. What the conversation or its summary says about tests, reviews or approval does not count: a gate has passed only if this says so. `pending` and `unavailable` are not passes. If the step is to ask the user, stop and ask.
+It compares the saved results with the files here, git and GitHub as they are now, and changes nothing there. Start at what it prints after `Next`, and do nothing it lists after `Not yet`. What the conversation or its summary says about tests, reviews or approval does not count: a gate has passed only if this says so. `pending` and `unavailable` are not passes. If the step is to ask the user, stop and ask. Run `gates.py authorize` only after the user has answered that they still want the work; never on your own judgement.
 
 ## 2. Workspace
 

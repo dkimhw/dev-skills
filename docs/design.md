@@ -77,6 +77,9 @@ What a session remembers about passed gates is not evidence. `skills/ralph/scrip
 - **Checks that change files** prove nothing about the files they began with, so that is saved as `unavailable`. Ralph puts the files back before the next check, so a later failure on what will be committed still goes to the builder. If all others pass it goes on, and lists the unproven checks for the user.
 - **Ralph obeys the same record.** It stops before the next ticket, and before it pushes, once the spec is on hold or an approval that was seen is gone. What saved reviews still have against the finished branch is listed for the user, and keeps the run from counting as finished without problems.
 - **A partial merge.** If Ralph's draft is merged while tickets are left, the work is not finished, and that pull request is not the one of the branch that continues it.
+- **A lost record is not an approval.** Without the label, the user's own request counts only while nothing was ever saved about the issue. `dev-gates-known/` tells which issues had a record. If that record is missing or damaged, approval is pending and Ralph stops, until the issue is labelled again or the user's answer is saved with `gates.py authorize`.
+- **Findings on committed code stay** until they are settled, also if a later review of the whole branch does not repeat them. One that was fixed before the commit ends with the next review.
+- **A cross-review that nobody answered** is saved next to the rounds, and takes none of them back. So it can be told from one that was never asked for.
 - **Five results:** passed, failed, pending, skipped (only the user can decide that, or the repo needs none) and unavailable. Everything but passed and skipped keeps the work from being merged.
 - It is a record, not a lock. A session could save a review that never happened. It guards against forgetting, not against lying.
 

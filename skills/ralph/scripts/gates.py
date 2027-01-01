@@ -5,6 +5,7 @@
   checks   run the repo's checks here, and save what they answered
   record   save the outcome of a review, or that something was skipped
   settle   save what was decided about a finding
+  authorize  save that the user confirmed their request, after the saved file was lost
 
 Each result belongs to the exact files it was obtained on, and to the base commit at that time. Ralph saves its
 own. Exit codes of `resume` and `checks`: 0 nothing is open, 2 something is, 1 the request was wrong.
@@ -22,7 +23,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[2]
@@ -46,11 +46,10 @@ class Failure(Exception):
     """The request cannot be carried out."""
 
 
-def git(*args, cwd, check=True, env=None, text=None):
+def git(*args, cwd, check=True):
     """Agents write in the worktree, so nothing in it may run here: no hooks and no file monitor."""
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd, input=text,
-                            capture_output=True, text=True, errors="surrogateescape",
-                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", **(env or {})))
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd,
+                            capture_output=True, text=True, errors="surrogateescape", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     if result.returncode:
         if check:
             raise Failure(f"git {args[0]} failed: {result.stderr.strip()}")
@@ -74,18 +73,11 @@ def is_work(path):
 
 
 def tree_of(work):
-    """Git's id for the files as they are now, committed or not, without touching the index."""
-    # Among git's own files, because without a writable /tmp Python falls back to the current folder.
-    with tempfile.TemporaryDirectory(prefix="gates-", dir=git("rev-parse", "--absolute-git-dir", cwd=work)) as tmp:
-        index, copy = Path(work, git("rev-parse", "--git-path", "index", cwd=work)), Path(tmp, "index")
-        env = {"GIT_INDEX_FILE": str(copy)}
-        if index.exists():
-            shutil.copy2(index, copy)  # with its time, by which git knows which files may have changed right after it was written
-        git("add", "-u", cwd=work, env=env)
-        names = git("ls-files", "-z", "--others", "--exclude-standard", cwd=work, env=env).split("\0")
-        new = "".join(f"{name}\0" for name in names if name and is_work(Path(work, name)))
-        git("update-index", "--add", "-z", "--stdin", cwd=work, env=env, text=new)
-        return git("write-tree", cwd=work, env=env)
+    """Git's id for the files as they are now, committed or not, new ones included. The cross-review's own leaves those out."""
+    try:
+        return cross_review.snapshot(work, is_work)[0]
+    except cross_review.Failure as error:
+        raise Failure(str(error))
 
 
 def scope_of(*tickets):
@@ -110,24 +102,41 @@ class Evidence:
 
     def __init__(self, root, issue):
         self.repository = cross_review.repository(root)
-        self.path = containment.git_folder(root) / "dev-gates" / (re.sub(r"[^\w.-]+", "-", issue) + ".json")
+        shared, name = containment.git_folder(root), re.sub(r"[^\w.-]+", "-", issue) + ".json"
+        self.path = shared / "dev-gates" / name
+        self.known = shared / "dev-gates-known" / name  # elsewhere, so that it is not lost together with the file it tells of
         self.lost = None  # why the saved file does not count
 
+    def repositories(self):
+        """Those that something was saved about, by which a lost file can be told from one that never was."""
+        try:
+            found = json.loads(self.known.read_text())
+            return found if isinstance(found, list) else [self.repository]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            return [self.repository]
+
     def read(self):
-        """A file that cannot be read proves nothing, and neither does one about the repository that origin was before."""
+        """A file that cannot be read proves nothing, and neither does one about the repository that origin was before. `forgotten` stays
+        in what is saved next: an approval may have been seen and withdrawn, and only a new one or the user can tell."""
+        damaged = False
         try:
             data = json.loads(self.path.read_text())
-            if not all({"gate", "result", "tree", "at", "findings"} <= set(e) for e in data["entries"]):
+            if not isinstance(data["entries"], list) or not all(
+                    isinstance(e, dict) and {"gate", "result", "tree", "at", "findings"} <= e.keys() for e in data["entries"]):
                 raise ValueError
             about = data.get("repository")
+            if not about and self.repository in self.repositories():
+                raise ValueError
             if about == self.repository or not about and not data["entries"]:
                 return data
             self.lost = "is about another repository"
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError):
-            self.lost = "was damaged"
-        return {"entries": []}
+            self.lost, damaged = "was damaged", True
+        return {"entries": [], **({"forgotten": True} if damaged or self.repository in self.repositories() else {})}
 
     @contextlib.contextmanager
     def edit(self):
@@ -141,6 +150,12 @@ class Evidence:
             self.lost = self.lost or before
             data["repository"] = self.repository
             yield data
+            # A crash between writes must leave a missing record detectable.
+            if self.repository not in (known := self.repositories()):
+                self.known.parent.mkdir(exist_ok=True)
+                temporary = self.known.with_suffix(".tmp")
+                temporary.write_text(json.dumps([*known, self.repository]))
+                temporary.replace(self.known)
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps(data, indent=2))
             temporary.replace(self.path)
@@ -171,6 +186,15 @@ class Evidence:
         """That the approval was there, so that its absence later can be told from never having had one."""
         with self.edit() as data:
             data["approval"] = now()
+            data.pop("forgotten", None)
+
+    def requested(self):
+        """That the user confirmed their own request. It cannot stand in for an approval that is known to have been withdrawn."""
+        with self.edit() as data:
+            if data.get("approval"):
+                raise Failure(f"this was approved with the label `{AGENT}`, so only that label can approve it again")
+            data["requested"] = now()
+            data.pop("forgotten", None)
 
 
 def cross_entries(subjects, repository, by="session"):
@@ -186,6 +210,8 @@ def cross_entries(subjects, repository, by="session"):
             elsewhere -= {f["id"] for r in rounds for f in r["findings"]}
             if "covered" not in ledger and ledger["rounds"]:  # from before rounds were tied to a revision
                 rounds = [{"from": None, "tree": None, "head": None, "at": "", "detail": "", "findings": []}]
+            attempts = [{**a, "findings": []} for a in ledger.get("attempts", [])
+                        if a.get("repository") == repository and {"from", "tree", "head", "at", "detail"} <= set(a)]
         except (ValueError, KeyError, TypeError, cross_review.Failure):
             continue  # unreadable, so it proves nothing
         if rounds:  # a finding that waits for the user is not raised again, so it stays with the latest round
@@ -193,21 +219,27 @@ def cross_entries(subjects, repository, by="session"):
             last += [f for f in serious(known.values()) if f["state"] in ("open", "escalated") and f not in last and f["id"] not in elsewhere]
         latest = {(r["from"], r["tree"]): r for r in rounds}  # a round that went over the same again replaces the one before
         found += [{**r, "gate": CROSS, "by": by, "result": "failed" if serious(r["findings"]) else "passed"} for r in latest.values()]
+        found += [{**a, "gate": CROSS, "by": by, "result": "unavailable"} for a in attempts]  # nobody answered
     return found
 
 
-def approval_now(issue, labels, seen):
-    """Whether a GitHub issue is approved, where everyone who can label it may do that. `seen` is when it was last seen approved."""
+def approval_now(issue, labels, saved):
+    """Whether a GitHub issue is approved, where everyone who can label it may do that. `saved` is the evidence, which tells if it ever was."""
     if AGENT in labels:
         return Gate("approval", "passed", f"#{issue} is labelled `{AGENT}`")
-    if seen:
+    if seen := saved.get("approval"):
         return Gate("approval", "failed", f"#{issue} was labelled `{AGENT}` on {seen[:10]}, and no longer is")
+    if saved.get("forgotten"):
+        return Gate("approval", "pending", f"The saved file about #{issue} was lost or damaged, so an approval may have been withdrawn since")
+    if confirmed := saved.get("requested"):
+        return Gate("approval", "skipped", f"The user confirmed on {confirmed[:10]} that they want #{issue}")
     return Gate("approval", "skipped", f"#{issue} was never seen with `{AGENT}`, so the user's own request is the approval")
 
 
 class Gate:
-    def __init__(self, name, result, text, findings=()):
+    def __init__(self, name, result, text, findings=(), state=None):
         self.name, self.result, self.text, self.findings = name, result, text, list(findings)
+        self.state = state  # of a pull request, as GitHub names it
         self.since, self.reworded = None, False  # of a review: where the next one has to begin, and whether the issue changed after it
 
     @property
@@ -340,11 +372,16 @@ class Resume:
         return f"on uncommitted work after {known[:9]}" if known else f"at or after {entry['head'][:9]}, which is not here any more"
 
     def unproven(self, gate, entries):
+        latest = next((e for e in entries if e["result"] in RAN), None)
         if missing := next((e for e in entries if e["result"] == "unavailable" and e["tree"] == self.tree), None):
-            return Gate(gate, "unavailable", f"It could not be run: {missing['detail']}")
-        if latest := next((e for e in entries if e["result"] in RAN), None):
-            return Gate(gate, "pending", f"The last result, {latest['result']}, is {self.at(latest)} and does not cover what is here now")
-        return Gate(gate, "pending", "There is no saved result" + (f", because the saved file {self.evidence.lost}" if self.evidence.lost else ""))
+            return Gate(gate, "unavailable", f"It could not be run: {missing['detail']}" + (
+                f". The last result that there is, {latest['result']}, is {self.at(latest)}" if latest else ""))
+        tried = next((e for e in entries if e["result"] == "unavailable" and (not latest or e["at"] > latest["at"])), None)
+        later = f". The last attempt, {self.at(tried)}, could not be run: {tried['detail']}" if tried else ""
+        if latest:
+            return Gate(gate, "pending", f"The last result, {latest['result']}, is {self.at(latest)} and does not cover what is here now{later}")
+        return Gate(gate, "pending", "There is no saved result" + (
+            f", because the saved file {self.evidence.lost}" if self.evidence.lost else "") + later)
 
     def listed(self):
         """The checks that the base branch asks for. Read from there, because the work must not change its own."""
@@ -389,21 +426,35 @@ class Resume:
         return Gate(CHECKS, entry["result"], f"{self.at(entry)}: {entry['detail']}")
 
     def review(self, gate, scope=None):
-        found = self.judge(gate, scope)
-        ran = [e for e in self.entries(gate) if e["result"] in RAN]
+        found, entries = self.judge(gate, scope), self.entries(gate)
+        ran = [e for e in entries if e["result"] in RAN]
+        tried = next((e for e in entries if e["result"] == "unavailable" and e["tree"] == self.tree), None)
+        if tried and ran and tried["at"] > ran[0]["at"] and (found.findings or found.reworded):
+            found.text += f". A later attempt could not be run: {tried['detail']}"
         # Only uncommitted work is left to review if the rest was, unless everything has to be held against another text.
         rest = self.dirty and self.fork and not found.reworded and self.cover(ran, self.tree_at(self.head), self.head) is not None
         found.since = self.head if rest else self.fork
         return found
+
+    def history(self):
+        """The files at each commit since the base, newest first."""
+        return (git("log", "--format=%T", self.head, "--not", self.fork, cwd=self.root, check=False) or "").split()
 
     def judge(self, gate, scope):
         entries = self.entries(gate)
         ran = [e for e in entries if e["result"] in RAN]
         path = self.cover(ran, self.tree, None if self.dirty else self.head) if self.fork else None
         if path:
-            left = [f for n, e in enumerate(path) for f in self.left_on(ran, e["tree"], tip=n == 0)]
+            # Together they span every commit since the base, so a finding on any of those has to be settled, also if a wide review on
+            # top did not raise it again. One on files that were changed before they were committed is not in there.
+            left = []
+            for tree in dict.fromkeys([*(e["tree"] for e in path), *self.history()]):
+                left += [f for f in self.left_on(ran, tree, tip=tree in (self.tree, path[0]["tree"])) if f not in left]
             if left:
                 return Gate(gate, "failed", f"{len(left)} unresolved, from the review {self.at(path[0])}", left)
+            # A retry on these files may have reached no reviewer. Keep the prior result as context only.
+            if any(e["result"] == "unavailable" and e["tree"] == self.tree and e["at"] > path[0]["at"] for e in entries):
+                return self.unproven(gate, entries)
             if other := next((e["scope"] for e in path if e.get("scope") and self.id not in e["scope"]), None):
                 found = Gate(gate, "pending", f"It was held against {', '.join(map(self.tracker.ref, sorted(other)))}, not against {self.tracker.ref(self.id)}")
                 found.reworded = True
@@ -476,7 +527,7 @@ class Resume:
             trouble = error
         if self.tracker.kind != "github":
             return Gate(name, "skipped", "This tracker has none"), tickets, trouble
-        return approval_now(self.id, labels, self.saved.get("approval")), tickets, trouble
+        return approval_now(self.id, labels, self.saved), tickets, trouble
 
     def ask_issue(self):
         """(hold, approval, tickets, issues), all from now. What the issue itself says counts also if its tickets cannot be read."""
@@ -556,8 +607,8 @@ class Resume:
         if pr["state"] == "CLOSED":
             return Gate(PR, "failed", f"{pr['url']} was closed without merging")
         if pr["state"] == "MERGED":
-            return Gate(PR, "passed", f"{pr['url']} was merged") if same and not self.dirty else Gate(
-                PR, "pending", f"{pr['url']} was merged at {there}, without what is here now")
+            return Gate(PR, "passed", f"{pr['url']} was merged", state="MERGED") if same and not self.dirty else Gate(
+                PR, "pending", f"{pr['url']} was merged at {there}, without what is here now", state="MERGED")
         if same:
             return Gate(PR, "passed", f"{what} is at {there}")
         if self.ancestor(pr["headRefOid"], self.head):
@@ -595,14 +646,18 @@ class Resume:
                 latest[(review["author"] or {}).get("login", "a deleted account")] = review
         states = [r["state"] for r in latest.values()]
         if "CHANGES_REQUESTED" in states or pr["reviewDecision"] == "CHANGES_REQUESTED":
-            asked = {w: (r["commit"] or {}).get("oid") for w, r in latest.items() if r["state"] == "CHANGES_REQUESTED"}
+            asked = {w: (r.get("commit") or {}).get("oid") for w, r in latest.items() if r["state"] == "CHANGES_REQUESTED"}
             # Without a known commit it may be about what is here now.
             here = [w for w, oid in asked.items() if not oid or oid == self.head and not self.dirty]
             if here or not asked:
                 return Gate(REVIEWS, "failed", f"{', '.join(here) or 'A reviewer'} asked for changes")
             return Gate(REVIEWS, "pending", "; ".join(f"{w} asked for changes at {oid[:9]}" for w, oid in asked.items()) +
                         ", before what is here now")
-        if "APPROVED" in states and not any(r["state"] == "APPROVED" and r["commit"]["oid"] == self.head for r in latest.values()):
+        approved = {w: (r.get("commit") or {}).get("oid") for w, r in latest.items() if r["state"] == "APPROVED"}
+        if approved and not any(oid and oid == self.head for oid in approved.values()):
+            if unknown := [w for w, oid in approved.items() if not oid]:
+                return Gate(REVIEWS, "pending", f"GitHub does not say which commit {', '.join(unknown)} approved. Check whether it was "
+                            f"{pr['headRefOid'][:9]}, or have that approved again")
             return Gate(REVIEWS, "pending", "The approval is for an earlier commit")
         if pr["reviewDecision"] == "REVIEW_REQUIRED" or "DISMISSED" in states and "APPROVED" not in states:
             return Gate(REVIEWS, "pending", "The approval was withdrawn" if "DISMISSED" in states else "An approval is required")
@@ -702,7 +757,8 @@ class Resume:
     # --- what now -------------------------------------------------------------------
 
     def merged(self, gates):
-        return any(g.name == PR and g.result == "passed" and g.text.endswith("was merged") for g in gates)
+        """Whether the pull request was, with everything that is here."""
+        return any(g.name == PR and g.result == "passed" and g.state == "MERGED" for g in gates)
 
     def finished(self, gates):
         """A draft can be merged while tickets are left. Then Ralph goes on with those."""
@@ -732,6 +788,8 @@ class Resume:
         steps = [
             ("hold", "failed", "Stop, and take it to the user, with any finding above. Only they remove the label or reopen the issue."),
             ("approval", "failed", "Stop, and ask the user. Only they can approve it again."),
+            ("approval", "pending", f"Stop, and ask the user whether they still want this. Then they label it `{AGENT}`, or you save their "
+             f"answer with `{here} authorize {self.id} --user-decided`."),
             *([(PR, "passed", f"Go on with {go_on}, which builds what is left after the merge.")] if self.merged(gates) else []),
             (PR, "failed", "Stop, and ask the user what to do about the pull request. Do not open another."),
             (CHECKS, "failed", f"Go on with {go_on}." if running else f"Fix what fails, then run {check}."),
@@ -894,13 +952,20 @@ def settle(root, args):
     print(f"{args.id} {args.state}")
 
 
+def authorize(root, args):
+    if not args.user_decided:
+        raise Failure("only the user can confirm that they want this. Ask, then use --user-decided")
+    Evidence(root, open_tracker(root, args.issue).id).requested()
+    print("authorized")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    made = {name: commands.add_parser(name) for name in ("resume", "checks", "record", "settle")}
+    made = {name: commands.add_parser(name) for name in ("resume", "checks", "record", "settle", "authorize")}
     for name, p in made.items():
         p.add_argument("issue", help="the issue's number, or the spec's folder in .scratch/")
-        if name != "settle":
+        if name not in ("settle", "authorize"):
             p.add_argument("--base", help="the branch it goes into (default: the saved one, or the default branch)")
     made["checks"].add_argument("--run", dest="commands", action="append", metavar="COMMAND",
                                 help=f"instead of the checks in {worktree.CONFIG}; repeatable")
@@ -914,10 +979,11 @@ def main():
     made["settle"].add_argument("id")
     made["settle"].add_argument("state", choices=["fixed", "rejected"])
     made["settle"].add_argument("--note", required=True, help="what was done, or the evidence against the finding")
-    for name in ("record", "settle"):
+    for name in ("record", "settle", "authorize"):
         made[name].add_argument("--user-decided", action="store_true", help="the user made this decision")
     args = parser.parse_args()
-    act = {"resume": lambda root, args: Resume(root, args.issue, args.base).show(), "checks": run_checks, "record": record, "settle": settle}
+    act = {"resume": lambda root, args: Resume(root, args.issue, args.base).show(), "checks": run_checks, "record": record, "settle": settle,
+           "authorize": authorize}
     try:
         sys.exit(act[args.command](primary(), args))
     except (Failure, TrackerError, OSError, worktree.Failure, cross_review.Failure) as error:
