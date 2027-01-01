@@ -1582,6 +1582,7 @@ class Daily(Factory):
         self.scheduler()
         self.assertIn("is off", self.switch("status"))
         self.config(commit=True, daily={"start": "01:30"})
+        self.env["SSH_TTY"] = "/dev/pts/42"
         output = self.switch("on")
         self.assertIn("Next start: TOMORROW", output)
         self.assertNotIn("logged in", output)
@@ -1589,6 +1590,8 @@ class Daily(Factory):
         self.assertIn("OnCalendar=*-*-* 01:30:00\nPersistent=true", timer.read_text())
         self.assertIn('"daily" "run" "--scheduled"', service.read_text())
         self.assertIn(f"WorkingDirectory={self.repo}\n", service.read_text())
+        self.assertIn('Environment="DEV_FACTORY_SSH=1"', service.read_text())
+        self.assertNotIn("/dev/pts/42", service.read_text())
         self.assertNotIn("gh-secret", service.read_text())
         if shutil.which("systemd-analyze"):
             env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or str(self.tmp)}
