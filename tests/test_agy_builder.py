@@ -15,7 +15,7 @@ NEON, ASTRA = "gemini-4-neon-high", "gpt-6.3-astra"
 
 # A builder proposes one command, sees its result, and then finishes. A reader answers at once.
 AGY = r'''#!/usr/bin/env python3
-import json, os, sys
+import fcntl, json, os, sys
 from pathlib import Path
 args, fake = sys.argv[1:], Path(sys.argv[0]).resolve().parent.parent / "fake"
 if args[:2] == ["login", "--status"]:
@@ -28,7 +28,7 @@ STEPS = {
     "build": ("echo fixed > app.py; echo x > made-$(date +%s%N).py", DONE),
     "reproduce": ("mkdir -p tests; echo fails > tests/test_bug.py",
                   {"status": "reproduced", "command": "! grep -q BUG app.py", "explanation": "WHY"}),
-    "accept": ("echo tried > trial", {"results": [{"id": f"S{n}", "result": "passed", "evidence": "ran"} for n in (1, 2)]})}
+    "accept": ("echo tried > trial; mkdir -p .git", {"results": [{"id": f"S{n}", "result": "passed", "evidence": "ran"} for n in (1, 2)]})}
 READS = {
     "outdated": ("notes", {"notes": ["TIDIED"], "outdated": []}),
     "send_back": ("preflight", {"kind": "bug" if "BUG REPORT" in prompt else "feature", "route": "build", "reason": "small"}),
@@ -48,10 +48,16 @@ if agent == "dev-build":
         answer = {"action": "finish", "content": json.dumps(outcome)} if finished else {"action": "run", "content": command}
 else:
     role, answer = next(found for mark, found in READS.items() if f'"{mark}"' in schema)
-with open(fake / "agy-log", "a") as log:
+with open(fake / "agy-log", "a+") as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    log.seek(0)
+    count = sum(json.loads(line)["role"] == role for line in log)
     log.write(json.dumps({"role": role, "agent": agent, "args": args, "prompt": prompt, "cwd": os.getcwd(), "env": dict(os.environ),
         "settings": json.loads(Path(option("--settings")).read_text()),
+        "profile": Path(f".agents/agents/{agent}.md").read_text(),
         "files": sorted(str(p) for p in Path(".").rglob("*") if p.is_file())}) + "\n")
+if (fake / "agy-fails").exists() and count in json.loads((fake / "agy-fails").read_text()).get(role, []):
+    sys.exit("503 service unavailable")
 print(json.dumps({"event": "init", "init": {}}))
 print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": answer}}))
 '''
@@ -73,6 +79,10 @@ class Agy:
     def asked(self, *roles):
         return [c for c in self.lines("agy-log") if c["role"] in roles]
 
+    def agy_fails(self, **calls):
+        """Which calls of each role fail, counted from 0."""
+        (self.fake / "agy-fails").write_text(json.dumps({role: list(numbers) for role, numbers in calls.items()}))
+
     def check_contained(self, *builders):
         """No agy process ran in the repo or with a credential, and a builder had nothing but the definition of its agent."""
         self.assertTrue(self.asked(*builders))
@@ -86,6 +96,9 @@ class Agy:
                 self.assertIn(rule, call["settings"]["permissions"]["deny"])
             if call["agent"] == "dev-build":
                 self.assertEqual(call["files"], [".agents/agents/dev-build.md"])
+                profile = dict(line.split(": ", 1) for line in call["profile"].split("---")[1].strip().splitlines())
+                self.assertEqual(set(profile), {"name", "description", "mainAgent", "subagent", "excludeDefaultComponents", "tools"})
+                self.assertEqual((json.loads(profile["tools"]), profile["excludeDefaultComponents"]), (["finish"], "true"))
                 self.assertEqual(call["settings"]["permissions"]["allow"], [])
                 self.assertIn("read_file(*)", call["settings"]["permissions"]["deny"])
             else:
@@ -159,6 +172,35 @@ class InRalph(Agy, test_ralph.Ralph):
         self.assertIn("has not agreed to a second provider", self.agy(code=1))
         self.assertEqual((self.asked("build"), self.lines("log")), ([], []))
 
+    def test_refuses_another_cross_reviewer(self):
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-other")
+        self.assertIn(f"cross-reviewed by {ASTRA} only, and dev.neonReviewModel is gpt-other", self.agy(code=1))
+        self.assertEqual((self.lines("agy-log"), self.lines("log")), ([], []))
+
+    def test_continues_after_agy_failed_during_the_reviews(self):
+        def state():
+            return json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())
+        self.agy_fails(review=range(4))  # both reviewers, each tried twice
+        self.assertIn("503 service unavailable", self.agy(code=1))
+        stopped = state()
+        self.assertEqual((stopped["current"]["id"], stopped["current"]["attempts"]), ("2", 0))
+        self.assertEqual((stopped["model"], stopped["author"]), (NEON, "agy"))
+        kept, = self.work.glob("made-*.py")
+        self.assertEqual((self.subjects(), self.lines("log"), "pr" in self.github), ([], [], False))
+
+        self.agy()
+        self.assertIn("uncommitted changes are in the worktree", self.asked("build")[2]["prompt"])
+        self.assertEqual(self.subjects(), ["First (#2)", "Second (#3)"])
+        self.assertIn(kept.name, self.git("show", "--name-only", "--format=", "HEAD~1", cwd=self.work).splitlines())
+        self.check_contained("build", "review")
+        self.assertEqual(len(self.asked("review")), 8)
+        cross, = self.lines("log")
+        self.assertEqual((cross["role"], cross["cli"]), ("cross", "codex"))
+        finished = state()
+        review = finished["finish"]["review"]
+        self.assertEqual((finished["current"], finished["model"], finished["author"]), (None, NEON, "agy"))
+        self.assertEqual((review["provider"], review["model"], review["effort"]), ("OpenAI", ASTRA, "high"))
+
     def test_is_never_chosen_unasked(self):
         result = fakes.run_script(test_ralph.SCRIPT, ("run", "1", "--ticket", "2"), self.repo, self.env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -193,6 +235,21 @@ class InFactory(Agy, test_factory.Factory):
         self.assertNotEqual(trial["args"][trial["args"].index("--chdir") + 1], str(self.folder()))
         self.assertIn("2 of 2 acceptance scenarios passed", self.github["pr"]["body"])
 
+    def test_acceptance_gets_no_git_data_even_when_tried_again(self):
+        self.issues({"1": self.labelled()})
+        self.agy_fails(accept=[1, 2, 3])  # after its command ran, so the second try finds a .git in the same copy
+        self.queued()
+
+        def git_mounts(call):
+            args = call["args"]
+            return [args[n + 1] for n, arg in enumerate(args) if arg in ("--bind", "--ro-bind") and Path(args[n + 1]).name == ".git"]
+        trials = [c for c in self.lines("contained") if "echo tried" in c["command"]]
+        self.assertEqual(len(trials), 2)
+        self.assertEqual(trials[0]["args"], trials[1]["args"])
+        self.assertEqual([git_mounts(c) for c in trials], [[], []])
+        build = next(c for c in self.lines("contained") if "made-" in c["command"])
+        self.assertEqual(git_mounts(build), [str(self.repo / ".git"), str(self.folder() / ".git")])
+
     def test_a_draft_is_cross_reviewed_by_codex(self):
         self.issues({"1": self.labelled(test_factory.SPEC)})
         self.queued(code=2)
@@ -210,6 +267,7 @@ class Bug(InFactory):
     TEMPLATE_KEY = "factory_bugs"
     TEMPLATE_BUILDER = staticmethod(test_factory._build_bugs_template)
     test_a_queued_feature_goes_through_preflight_scenarios_and_acceptance = None
+    test_acceptance_gets_no_git_data_even_when_tried_again = None
     test_a_draft_is_cross_reviewed_by_codex = None
     test_queue_refuses_another_model_or_effort = None
 

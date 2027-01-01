@@ -456,9 +456,12 @@ class Ralph:
             raise Stop(problem)
         config = git("show", f"{self.base}:docs/agents/reviewers.md", cwd=self.root, check=False) or ""
         try:
-            cross_review.opus_fallback("agy", cross_review.choose("agy", containment.AGY_MODEL, config, config))
+            reviewer = cross_review.choose("agy", containment.AGY_MODEL, config, config)
+            cross_review.opus_fallback("agy", reviewer)
         except cross_review.NotRun as error:
             raise Stop(f"--builder agy needs Codex for its cross-review: {error}")
+        if reviewer[1] != agy_builder.REVIEWER:
+            raise Stop(f"--builder agy is cross-reviewed by {agy_builder.REVIEWER} only, and dev.neonReviewModel is {reviewer[1]}")
         if not cross_review.codex_can_read():
             raise Stop("--builder agy needs Codex for its cross-review, and Codex's sandbox does not work. See setup")
         good, why = sandbox_check.check("agy")
@@ -736,8 +739,8 @@ class Ralph:
             def run(command):
                 note(f"$ {command}")
                 try:
-                    code, out, err = watch(containment.bwrap(command, place, readable, tmp=own), place, env, silent=silent,
-                                           limit=left(), hold=self.lock, keep=2 * agy_builder.OUTPUT)
+                    argv = containment.bwrap(command, place, readable, tmp=own, include_git=place == self.work)
+                    code, out, err = watch(argv, place, env, silent=silent, limit=left(), hold=self.lock, keep=2 * agy_builder.OUTPUT)
                     result = f"Exit code {code}\n{out}{err}"
                 except TimedOut as error:
                     left()  # that was the whole attempt's time, not just this command's

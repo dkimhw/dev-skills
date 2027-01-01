@@ -10,6 +10,7 @@ from pathlib import Path
 import cross_review
 from containment import AGY_MODEL, NoAnswer
 
+REVIEWER = "gpt-6.3-astra"  # the only model that dev.neonReviewModel may name for this builder
 RULES = Path(__file__).resolve().parent.parent / "prompts/agy.md"
 OUTPUT = 30_000  # characters of a command, and of its result, that are shown to the agent
 HISTORY = 150_000  # characters of earlier steps

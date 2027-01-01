@@ -57,11 +57,11 @@ It refuses to start without a working sandbox. `--dangerously-skip-sandbox` exis
 
 ### Building with Gemini Neon High
 
-`--builder agy` builds and does the per-ticket reviews with `gemini-4-neon-high` through the Antigravity CLI. It is used only when named, accepts no other model, and never switches to another provider. A Codex model does the cross-review. Before starting it needs all of these, and stops if one is missing:
+`--builder agy` builds and does the per-ticket reviews with `gemini-4-neon-high` through the Antigravity CLI. It is used only when named, accepts no other model, and never switches to another provider. `gpt-6.3-astra` does the cross-review through Codex. Before starting it needs all of these, and stops if one is missing:
 
 - `agy` and `codex` installed and logged in, and `bwrap` and Codex's sandbox working. `python3 <setup skill's folder>/scripts/sandbox_check.py agy` checks the login, model and containment with one short model call.
 - This repo's agreement to a second provider, on the base branch.
-- The reviewer, set in the clone with `git config --local dev.neonReviewModel gpt-6.3-astra`. It runs with high effort. `dev:cross-review` describes the optional quota fallback.
+- The reviewer, set in the clone with `git config --local dev.neonReviewModel gpt-6.3-astra`. Any other model is refused here. It runs with high effort. `dev:cross-review` describes the optional quota fallback.
 
 The builder has no tools. It runs in an empty temporary folder and proposes one shell command at a time. Ralph runs each in the same container as the checks, without network, credentials or the home folder, and sends back a shortened result. Each step is a new model call that carries the recent steps with it, so a ticket can take many calls. At most 200 steps count as one attempt.
 

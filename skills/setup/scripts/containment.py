@@ -362,10 +362,12 @@ def agy_answer(code, out, err):
     raise NoAnswer((reason or (lines[-1] if lines else "no complete structured result"))[:300])
 
 
-def bwrap(command, root, readable=(), network=False, masked=(), tmp=None):
+def bwrap(command, root, readable=(), network=False, masked=(), tmp=None, include_git=True):
     """Contain a shell command that an agent may have had a hand in, such as the repo's own tests. Linux only. Its /tmp is
-    in memory, or the folder `tmp`, which it sees only as /tmp."""
-    root, home, git = Path(root).resolve(), Path.home().resolve(), git_folder(root)
+    in memory, or the folder `tmp`, which it sees only as /tmp. Without `include_git`, a `.git` in `root` is not trusted: it is
+    neither followed nor mounted. That is for copies, where only an agent can have made one."""
+    root, home = Path(root).resolve(), Path.home().resolve()
+    git = git_folder(root) if include_git else None
     args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     args += ["--bind", str(tmp), "/tmp"] if tmp else ["--tmpfs", "/tmp"]
     for folder in [*HIDDEN, str(home)]:
@@ -375,7 +377,7 @@ def bwrap(command, root, readable=(), network=False, masked=(), tmp=None):
     for path in [*(Path(p).expanduser() for p in readable), *([git] if git else [])]:
         args += ["--ro-bind", str(path), str(path)]
     args += ["--bind", str(root), str(root)]
-    if (root / ".git").exists():
+    if include_git and (root / ".git").exists():
         args += ["--ro-bind", str(root / ".git"), str(root / ".git")]
     for path in masked:
         args += ["--ro-bind", "/dev/null", str(path)]

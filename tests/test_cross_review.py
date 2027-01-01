@@ -483,6 +483,11 @@ class Neon(CrossReview):
         self.diff("--restart", author="claude")
         self.assertNotIn("--effort", self.calls()[-1]["args"])
 
+    def test_a_review_outside_ralph_may_use_another_codex_model(self):
+        self.git("config", "--local", "dev.neonReviewModel", "gpt-other")
+        result, = self.neon()["results"]
+        self.assertEqual((result["model"], result["effort"]), ("gpt-other", "high"))
+
     def test_neon_spec(self):
         spec = self.tmp / "neon.md"
         spec.write_text("Build it.")
