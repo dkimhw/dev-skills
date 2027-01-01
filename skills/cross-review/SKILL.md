@@ -15,7 +15,11 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 For Codex-authored specs and diffs, install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) and run `agy login`. Choose a Gemini ID from `agy models` or select Claude Opus 5.5 High through Antigravity with `git config --local dev.antigravityReviewModel claude-opus-5-5-high`.
 
-The login check and the review run `agy` with the same cleaned environment, which keeps the session's D-Bus and SSH connection variables so that `agy` can find its login. If the review says Antigravity is unavailable, run `agy login --status` in the session that started it. For Factory's nightly run, that is the session where `daily on` was run: once the status succeeds there, run `daily on` again.
+The login check and the review run `agy` with the same cleaned environment, which keeps the session's D-Bus and SSH connection variables so that `agy` can find its login. If the review says Antigravity is unavailable, run `agy login --status` in the session that started it. For Factory's nightly run, that is the session where `daily on` was run.
+
+Once the status succeeds there, the nightly schedule may need turning on again to pick up that session. **Only the user turns it on**: a successful login check is not a request. Tell them what a run does and that it spends plan or API credit each night, and run `daily on` only when they then ask for it.
+
+`daily on` rewrites the schedule and keeps no options from the old one. Before running it, read the `dev-factory-*.service` file in `~/.config/systemd/user` (or `$XDG_CONFIG_HOME/systemd/user`) whose `WorkingDirectory` is this clone. Pass the `--builder`, `--model` and `--base` values from its `ExecStart` again, leaving out any it does not have. Set the same variables as its `Environment` lines, except `PATH` and the `SSH_` ones, which come from the current session. Change an option only if the user asks.
 
 For Neon-authored work, choose a Codex model with `git config --local dev.neonReviewModel gpt-6.3-astra`. The reviewer runs with high reasoning effort. If Codex cannot confirm the selected model and effort, report the review as `not run`.
 
