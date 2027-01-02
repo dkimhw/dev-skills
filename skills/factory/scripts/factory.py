@@ -362,6 +362,10 @@ class Factory(Rework):
         job = self.job or {"builder": None, "model": None, "effort": None}
         if job["builder"]:
             builder, model = job["builder"], None
+        # A Neon model ID and effort select the same tier. Only combine options
+        # from the same source so explicit contradictions still fail validation.
+        if builder == "agy" and job["effort"]:
+            model = None
         model, effort = job["model"] or model, job["effort"]
         pin = self.pinned(self.number)
         if not pin:
@@ -371,6 +375,8 @@ class Factory(Rework):
         if self.automatic and not pin.get("resolved") and not Build.has_work(self.root, pin["base"], pin["branch"]):  # it may still go to either, as on its first try
             pin = {"builder": None, "model": self.automatic["model"], "effort": pin["effort"]}
         same = builder in (None, pin["builder"])
+        if pin["builder"] == "agy" and job["builder"] in (None, "agy") and (job["model"] or effort):
+            return {"builder": "agy", "model": job["model"], "effort": effort}
         if not same or model not in (None, pin["model"]):
             say(f"  Going on with {in_words(pin['builder'], pin['model'])}, which this build started with")
         return {"builder": pin["builder"], "model": pin["model"], "effort": effort if effort and same else pin["effort"],

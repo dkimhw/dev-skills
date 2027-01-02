@@ -1208,10 +1208,11 @@ class Ralph:
             return self.do_merge(item)
         title, given = item["title"], {f["id"] for f in item["findings"]}
         say(title)
-        reason = None
+        reason, committed = None, False
         try:
             if self.build(item):
                 self.commit(title, self.state["current"], [f"Ralph-Fix: {item['id']}"])
+                committed = True
                 if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
                     self.state["finish"]["head"] = self.head()
                     self.state["finish"].get("review", {})["until"] = self.head()
@@ -1220,7 +1221,7 @@ class Ralph:
             branch = self.set_aside(item["id"])
             reason += f"\nThe unfinished fix is on the local branch `{branch}`." if branch else ""
         current = self.state["current"]
-        kept = self.keep(current, title=title, reason=reason)
+        kept = self.keep(current, title=title, reason=reason, committed=committed)
         kept["findings"] = [f for f in kept["findings"] if f["id"] not in given]  # those are reported by the cross-review
         self.state["finish"].setdefault("fixes", []).append(kept)
         self.close_current()
@@ -1616,7 +1617,8 @@ class Ralph:
 
     def authors(self):
         """A branch can contain tickets built at different Neon tiers."""
-        models = dict.fromkeys(run["model"] for work in self.works() for run in work.get("runs", []) if run.get("completed"))
+        models = dict.fromkeys(run["model"] for work in self.works() if work.get("committed", not work.get("reason"))
+                               for run in work.get("runs", []) if run.get("completed"))
         return ", ".join(models) or self.state["model"] or "an unrecorded model"
 
     def tidy(self):

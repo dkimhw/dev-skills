@@ -373,6 +373,31 @@ class Bug(InFactory):
         self.assertIn("## The bug", self.github["pr"]["body"])
 
 
+class Routing(unittest.TestCase):
+    def test_queued_tier_replaces_inherited_neon_tier(self):
+        sys.path.insert(0, str(test_factory.SCRIPT.parent))
+        import factory
+        worker = factory.Factory.__new__(factory.Factory)
+        worker.number = "1"
+        for inherited, level in ((NEON, "medium"), (MEDIUM, "high")):
+            worker.args = SimpleNamespace(command="run", builder="agy", model=inherited)
+            worker.job = {"builder": None, "model": None, "effort": level}
+            for pin in (None, {"builder": "agy", "model": inherited, "effort": None, "resolved": True}):
+                worker.pinned = mock.Mock(return_value=pin)
+                choice = worker.choice()
+                self.assertEqual(choice, {"builder": "agy", "model": None, "effort": level})
+                self.assertIsNone(agy_builder.refused(SimpleNamespace(**choice)))
+
+    def test_author_credits_exclude_abandoned_and_empty_fixes(self):
+        import ralph
+        builder = ralph.Ralph.__new__(ralph.Ralph)
+        builder.works = lambda: [
+            {"runs": [{"completed": True, "model": MEDIUM}]},
+            {"reason": "rolled back", "runs": [{"completed": True, "model": NEON}]},
+            {"committed": False, "runs": [{"completed": True, "model": NEON}]}]
+        self.assertEqual(builder.authors(), MEDIUM)
+
+
 class Driving(unittest.TestCase):
     def drive(self, *answers, run=lambda command: "fine", valid=lambda o: o == {"ok": True}, **options):
         self.prompts, left = [], list(answers)
