@@ -388,6 +388,21 @@ class Routing(unittest.TestCase):
                 self.assertEqual(choice, {"builder": "agy", "model": None, "effort": level})
                 self.assertIsNone(agy_builder.refused(SimpleNamespace(**choice)))
 
+    def test_other_scheduler_options_do_not_change_a_neon_pin(self):
+        sys.path.insert(0, str(test_factory.SCRIPT.parent))
+        import factory
+        worker = factory.Factory.__new__(factory.Factory)
+        worker.number = "1"
+        pin = {"builder": "agy", "model": NEON, "effort": None, "resolved": True}
+        worker.pinned = mock.Mock(return_value=pin)
+        for builder in ("claude", "codex", None):
+            worker.args = SimpleNamespace(command="run", builder=builder, model=None)
+            for model, effort in (("sonnet", None), (None, "low"), (None, "medium"), (None, "xhigh")):
+                worker.job = {"builder": None, "model": model, "effort": effort}
+                self.assertEqual(worker.choice(), pin)
+            worker.job = {"builder": "agy", "model": None, "effort": "medium"}
+            self.assertEqual(worker.choice(), worker.job)
+
     def test_author_credits_exclude_abandoned_and_empty_fixes(self):
         import ralph
         builder = ralph.Ralph.__new__(ralph.Ralph)
