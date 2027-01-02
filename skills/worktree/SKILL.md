@@ -27,6 +27,7 @@ The worktree is outside the folder this session started in, so the CLI may refus
 
 - **Claude Code**: `/add-dir <path>` for this session, or start with `claude --add-dir ../<repo>-worktrees`. To allow it every time, add `../<repo>-worktrees` to `permissions.additionalDirectories` in the settings.
 - **Codex**: start with `codex -C <path>`, or `--add-dir <path>`.
+- **Antigravity CLI**: start with `agy --add-dir <path>` or run `agy` inside the worktree.
 
 ## List
 

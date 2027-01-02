@@ -1,7 +1,7 @@
 {
   "name": "dev",
   "version": "0.3.0",
-  "description": "Software engineering skills that take work from idea to reviewed code, in Claude Code or Codex.",
+  "description": "Software engineering skills that take work from idea to reviewed code, in Claude Code, Codex or Antigravity CLI.",
   "author": {
     "name": "David Kim"
   },
