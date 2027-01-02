@@ -1,4 +1,4 @@
-"""Building with Gemini Neon High through the Antigravity CLI.
+"""Building with Gemini Neon through the Antigravity CLI.
 
 The agent never touches the files. Each turn is a new agy process without tools, in an empty folder, that answers with one
 step: a command, which ralph runs in the container it also uses for checks, or the final answer. What is known between turns
@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 import cross_review
+import reasoning
 from containment import AGY_MODEL, NoAnswer
 
 REVIEWER = "gpt-6.3-astra"  # the only model that dev.neonReviewModel may name for this builder
@@ -27,10 +28,11 @@ def refused(args):
     """Why these options cannot be used with agy, or None."""
     if getattr(args, "builder", None) != "agy":
         return None
-    if args.model not in (None, AGY_MODEL):
-        return f"--builder agy builds with {AGY_MODEL} only, not {args.model}"
-    if (effort := getattr(args, "effort", None)) not in (None, "high"):
-        return f"--builder agy builds with {AGY_MODEL}, which has high effort, not {effort}"
+    effort = getattr(args, "effort", None)
+    if args.model not in (None, AGY_MODEL, reasoning.NEON["medium"]) or effort not in (None, "medium", "high"):
+        return f"--builder agy accepts {AGY_MODEL} or {reasoning.NEON['medium']} and medium or high effort"
+    if args.model and effort and args.model != reasoning.NEON[effort]:
+        return f"{args.model} conflicts with --effort {effort}"
     if getattr(args, "dangerously_skip_sandbox", False):
         return "--builder agy does not work without its sandbox"
     return None

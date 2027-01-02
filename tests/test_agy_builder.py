@@ -14,6 +14,7 @@ for folder in ("setup", "cross-review", "ralph"):
 import agy_builder  # noqa: E402
 import containment  # noqa: E402
 
+MEDIUM, LOW = "gemini-4-neon-medium", "gemini-4-neon-low"
 NEON, ASTRA = "gemini-4-neon-high", "gpt-6.3-astra"
 
 # A builder proposes one command, sees its result, and then finishes. A reader answers at once.
@@ -66,15 +67,9 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured
 '''
 
 
-def with_effort(agent):
-    """The fake codex, saying which model and effort it ran with, as a cross-review of agy's work requires."""
-    return agent.replace('print("model: gpt-x", file=sys.stderr)', '''value = lambda *names: next((args[args.index(n) + 1] for n in names if n in args), "default")
-    print(f"--------\\nmodel: {value('-m')}\\nreasoning effort: {value('--effort')}\\n--------", file=sys.stderr)''')
-
-
 class Agy:
     def prepare_agy(self, agent):
-        for name, text in (("agy", AGY), ("codex", with_effort(agent))):
+        for name, text in (("agy", AGY), ("codex", agent)):
             (self.tools / name).write_text(text)
             (self.tools / name).chmod(0o755)
         self.git("config", "--local", "dev.neonReviewModel", ASTRA)
@@ -86,11 +81,15 @@ class Agy:
         """Which calls of each role fail, counted from 0."""
         (self.fake / "agy-fails").write_text(json.dumps({role: list(numbers) for role, numbers in calls.items()}))
 
+    def models(self, role):
+        return [c["args"][c["args"].index("--model") + 1] for c in self.asked(role)]
+
     def check_contained(self, *builders):
         """No agy process ran in the repo or with a credential, and a builder had nothing but the definition of its agent."""
         self.assertTrue(self.asked(*builders))
         for call in self.lines("agy-log"):
-            self.assertEqual(call["args"][call["args"].index("--model") + 1], NEON)
+            expected = {"build": MEDIUM, "reproduce": MEDIUM, "preflight": MEDIUM, "accept": MEDIUM, "notes": LOW}
+            self.assertEqual(call["args"][call["args"].index("--model") + 1], expected.get(call["role"], NEON))
             self.assertNotIn("gh-secret", json.dumps(call["env"]))
             self.assertFalse(Path(call["cwd"]).is_relative_to(self.repo))
             self.assertFalse(Path(call["cwd"]).is_relative_to(self.tmp / "repo-worktrees"))
@@ -143,12 +142,23 @@ class InRalph(Agy, test_ralph.Ralph):
         saved = json.loads((self.repo / ".git/dev-ralph/1/state.json").read_text())["finish"]["review"]
         self.assertEqual((saved["provider"], saved["model"], saved["effort"]), ("OpenAI", ASTRA, "high"))
         body = self.github["pr"]["body"]
-        for text in (f"Built by {NEON}", f"Cross-provider review by {ASTRA}", "TIDIED"):
+        for text in (f"Built by {MEDIUM}", f"Cross-provider review by {ASTRA}", "TIDIED"):
             self.assertIn(text, body)
+
+    def test_risk_escalates_even_with_medium_selected(self):
+        self.issues({"2": {"title": "Check tenant isolation"}, "3": {"title": "Add button", "blockers": [2]}})
+        self.agy("--effort", "medium")
+        self.assertEqual(self.models("build"), [NEON, NEON, MEDIUM, MEDIUM])
+        self.assertEqual(set(self.models("review")), {NEON})
+        status = self.status()
+        self.assertIn(f"Built by {NEON}, {MEDIUM}", self.github["pr"]["body"])
+        for text in (NEON, MEDIUM, "Cross-review 1", ASTRA):
+            self.assertIn(text, status)
 
     def test_the_vitest_guard_reaches_its_commands_and_not_the_checks(self):
         self.git("config", "--local", "dev.ralphSerialVitest", "true")
         self.agy("--ticket", "2", "--model", NEON)
+        self.assertEqual(self.models("build"), [NEON, NEON])
         for call in self.lines("contained"):
             self.assertEqual("made-" in call["command"], "NODE_OPTIONS" in call["env"])
             if "NODE_OPTIONS" in call["env"]:
@@ -156,7 +166,9 @@ class InRalph(Agy, test_ralph.Ralph):
                 self.assertIn(str(test_ralph.ROOT / "skills/ralph/scripts/serial-vitest.cjs"), call["args"])
 
     def test_refuses_options_that_do_not_belong_to_it(self):
-        self.assertIn(f"{NEON} only", self.agy("--model", "opus", code=2))
+        self.assertIn(NEON, self.agy("--model", "opus", code=2))
+        self.assertIn("conflicts", self.agy("--model", MEDIUM, "--effort", "high", code=2))
+        self.assertIn(NEON, self.agy("--effort", "xhigh", code=2))
         self.assertIn("without its sandbox", self.agy("--dangerously-skip-sandbox", code=2))
         self.assertEqual(self.lines("agy-log"), [])
 
@@ -219,7 +231,7 @@ class InRalph(Agy, test_ralph.Ralph):
         self.assertIn("503 service unavailable", self.agy(code=1))
         stopped = state()
         self.assertEqual((stopped["current"]["id"], stopped["current"]["attempts"]), ("2", 0))
-        self.assertEqual((stopped["model"], stopped["author"]), (NEON, "agy"))
+        self.assertEqual((stopped["model"], stopped["author"]), (MEDIUM, "agy"))
         kept, = self.work.glob("made-*.py")
         self.assertEqual((self.subjects(), self.lines("log"), "pr" in self.github), ([], [], False))
 
@@ -233,7 +245,7 @@ class InRalph(Agy, test_ralph.Ralph):
         self.assertEqual((cross["role"], cross["cli"]), ("cross", "codex"))
         finished = state()
         review = finished["finish"]["review"]
-        self.assertEqual((finished["current"], finished["model"], finished["author"]), (None, NEON, "agy"))
+        self.assertEqual((finished["current"], finished["model"], finished["author"]), (None, MEDIUM, "agy"))
         self.assertEqual((review["provider"], review["model"], review["effort"]), ("OpenAI", ASTRA, "high"))
 
     def resume(self, code):
@@ -279,6 +291,13 @@ class InFactory(Agy, test_factory.Factory):
         out = self.factory("1", code=code)  # the run itself names codex
         self.assertEqual({c["role"] for c in self.lines("log")} - {"cross", "review"}, set(), out)
         return out
+
+    def test_acceptance_keeps_the_high_risk_author(self):
+        self.issues({"1": self.labelled(body="Update auth permissions")})
+        self.queued()
+        self.assertEqual(self.models("build"), [NEON, NEON])
+        self.assertEqual(self.models("accept"), [MEDIUM, MEDIUM])
+        self.assertIn(f"Built by {NEON}", self.github["pr"]["body"])
 
     def test_a_queued_feature_goes_through_preflight_scenarios_and_acceptance(self):
         self.issues({"1": self.labelled()})
@@ -338,6 +357,7 @@ class InFactory(Agy, test_factory.Factory):
 class Bug(InFactory):
     TEMPLATE_KEY = "factory_bugs"
     TEMPLATE_BUILDER = staticmethod(test_factory._build_bugs_template)
+    test_acceptance_keeps_the_high_risk_author = None
     test_a_queued_feature_goes_through_preflight_scenarios_and_acceptance = None
     test_acceptance_gets_no_git_data_even_when_tried_again = None
     test_a_draft_is_cross_reviewed_by_codex = None
@@ -351,6 +371,46 @@ class Bug(InFactory):
         self.assertEqual(len(self.asked("review")), 3)  # one confirms the bug
         self.assertEqual(self.git("show", "HEAD:app.py", cwd=self.folder()), "fixed")
         self.assertIn("## The bug", self.github["pr"]["body"])
+
+
+class Routing(unittest.TestCase):
+    def test_queued_tier_replaces_inherited_neon_tier(self):
+        sys.path.insert(0, str(test_factory.SCRIPT.parent))
+        import factory
+        worker = factory.Factory.__new__(factory.Factory)
+        worker.number = "1"
+        for inherited, level in ((NEON, "medium"), (MEDIUM, "high")):
+            worker.args = SimpleNamespace(command="run", builder="agy", model=inherited)
+            worker.job = {"builder": None, "model": None, "effort": level}
+            for pin in (None, {"builder": "agy", "model": inherited, "effort": None, "resolved": True}):
+                worker.pinned = mock.Mock(return_value=pin)
+                choice = worker.choice()
+                self.assertEqual(choice, {"builder": "agy", "model": None, "effort": level})
+                self.assertIsNone(agy_builder.refused(SimpleNamespace(**choice)))
+
+    def test_other_scheduler_options_do_not_change_a_neon_pin(self):
+        sys.path.insert(0, str(test_factory.SCRIPT.parent))
+        import factory
+        worker = factory.Factory.__new__(factory.Factory)
+        worker.number = "1"
+        pin = {"builder": "agy", "model": NEON, "effort": None, "resolved": True}
+        worker.pinned = mock.Mock(return_value=pin)
+        for builder in ("claude", "codex", None):
+            worker.args = SimpleNamespace(command="run", builder=builder, model=None)
+            for model, effort in (("sonnet", None), (None, "low"), (None, "medium"), (None, "xhigh")):
+                worker.job = {"builder": None, "model": model, "effort": effort}
+                self.assertEqual(worker.choice(), pin)
+            worker.job = {"builder": "agy", "model": None, "effort": "medium"}
+            self.assertEqual(worker.choice(), worker.job)
+
+    def test_author_credits_exclude_abandoned_and_empty_fixes(self):
+        import ralph
+        builder = ralph.Ralph.__new__(ralph.Ralph)
+        builder.works = lambda: [
+            {"runs": [{"completed": True, "model": MEDIUM}]},
+            {"reason": "rolled back", "runs": [{"completed": True, "model": NEON}]},
+            {"committed": False, "runs": [{"completed": True, "model": NEON}]}]
+        self.assertEqual(builder.authors(), MEDIUM)
 
 
 class Driving(unittest.TestCase):

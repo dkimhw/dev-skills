@@ -5,6 +5,8 @@ description: Answer a question from primary sources and save the findings as a c
 
 # Research
 
+Use High by default under the [reasoning effort policy](../reasoning.md).
+
 Give this to a background subagent if the CLI has them, so other work can carry on. Pass it the question, what the answer will be used to decide, and the rules below.
 
 1. **Use primary sources**: official docs, source code, specifications, first-party APIs. Follow a claim in a blog post or answer site back to the source that owns it. Prefer the version this repo uses; check its lockfile.

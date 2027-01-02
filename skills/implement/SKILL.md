@@ -5,6 +5,8 @@ description: Check that a ticket is ready and the right size, then build it test
 
 # Implement
 
+Use Medium by default under the [reasoning effort policy](../reasoning.md). Apply the shared risk checklist at pre-flight. Use High for risky or uncertain work and carry that choice through testing.
+
 Build one ticket. Check first, because a ticket that is vague or too big is cheaper to stop now than after the code exists.
 
 Read `docs/agents/issue-tracker.md` and `docs/agents/factory.json`. If they are missing, find the check commands yourself, say that `setup` would record them, and carry on.

@@ -5,6 +5,8 @@ description: Write up a settled idea as a spec and publish it to the project's t
 
 # Spec
 
+Use High by default under the [reasoning effort policy](../reasoning.md).
+
 Turn what has been agreed in this conversation into a spec someone could build from without having been here.
 
 Read `docs/agents/issue-tracker.md` to learn where to publish. If it is missing, ask the user to run `setup` first.

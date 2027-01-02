@@ -5,6 +5,8 @@ description: Build a throwaway prototype to answer a design question. Use when t
 
 # Prototype
 
+Use Medium by default under the [reasoning effort policy](../reasoning.md).
+
 A prototype is **throwaway code that answers a question**. The question decides the shape.
 
 ## Pick a branch

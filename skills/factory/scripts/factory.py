@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 import capacity  # noqa: E402
 import scratch  # noqa: E402
+import reasoning  # noqa: E402
 from approval import AGENT, APPROVAL, MARK, ORIGINAL, SPEC, Approved, Missing, Untrusted, Withdrawn, login, visible  # noqa: E402
 from build import PR_MARK, PROMPTS, SKILLS, TEXT, Build, checkout, choice, many, shape  # noqa: E402
 from daily import Daily  # noqa: E402
@@ -341,11 +342,11 @@ class Factory(Rework):
         if branch and git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=self.root, check=False) is None:
             return None  # it was deleted to start over
         if pin and branch:
-            if not pin.get("resolved") and used and author == pin["builder"]:  # what ralph recorded is exact, and an alias is not
+            if author != "agy" and not pin.get("resolved") and used and author == pin["builder"]:  # what ralph recorded is exact, and an alias is not
                 return {**pin, "model": used, "resolved": True}
             return pin
         if author and (branch or git("for-each-ref", f"refs/heads/{number}-*", cwd=self.root)):  # started by ralph, or before pins
-            return {"builder": author, "model": used, "effort": None, "resolved": bool(used)}
+            return {"builder": author, "model": None if author == "agy" else used, "effort": None, "resolved": bool(used)}
         return None
 
     def pin(self):
@@ -361,6 +362,10 @@ class Factory(Rework):
         job = self.job or {"builder": None, "model": None, "effort": None}
         if job["builder"]:
             builder, model = job["builder"], None
+        # A Neon model ID and effort select the same tier. Only combine options
+        # from the same source so explicit contradictions still fail validation.
+        if builder == "agy" and job["effort"]:
+            model = None
         model, effort = job["model"] or model, job["effort"]
         pin = self.pinned(self.number)
         if not pin:
@@ -369,7 +374,11 @@ class Factory(Rework):
         self.automatic = pin.get("automatic")
         if self.automatic and not pin.get("resolved") and not Build.has_work(self.root, pin["base"], pin["branch"]):  # it may still go to either, as on its first try
             pin = {"builder": None, "model": self.automatic["model"], "effort": pin["effort"]}
-        same = builder in (None, pin["builder"])
+        # Automatic selection only considers Claude and Codex. Its queued
+        # options cannot change a Neon pin unless the job names agy.
+        same = builder == pin["builder"] or (builder is None and pin["builder"] != "agy")
+        if pin["builder"] == "agy" and same and (job["model"] or effort):
+            return {"builder": "agy", "model": job["model"], "effort": effort}
         if not same or model not in (None, pin["model"]):
             say(f"  Going on with {in_words(pin['builder'], pin['model'])}, which this build started with")
         return {"builder": pin["builder"], "model": pin["model"], "effort": effort if effort and same else pin["effort"],
@@ -880,7 +889,7 @@ class Factory(Rework):
         return self.builder
 
     def ask(self, prompt, schema, folder, good=lambda answer: True):
-        return self.builder.consult(prompt, schema, folder, good)
+        return self.builder.consult(prompt, schema, folder, good, phase="plan" if schema is DRAFT else "assess")
 
     def draft(self, why=""):
         """Write a spec and tickets, have them cross-reviewed, and post them for approval."""
@@ -978,6 +987,9 @@ class Factory(Rework):
                     if outage(RemoteError(reason)):
                         raise RemoteError(reason)
             found = [f for r in results for f in r.get("findings", [])]
+            self.state.setdefault("draft_reviews", []).append({
+                "author_model": model, "round": number, "findings": len(found),
+                "missing": sum(r["status"] != "reviewed" for r in results)})
             serious = [f for f in found if f["severity"] != "minor"]
             for finding in found:
                 if finding["severity"] == "minor":
@@ -1454,7 +1466,7 @@ def main():
     queue.add_argument("issue")
     queue.add_argument("--builder", choices=["claude", "codex", "agy"])
     queue.add_argument("--model")
-    queue.add_argument("--effort", choices=["minimal", "low", "medium", "high", "xhigh", "max"])
+    queue.add_argument("--effort", choices=reasoning.LEVELS)
     queue.set_defaults(issues=[])
     cancel = commands.add_parser("cancel")
     cancel.add_argument("name")
@@ -1479,7 +1491,7 @@ def main():
         if name != "status":
             p.add_argument("--builder", choices=["claude", "codex", "agy"],
                            help="default: claude or codex, the first whose sandbox works. agy only if named")
-            p.add_argument("--model", help=f"the builder's model (default: opus, Codex's own default, or {containment.AGY_MODEL})")
+            p.add_argument("--model", help="the builder's model (default: opus, Codex's own default, or automatic Neon effort)")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
     args = parser.parse_args()

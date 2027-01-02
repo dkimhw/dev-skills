@@ -5,6 +5,8 @@ description: Create, reuse, list or clean git worktrees in one standard place. U
 
 # Worktree
 
+Use Medium by default under the [reasoning effort policy](../reasoning.md).
+
 Every worktree lives at `../<repo>-worktrees/<issue>-<slug>`, on a branch of the same name. Always go through the script, `scripts/worktree.py` in this skill's folder, so that nothing ends up elsewhere.
 
 ## Create or reuse

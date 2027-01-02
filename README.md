@@ -66,7 +66,9 @@ Restart `agy` and run `/start` or `/tdd`. Antigravity uses [skill names directly
 
 All 16 skills are included. For Neon and Codex to review each other's work, follow the [pairing instructions](skills/cross-review/SKILL.md#pairing-antigravity-and-codex). Use `/worktree` to create a worktree in the standard location.
 
-`ralph` and `factory` can build with Gemini Neon High through `agy` if you pass `--builder agy`. That needs no installation in Antigravity. See [what it needs](skills/ralph/SKILL.md#building-with-gemini-neon-high).
+The [reasoning effort policy](skills/reasoning.md) sets Medium for routine work and High for planning, risky changes and independent reviews.
+
+`ralph` and `factory` can build with Gemini Neon through `agy` if you pass `--builder agy`. That needs no installation in Antigravity. See [what it needs](skills/ralph/SKILL.md#building-with-gemini-neon).
 
 ## Update
 

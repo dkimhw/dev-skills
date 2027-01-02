@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Start
 
+Use Medium by default under the [reasoning effort policy](../reasoning.md).
+
 Suggest one next step. Look first, then recommend; do the work only if the user then asks for it.
 
 ## Look

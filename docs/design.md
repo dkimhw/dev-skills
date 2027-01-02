@@ -2,7 +2,7 @@
 
 Status: agreed 2026-12-22. Steps 1 to 3 are built; step 4 is not. Terms are defined in [CONTEXT.md](../CONTEXT.md).
 
-A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code, Codex and Antigravity CLI can load the skills. Ralph and Factory can use Claude Code, Codex or Gemini Neon High through `agy` for unattended builds.
+A self-contained plugin, `dev`, that takes work from idea to a reviewed draft pull request. Claude Code, Codex and Antigravity CLI can load the skills. Ralph and Factory can use Claude Code, Codex or Gemini Neon through `agy` for unattended builds.
 
 ## Flow
 

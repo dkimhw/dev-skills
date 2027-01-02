@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "setup/scripts"))
 import containment  # noqa: E402
+import reasoning  # noqa: E402
 
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
 SPEC_REVIEWS = ["comprehension", "codebase-fit", "readiness"]
@@ -203,6 +204,8 @@ def choose(author, author_model, config, base_config):
     elif author == "codex" and (model := git("config", "--local", "--get", "dev.antigravityReviewModel", check=False)):
         # A local preference cannot grant consent. Never silently send this review to Claude.
         model = model.strip()
+        if re.fullmatch(r"gemini-4-neon(?:-\w+)?", model):
+            model = containment.AGY_MODEL
         if model != AGY_OPUS and not re.fullmatch(r"gemini-[a-zA-Z0-9._-]+", model):
             raise NotRun(f"Set dev.antigravityReviewModel to {AGY_OPUS} or a Gemini model ID from agy models")
         if not logged_in("agy"):
@@ -365,6 +368,15 @@ def ask_antigravity(prompt, model, cwd, schema=SCHEMA, *, effort=None):
         raise NotRun(f"agy failed: {error}")
 
 
+def codex_settings(err):
+    """Only trust effort from the settings block. Later output can include the untrusted prompt."""
+    settings = re.search(r"^--------\n(.*?)^--------$", err, re.M | re.S)
+    info = settings.group(1) if settings else err
+    header = re.search(r"^model:[ \t]+(\S.*)$", info, re.M)
+    level = re.search(r"^reasoning effort: (\S+)$", info, re.M) if settings else None
+    return (header.group(1).strip() if header else None, level.group(1) if level else None)
+
+
 def ask_codex(prompt, model, cwd, schema=SCHEMA, *, effort=None):
     with tempfile.TemporaryDirectory() as tmp:
         form, answer = Path(tmp, "schema.json"), Path(tmp, "answer.json")
@@ -379,17 +391,13 @@ def ask_codex(prompt, model, cwd, schema=SCHEMA, *, effort=None):
             # With -o, Codex can append a warning after the actual failure.
             err = re.sub(r"^warning: no last agent message.*\s*\Z", "", err, flags=re.I | re.M)
             raise NotRun(f"codex failed: {last_line(out, err)}")
-        # Inspect the CLI's settings block only. Later output can include the untrusted prompt.
-        settings = re.search(r"^--------\n(.*?)^--------$", err, re.M | re.S)
-        info = settings.group(1) if settings else err
-        header = re.search(r"^model:[ \t]+(\S.*)$", info, re.M)
-        if not header:
+        used, level = codex_settings(err)
+        if not used:
             raise NotRun("codex did not say which model answered")
-        if effort and (not settings or (model and header.group(1).strip() != model) or
-                       f"reasoning effort: {effort}" not in info.splitlines()):
-            raise NotRun(f"codex did not confirm {model} with {effort} reasoning effort")
+        if effort and ((model and used != model) or level != effort):
+            raise NotRun(f"codex did not confirm {model or used} with {effort} reasoning effort")
         try:
-            return json.loads(answer.read_text()), header.group(1).strip()
+            return json.loads(answer.read_text()), used
         except ValueError:
             raise NotRun("codex did not answer in the required format")
 
@@ -419,15 +427,13 @@ def codex_reads():
         return False
 
 
-def review(name, prompt, reviewer, author_model, cwd, *, effort=None):
+def review(name, prompt, reviewer, author_model, cwd):
     cli, model, kind, _ = reviewer
+    effort = reasoning.effort(cli, "review")
     reason = None
     for _attempt in range(2):
         try:
-            if cli == "codex":
-                answer, used = ask_codex(prompt, model, cwd, effort=effort)
-            else:
-                answer, used = (ask_claude if cli == "claude" else ask_antigravity)(prompt, model, cwd)
+            answer, used = asker(cli)(prompt, model, cwd, effort=effort)
             if not valid(answer):
                 raise NotRun(f"{cli} did not answer in the required format")
             if (name == "codebase-fit" or kind == "code-review") and BLIND in answer["summary"]:
@@ -670,7 +676,6 @@ def one_round(args, subject, spec, root, path):
     common = (PROMPTS / "common.md").read_text()
 
     def ask_all(reviewer, names):
-        effort = "high" if args.author == "agy" and reviewer[0] == "codex" else None
         can_read = reviewer[0] != "codex" or codex_can_read()
         if not can_read:
             notes.append("Codex could not read the repository because its sandbox does not work on this machine")
@@ -680,7 +685,7 @@ def one_round(args, subject, spec, root, path):
             prompts = [(PROMPTS / f"{n}.md").read_text() + "\n" + common + instructions + settled_text(ledger) + material for n in names]
             return list(pool.map(
                 lambda n, p: {"review": n, "status": "not run", "reason": "it needs to read the repository, and could not"}
-                if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy, effort=effort), names, prompts))
+                if n == "codebase-fit" and not can_read else review(n, p, reviewer, args.author_model, copy), names, prompts))
 
     results = ask_all(reviewer, names)
     spent = quota_failures(results)

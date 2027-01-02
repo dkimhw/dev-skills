@@ -12,7 +12,7 @@ from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SKILLS / "ralph/scripts"))
-import ralph  # noqa: E402  (first: it adds the folders the next two are in)
+import ralph  # noqa: E402  (first: it adds the other script folders)
 import containment  # noqa: E402
 import cross_review  # noqa: E402
 from approval import Approved, Withdrawn  # noqa: E402
@@ -157,6 +157,8 @@ class Build(Ralph):
     @property
     def chosen_model(self):
         """The model its builder is started with, or None for Codex's own default."""
+        if self.builder == "agy":
+            return self.args.model  # pin the requested tier, never the last automatic choice
         return self.model or ("opus" if self.builder == "claude" else None)
 
     def chosen(self):
@@ -190,16 +192,18 @@ class Build(Ralph):
         self.chosen()
         return True
 
-    def consult(self, prompt, schema, folder, good=lambda answer: True):
+    def consult(self, prompt, schema, folder, good=lambda answer: True, *, phase="assess"):
         """`ask` with this run's builder, moving to the other CLI if it is out of usage."""
         if self.builder == "agy":  # another process may have fetched a newer base before this checkout was made
             self.confirm_consent(git("rev-parse", "HEAD", cwd=folder))
         try:
-            return ask(self.builder, self.model, prompt, schema, folder, good, effort=getattr(self.args, "effort", None))
+            effort = self.effort(phase)
+            model = self.model_for(effort)
+            return ask(self.builder, model, prompt, schema, folder, good, effort=effort)
         except RemoteError as error:
             if not self.fall_back(str(error)):
                 raise
-            return self.consult(prompt, schema, folder, good)
+            return self.consult(prompt, schema, folder, good, phase=phase)
 
     def opening(self, text):
         return f"{PR_MARK}\n{text}"  # outside what is rewritten, so it stays
@@ -324,7 +328,7 @@ class Build(Ralph):
             start, log = self.head(), self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-reproduce.log"
             try:
                 answer = self.ask_builder(self.reproduction_prompt(item, tried["feedback"]), log, REPRODUCTION,
-                                          lambda a: fits(a, REPRODUCTION))
+                                          lambda a: fits(a, REPRODUCTION), item=item, attempt=tried["attempts"])
             except TimedOut as error:
                 failed(f"The agent did not finish: {error}.")
                 continue
@@ -396,8 +400,9 @@ class Build(Ralph):
         prompt += cross_review.fenced(f"The output of `{command}`", output) + cross_review.fenced("What its author says", why)
         with tempfile.TemporaryDirectory(prefix="factory-") as tmp:
             copy, repo = cross_review.reviewer_workspace(self.builder, cross_review.copy_tracked(self.work, tmp))
-            result = cross_review.review("confirm-bug", rules + cross_review.access(True, repo) + prompt, (self.builder, self.model or (
-                "opus" if self.builder == "claude" else None), "code-review", ""), "", copy)
+            model = self.model_for("high")
+            result = cross_review.review("confirm-bug", rules + cross_review.access(True, repo) + prompt,
+                                         (self.builder, model, "code-review", ""), "", copy)
         if result["status"] != "reviewed":
             if self.fall_back(result["reason"]):
                 return self.doubts(item, command, output, why)
@@ -494,7 +499,8 @@ class Build(Ralph):
         say("Writing acceptance scenarios")
         with checkout(self.root, self.base) as copy:
             answer, _ = self.consult((PROMPTS / "scenarios.md").read_text() +
-                                     cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy, lambda a: a["scenarios"])
+                                     cross_review.fenced("The approved spec and tickets", text), SCENARIOS, copy,
+                                     lambda a: a["scenarios"], phase="plan")
         found = [{"id": f"S{n}", **s} for n, s in enumerate(answer["scenarios"], 1)]
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps({"for": version, "scenarios": found}, indent=2))

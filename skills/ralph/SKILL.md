@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Ralph
 
+The script applies the [reasoning effort policy](../reasoning.md) per phase. Use `run --effort high` to keep builder work at High. Independent reviews always use High.
+
 A script works through a spec's tickets. For each one it starts a fresh agent in a sandbox, runs the repo's checks itself, has two other fresh agents review the change, and commits. When no more tickets can be built, a different model reviews the whole branch, and the script opens a draft pull request. It never merges.
 
 The script is `scripts/ralph.py` in this skill's folder. It does the work, not you: leave the tickets, the worktree and the tracker alone while it runs.
@@ -60,15 +62,16 @@ python3 <this skill's folder>/scripts/ralph.py run <spec>
 |---|---|
 | `--ticket <id>` | One ticket, without the pull request. A good first try in a repo |
 | `--builder claude` or `codex` | Which CLI builds. Default: the first whose sandbox works |
-| `--builder agy` | Build with Gemini Neon High. See below |
+| `--builder agy` | Build with Gemini Neon. See below |
 | `--model <name>` | The builder's model |
+| `--effort <level>` | Override the builder default for this run |
 | `--base <branch>` | Building on something other than the default branch |
 
 It refuses to start without a working sandbox. `--dangerously-skip-sandbox` exists for disposable machines; never suggest it as a way past a failing check, and use it only if the user asks for it by name. `setup` explains how to fix a sandbox.
 
-### Building with Gemini Neon High
+### Building with Gemini Neon
 
-`--builder agy` builds and does the per-ticket reviews with `gemini-4-neon-high` through the Antigravity CLI. It is used only when named, accepts no other model, and never switches to another provider. `gpt-6.3-astra` does the cross-review through Codex. Before starting it needs all of these, and stops if one is missing:
+`--builder agy` uses Neon Medium for routine work, High for risky changes and per-ticket reviews, and Low for PR note cleanup. It is used only when named and never switches builders. Use `--effort high` to keep every phase at High. `gpt-6.3-astra` does the cross-review through Codex. Before starting it needs all of these, and stops if one is missing:
 
 - `agy` and `codex` installed and logged in, and `bwrap` and Codex's sandbox working. `python3 <setup skill's folder>/scripts/sandbox_check.py agy` checks the login, model and containment with one short model call.
 - This repo's agreement to a second provider, on the base branch. The run stops if a newer base it fetches has withdrawn it.

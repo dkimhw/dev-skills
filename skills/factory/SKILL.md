@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Factory
 
+The script applies the [reasoning effort policy](../reasoning.md) per phase. Use `queue --effort high` to keep builder work at High. Independent reviews always use High.
+
 A script that looks at the labels on GitHub issues and does the next step for each: draft a spec and tickets, or build what was approved with `ralph`. It never merges, and it never gives itself approval.
 
 The script is `scripts/factory.py` in this skill's folder. It does the work, not you: leave the issues, the worktrees and the labels alone while it runs.
@@ -37,7 +39,7 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 `status` shows what a pass would do with each issue and why, and changes nothing. `run` makes one pass, one issue after the other, and can take hours, so run it in the background, or give the user the command for a terminal of their own. From inside Codex, ask to run it outside the sandbox. For a first try, name one small issue.
 
-`--builder`, `--model` and `--base` are the same as for `ralph`. With `--builder agy`, Gemini Neon High also does the pre-flight, drafts, bug reproductions and acceptance, and Codex cross-reviews. The `ralph` skill lists what that needs. `--take-over` is for an issue that a factory on another machine started and will not finish.
+`--builder`, `--model` and `--base` are the same as for `ralph`. With `--builder agy`, Neon uses Medium for pre-flight and acceptance, High for drafts and reviews, and escalates risky builds and reproductions to High. Codex cross-reviews at High. The `ralph` skill lists what that needs. `--take-over` is for an issue that a factory on another machine started and will not finish.
 
 For one issue that was built, `python3 <plugin>/skills/ralph/scripts/gates.py resume <issue>` shows which checks, reviews and approvals hold for the code as it is now, and what comes next.
 
@@ -86,7 +88,7 @@ The local queue survives restarts. Submission starts no workers. The active `run
 
 Factory takes eligible requests in submission order, skipping blocked ones. Status shows the name, issue, wait time and, while waiting, the position and last known reason. Cancel by name before dispatch. Cancellation withdraws that request only. An independently watched GitHub label can still trigger work. To hold the issue itself, use `ready-for-human`. Queueing never grants approval or clears a hold.
 
-Explicit builder, model and effort settings travel with the job. A build that has started keeps its own builder and model. Choose an effort your builder supports. `--builder agy` needs neither a model nor an effort, and refuses any but `gemini-4-neon-high` and `high`. Omitted settings use the scheduler defaults at dispatch. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
+Explicit builder, model and effort settings travel with the job. A build that has started keeps its own builder and model. Choose an effort your builder supports. `--builder agy` selects a Neon tier per phase. An explicit Medium or High sets a floor. Omitted builder and model settings use the scheduler defaults at dispatch. Omit effort for automatic selection. Naming a builder clears the scheduler’s model override unless you specify a model too. The scheduler supplies the base branch and sandbox settings.
 
 ## Shared issue ownership
 

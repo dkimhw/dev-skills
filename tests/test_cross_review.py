@@ -584,7 +584,7 @@ class Neon(CrossReview):
     def neon(self, **kwargs):
         return self.diff(author="agy", model="gemini-4-neon-high", **kwargs)
 
-    def test_pins_model_and_effort_only_for_neon(self):
+    def test_pins_neon_reviewer_and_uses_high_for_other_reviews_too(self):
         result, = self.neon()["results"]
         self.assertEqual((result["provider"], result["model"], result["effort"]), ("OpenAI", "gpt-6.3-astra", "high"))
         call, = self.calls()
@@ -594,7 +594,8 @@ class Neon(CrossReview):
         self.assertEqual(args[args.index("--effort") + 1], "high")
         self.assertIn('permissions.dev.extends=":read-only"', args)
         self.diff("--restart", author="claude")
-        self.assertNotIn("--effort", self.calls()[-1]["args"])
+        args = self.calls()[-1]["args"]
+        self.assertEqual(args[args.index("--effort") + 1], "high")
 
     def test_a_review_outside_ralph_may_use_another_codex_model(self):
         self.git("config", "--local", "dev.neonReviewModel", "gpt-other")
@@ -652,6 +653,12 @@ class OpusFallback(CrossReview):
         self.git("config", "--local", "dev.antigravityReviewModel", self.neon)
         self.git("config", "--local", "dev.neonReviewModel", "gpt-6.3-astra")
         self.git("config", "--local", "dev.antigravityReviewFallback", self.opus)
+
+    def test_astra_work_gets_neon_high_even_if_medium_is_configured(self):
+        self.git("config", "dev.antigravityReviewModel", "gemini-4-neon-medium")
+        result, = self.diff(author="codex", model="gpt-6.3-astra")["results"]
+        self.assertEqual(result["model"], self.neon)
+        self.assertIn(self.neon, self.calls()[0]["args"])
 
     def test_opus_can_review_directly_without_neon(self):
         self.git("config", "dev.antigravityReviewModel", self.opus)

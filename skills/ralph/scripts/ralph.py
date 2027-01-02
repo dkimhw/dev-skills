@@ -29,6 +29,7 @@ for folder in ("cross-review/scripts", "setup/scripts"):
     sys.path.insert(0, str(SKILLS / folder))
 import agy_builder  # noqa: E402
 import containment  # noqa: E402
+import reasoning  # noqa: E402
 import cross_review  # noqa: E402
 import sandbox_check  # noqa: E402
 import scratch  # noqa: E402
@@ -715,17 +716,33 @@ class Ralph:
             self.state["empty_before"] = None
             self.save()
 
-    def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
+    def model_for(self, effort):
+        """Neon encodes the effort in its model ID. Other builders take a separate flag."""
+        if self.builder == "agy":
+            return reasoning.NEON[effort]
+        return self.model or ("opus" if self.builder == "claude" else None)
+
+    def effort(self, phase, **options):
+        override = getattr(self.args, "effort", None)
+        if self.builder == "agy" and getattr(self.args, "model", None):
+            override = self.args.model.rsplit("-", 1)[1]
+        return reasoning.effort(self.builder, phase, override, **options)
+
+    def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=(), *, item=None, attempt=1):
         """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write, if not the worktree."""
+        effort = self.effort("build", item=item, attempt=attempt)
+        if schema is OUTCOME:
+            run = self.state["current"]["runs"][-1]
+            run.update(effort=effort, model=self.model_for(effort) or self.builder, attempt=attempt)
         if not place:  # before it starts, because it may leave work behind without an answer
             self.state["builder"] = self.builder
             self.save()
         if place or self.builder != "claude":
-            return self.run_builder(prompt, log, schema, valid, place or self.work, readable)
+            return self.run_builder(prompt, log, schema, valid, place or self.work, readable, effort)
         self.state["empty_before"] = self.empty_files()
         self.save()
         try:
-            return self.run_builder(prompt, log, schema, valid, self.work, readable)
+            return self.run_builder(prompt, log, schema, valid, self.work, readable, effort)
         finally:
             self.clear_placeholders()
 
@@ -736,7 +753,7 @@ class Ralph:
         guard = SKILLS / "ralph/scripts/serial-vitest.cjs"
         return [str(guard)], {"NODE_OPTIONS": f'--require="{guard}"', "DEV_RALPH_WORKTREE": str(place)}
 
-    def run_agy(self, prompt, log, schema, valid, place, readable):
+    def run_agy(self, prompt, log, schema, valid, place, readable, model):
         """Have agy propose commands, and run each in the container used for checks. See agy_builder."""
         guard, more = self.vitest_guard(place)
         readable, env = [*self.readable, *readable, *guard], {**containment.clean_env(), **more}
@@ -756,7 +773,7 @@ class Ralph:
                 with tempfile.TemporaryDirectory(prefix="ralph-agy-") as private:
                     workspace, settings = containment.agy_workspace(private)
                     return containment.agy_answer(*watch(
-                        containment.agy_run("dev-build", settings, self.model, containment.AGY_STEP), workspace,
+                        containment.agy_run("dev-build", settings, model, containment.AGY_STEP), workspace,
                         containment.clean_env("agy"), containment.agy_message(text), output, silent, left(), self.lock))
 
             def run(command):
@@ -778,17 +795,18 @@ class Ralph:
                 return None
             except agy_builder.OutOfSteps as error:
                 raise TimedOut(str(error))
-        self.state["model"], self.state["author"] = self.model, self.builder
+        if place == self.work:  # an acceptance trial did not author the branch
+            self.state["model"], self.state["author"] = model, self.builder
         return outcome
 
-    def run_builder(self, prompt, log, schema, valid, place, readable):
+    def run_builder(self, prompt, log, schema, valid, place, readable, effort):
         if self.builder == "agy":
-            return self.run_agy(prompt, log, schema, valid, place, readable)
+            return self.run_agy(prompt, log, schema, valid, place, readable, self.model_for(effort))
         readable = [*self.readable, *readable]
-        model = self.model or ("opus" if self.builder == "claude" else None)
+        model = self.model_for(effort)
         limits = {"silent": self.limits["noOutputMinutes"] * 60, "limit": self.left(), "hold": self.lock}
         choice = ["--model", model] if model else []
-        if effort := getattr(self.args, "effort", None):
+        if effort:
             choice += ["--effort", effort]
         guard, more = self.vitest_guard(place)
         readable, env = [*readable, *guard], {**containment.clean_env(self.builder), **more}
@@ -820,8 +838,11 @@ class Ralph:
                                "--ephemeral", "--skip-git-repo-check", "--color", "never"]
                 command += ["--output-schema", str(form), "-o", str(answer), *choice, "-"]
                 code, out, err = watch(command, place, env, prompt, output, **limits)
-                header = re.search(r"^model:[ \t]+(\S.*)$", err, re.M)
-                used = header and header.group(1).strip()
+                used, level = cross_review.codex_settings(err)
+                if not code and level != effort:
+                    self.reported_model = used
+                    self.problem = f"codex did not confirm {effort} reasoning effort"
+                    return None
                 try:
                     outcome = json.loads(answer.read_text())
                 except (OSError, ValueError):
@@ -830,7 +851,8 @@ class Ralph:
         if code or not used or not valid(outcome):
             self.problem = cross_review.last_line(out if code == 0 or not err.strip() else err)
             return None
-        self.state["model"], self.state["author"] = used, self.builder
+        if place == self.work:
+            self.state["model"], self.state["author"] = used, self.builder
         return outcome
 
     def code_review(self, item, ledger):
@@ -866,7 +888,7 @@ class Ralph:
             later = self.later(item)
             full = {n: "\n\n".join([common, intro, p, worth, *([later] if later else [])]) + cross_review.access(True, repo) + cross_review.settled_text(ledger)
                     for n, p in prompts.items()}
-            reviewer = (self.builder, self.model or ("opus" if self.builder == "claude" else None), "code-review", "")
+            reviewer = (self.builder, self.model_for("high"), "code-review", "")
             cross_review.TIMEOUT = min(REVIEW_SECONDS, max(1, self.left() / 2))  # each may be tried twice
             with cross_review.ThreadPoolExecutor() as pool:
                 try:
@@ -997,7 +1019,9 @@ class Ralph:
             log = self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{item['id']}-{self.iterations}.log"
             began = time.monotonic()
             try:
-                outcome = self.ask_builder(self.prompt(item, current), log)
+                outcome = self.ask_builder(self.prompt(item, current), log, item=item, attempt=current["attempts"])
+                if outcome is not None:
+                    current["runs"][-1].update(model=self.state["model"], completed=True)
                 self.take_progress(current)
                 self.record_run(current, log, began)
             except TimedOut as error:
@@ -1103,7 +1127,7 @@ class Ralph:
         """How much the ticket asked of the agent, to tell whether tickets are cut to the right size."""
         context, window = context_use(log) if self.builder == "claude" else (None, None)
         run = {"minutes": round((time.monotonic() - began) / 60), "context": context, "window": window, "lines": self.changed_lines()}
-        current["runs"][-1] = run
+        current["runs"][-1].update(run)
         self.save()
         say(f"  {size_of(run)}")
 
@@ -1184,10 +1208,11 @@ class Ralph:
             return self.do_merge(item)
         title, given = item["title"], {f["id"] for f in item["findings"]}
         say(title)
-        reason = None
+        reason, committed = None, False
         try:
             if self.build(item):
                 self.commit(title, self.state["current"], [f"Ralph-Fix: {item['id']}"])
+                committed = True
                 if self.state["finish"].get("head"):  # a CI fix, so the cross-review is not started over
                     self.state["finish"]["head"] = self.head()
                     self.state["finish"].get("review", {})["until"] = self.head()
@@ -1196,7 +1221,7 @@ class Ralph:
             branch = self.set_aside(item["id"])
             reason += f"\nThe unfinished fix is on the local branch `{branch}`." if branch else ""
         current = self.state["current"]
-        kept = self.keep(current, title=title, reason=reason)
+        kept = self.keep(current, title=title, reason=reason, committed=committed)
         kept["findings"] = [f for f in kept["findings"] if f["id"] not in given]  # those are reported by the cross-review
         self.state["finish"].setdefault("fixes", []).append(kept)
         self.close_current()
@@ -1569,6 +1594,8 @@ class Ralph:
                 # A resumed publisher must be able to verify the response, including Astra's reasoning effort.
                 review.update(rounds=number, kind=report["kind"], why=report["why"], model=result["model"],
                               provider=result.get("provider"), effort=result.get("effort"), notes=report["notes"])
+                review.setdefault("by_round", {})[str(number)] = {
+                    "author_model": self.authors(), "reviewer": result["model"], "findings": len(result["findings"])}
                 serious = [f for f in result["findings"] if f["severity"] != "minor"]
                 for finding in result["findings"]:
                     if finding["severity"] == "minor":
@@ -1588,6 +1615,12 @@ class Ralph:
         done = self.done()
         return [w for i, w in self.state["tickets"].items() if i in done] + self.state["finish"].get("fixes", [])
 
+    def authors(self):
+        """A branch can contain tickets built at different Neon tiers."""
+        models = dict.fromkeys(run["model"] for work in self.works() if work.get("committed", not work.get("reason"))
+                               for run in work.get("runs", []) if run.get("completed"))
+        return ", ".join(models) or self.state["model"] or "an unrecorded model"
+
     def tidy(self):
         """Check the notes and minor findings against the finished code. Without an answer, all of them stay."""
         finish, works = self.state["finish"], self.works()
@@ -1602,13 +1635,15 @@ class Ralph:
         known = {f"M{n}": f for n, f in enumerate(minor, 1)}
         prompt = (PROMPTS / "notes.md").read_text() + cross_review.fenced("The notes, oldest first", "\n\n---\n\n".join(notes) or "None.")
         prompt += cross_review.fenced("The findings", "\n".join(f"{i}: {f['location']}: {f['problem']}" for i, f in known.items()) or "None.")
-        model, cross_review.TIMEOUT = self.model or ("opus" if self.builder == "claude" else None), REVIEW_SECONDS
+        effort = self.effort("notes")
+        model = self.model_for(effort)
+        cross_review.TIMEOUT = REVIEW_SECONDS
         try:
             with tempfile.TemporaryDirectory(prefix="ralph-notes-") as tmp:
                 copy, repo = cross_review.reviewer_workspace(self.builder, cross_review.copy_tracked(self.work, tmp))
                 if repo:
                     prompt += f"\n\nThe repository is {cross_review.location(repo)}."
-                answer, _ = cross_review.asker(self.builder)(prompt, model, copy, TIDIED)
+                answer, _ = cross_review.asker(self.builder)(prompt, model, copy, TIDIED, effort=effort)
             if not (isinstance(answer, dict) and all(isinstance(answer.get(k), list) and all(isinstance(v, str) for v in answer[k])
                                                      for k in ("notes", "outdated"))):
                 raise cross_review.NotRun("the answer was not in the required form")
@@ -1891,7 +1926,7 @@ class Ralph:
         lines += ["", "## Needs you", ""] + ([f"- {p}".replace("\n", "\n  ") for p in self.needs_you(waiting) + self.to_check()] or ["Nothing."])
         lines += self.more_sections()
         review = finish.get("review", {})
-        lines += ["", "## Review", "", f"- Built by {self.state['model'] or 'an unrecorded model'}. Every commit by ralph passed "
+        lines += ["", "## Review", "", f"- Built by {self.authors()}. Every commit by ralph passed "
                   "the checks and a review by two fresh agents using the same CLI."]
         if any(not merge["built"] for merge in self.state.get("merges", [])):
             lines[-1] = lines[-1].replace("Every commit by ralph", "Except for merges without conflicts, every commit by ralph")
@@ -1998,7 +2033,8 @@ class Ralph:
         state = self.state
         def runs(work):
             for count, run in enumerate(work.get("runs", []), 1):
-                print(f"  Run {count}: {size_of(run)}")
+                agent = f" ({run['model']}, {run['effort']})" if run.get("model") else ""
+                print(f"  Run {count}: {size_of(run)}{agent}")
 
         for number, ticket in state["tickets"].items():
             print(f"{self.tracker.ref(number)} {ticket['title']}: {ticket['outcome']}, {ticket['attempts']} attempt(s)")
@@ -2011,6 +2047,8 @@ class Ralph:
         if current := state["current"]:
             print(f"In progress: {current['id']}, {current['attempts']} attempt(s)")
             runs(current)
+        for number, result in state["finish"].get("review", {}).get("by_round", {}).items():
+            print(f"Cross-review {number} of {result['author_model']} by {result['reviewer']}: {result['findings']} finding(s)")
         if state["finish"].get("url"):
             print(f"{state['finish']['url']} (CI: {state['finish'].get('ci', 'unknown')})")
         print(f"Logs: {self.folder}")
@@ -2043,7 +2081,8 @@ def main():
             p.add_argument("--ticket", help="build only this ticket, and stop before the pull request")
             p.add_argument("--builder", choices=["claude", "codex", "agy"],
                            help="default: claude or codex, the first whose sandbox works. agy only if named")
-            p.add_argument("--model", help=f"the builder's model (default: opus, Codex's own default, or {containment.AGY_MODEL})")
+            p.add_argument("--model", help="the builder's model (default: opus, Codex's own default, or automatic Neon effort)")
+            p.add_argument("--effort", choices=reasoning.LEVELS, help="override automatic builder effort for this run")
             p.add_argument("--base", help="the branch to build on (default: the default branch)")
             p.add_argument("--dangerously-skip-sandbox", action="store_true",
                            help="for disposable machines only: agents can reach everything you can")
