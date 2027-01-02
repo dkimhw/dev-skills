@@ -37,7 +37,7 @@ Revise until the user approves. Publish only after that.
 
 ## 3. Publish
 
-Follow `docs/agents/issue-tracker.md`, blockers first. On GitHub, make each ticket a sub-issue of the spec, with native blocking links. Locally, write one file per ticket.
+Follow `docs/agents/issue-tracker.md`, blockers first. On GitHub, make each ticket a sub-issue of the spec, with native blocking links. Locally, write one file per ticket, with a `# ` title and the `Status:` and `Blocked by:` lines above this text.
 
 ```markdown
 ## What to build

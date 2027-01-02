@@ -25,7 +25,7 @@ Use the [template](#template) below. Then reread it as someone who never saw thi
 
 ## 4. Publish
 
-Show the user the spec, and publish it when they agree. Give them the link. Suggest `dev:cross-review` on the spec next, then `dev:tickets`, in this same session.
+Show the user the spec, and publish it when they agree, as `docs/agents/issue-tracker.md` describes. Give it a short title: the issue's title on GitHub, a `# ` first line in a local file. Give them the link, or the path of the file. Suggest `dev:cross-review` on the spec next, then `dev:tickets`, in this same session.
 
 `ready-for-agent` means a person has approved the work for building. Add it only if the user tells you to.
 
