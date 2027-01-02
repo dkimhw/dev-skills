@@ -51,7 +51,7 @@ export DEV_FACTORY_SCRATCH="$HOME/.cache/factory-scratch"
 python3 <this skill's folder>/scripts/factory.py run
 ```
 
-`run`, `watch` and `daily run` read the setting. Run `daily on` again to update an existing nightly schedule. Leave the variable unset to keep the default temporary storage.
+`run`, `watch` and `daily run` read the setting, and so do a standalone `ralph` run and the test databases of interactive work (`databases.md` in the `tdd` skill). They can share the directory. Run `daily on` again to update an existing nightly schedule. Leave the variable unset to keep the default temporary storage.
 
 Each job gets a private `factory-job-*` directory. Each sandboxed check sees its own subdirectory as `/tmp`. The issue’s worktree stays in its usual location.
 

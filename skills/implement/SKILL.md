@@ -60,7 +60,7 @@ If the worktree was reused and holds commits or changes, read them before adding
 
 Use `dev:tdd` at the seams the spec names: one failing test, the code to pass it, repeat. If it is a bug, use `dev:diagnose` instead.
 
-Run the nearest tests as you go. Stay inside the ticket: note other problems you find for the report.
+Run the nearest tests as you go. If they need a temporary PostgreSQL server, use `dev:tdd`'s `databases.md`, and remove any database a failed run kept before you report. Stay inside the ticket: note other problems you find for the report.
 
 If the work turns out much bigger than estimated, or a missing decision appears, stop and go back to the routes in step 1. Tell the user what is already done.
 
