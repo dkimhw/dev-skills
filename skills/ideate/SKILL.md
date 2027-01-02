@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Ideate
 
+Use Medium by default under the [reasoning effort policy](../reasoning.md).
+
 Interview the user until you both hold the same picture of what to build and why. The output is shared understanding, plus a sharper `CONTEXT.md` and any decision records worth keeping. Nothing gets built here.
 
 Before the first question, read `CONTEXT.md`, `docs/adr/` and the code the idea touches.

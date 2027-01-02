@@ -5,6 +5,8 @@ description: Find the cause of a bug or slowdown by first building a command tha
 
 # Diagnose
 
+Use High by default under the [reasoning effort policy](../reasoning.md). If High stalls after two failed debugging attempts, consider a manual switch to Neon XHigh.
+
 A discipline for hard bugs. Skip a phase only when you can say why.
 
 It ends in one of two ways: a fix with a regression test, or a clear statement of what blocked you.

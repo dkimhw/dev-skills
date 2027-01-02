@@ -307,7 +307,7 @@ def claude_run(root, readable=(), tmp=None):
             "--settings", json.dumps(claude_settings(root, readable, tmp))]
 
 
-AGY_MODEL = "gemini-4-neon-high"  # the only one that builds; its effort is part of the name
+AGY_MODEL = "gemini-4-neon-high"  # sandbox probe and independent reviews
 AGY_DENY = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
 AGY_STEP = {"type": "object", "additionalProperties": False, "required": ["action", "content"],
             "properties": {"action": {"type": "string", "enum": ["run", "finish"]}, "content": {"type": "string"}}}

@@ -5,6 +5,8 @@ description: Have a spec or a finished diff reviewed by a different model, from 
 
 # Cross-review
 
+Use High by default under the [reasoning effort policy](../reasoning.md).
+
 A different model has different blind spots. It gets the spec or diff and the repo, and nothing about how the work came about.
 
 `dev:code-review` runs on every ticket. This runs less often: on a spec before it becomes tickets, and on a whole branch before its PR.
@@ -13,7 +15,7 @@ The script is `scripts/cross_review.py` in this skill's folder. It picks the rev
 
 ### Pairing Antigravity and Codex
 
-For Codex-authored specs and diffs, install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) and run `agy login`. Choose a Gemini ID from `agy models` or select Claude Opus 5.5 High through Antigravity with `git config --local dev.antigravityReviewModel claude-opus-5-5-high`.
+For Codex-authored specs and diffs, install the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) and run `agy login`. Neon reviewers always run at High, even when the configured Neon ID names another tier. Choose a Gemini ID from `agy models` or select Claude Opus 5.5 High through Antigravity with `git config --local dev.antigravityReviewModel claude-opus-5-5-high`.
 
 If a signed-in reviewer appears unavailable, see [Troubleshooting Antigravity login](../factory/antigravity-login.md).
 

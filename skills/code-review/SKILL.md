@@ -5,6 +5,8 @@ description: Review a diff twice with fresh eyes, once against the repo's coding
 
 # Code review
 
+Use High by default under the [reasoning effort policy](../reasoning.md).
+
 Two reviewers read the same diff, each with a fresh context: **Standards** (does it follow this repo's rules?) and **Spec** (does it do what was asked?). They stay separate because code can pass one and fail the other, and a merged list hides that.
 
 ## 1. Fix the diff
@@ -27,14 +29,14 @@ If there is none, run only the Standards review and report the Spec review as "n
 
 ## 3. Start both reviewers
 
-Start two subagents at the same time, each with a fresh context. Each gets its prompt from [Reviewer prompts](#reviewer-prompts) below, the diff command and base commit, and its sources:
+Start two subagents at the same time, each with a fresh context and High reasoning effort where supported. Each gets its prompt from [Reviewer prompts](#reviewer-prompts) below, the diff command and base commit, and its sources:
 
 - **Standards**: the paths of files that say how code is written here, such as `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` and `docs/adr/`.
 - **Spec**: the full text of the ticket and spec.
 
 Give them nothing else. No summary of the change, no explanation of why it was done that way, no hint of what you expect them to find. If you wrote the code, your reasoning is exactly what they must not inherit.
 
-If this CLI cannot start subagents, run each review as a separate non-interactive process, such as `claude -p` or `codex exec --sandbox read-only`. If that is not possible either, report the reviews as not run.
+If this CLI cannot start subagents, run each review as a separate non-interactive process, such as `claude -p --effort high` or `codex exec --sandbox read-only --effort high`. If that is not possible either, report the reviews as not run.
 
 A reviewer that errors, times out or returns nothing usable is started once more. If it fails again, report that review as **not run**, with the reason. "Not run" and "no findings" are different results; never swap them.
 

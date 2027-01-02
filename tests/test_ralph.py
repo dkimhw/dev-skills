@@ -79,7 +79,8 @@ if cli == "claude":
         print(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}))
     print(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {used_model(args, fake): {"outputTokens": 1, "contextWindow": 1000000}}}))
 else:
-    print("model: gpt-x", file=sys.stderr)
+    model = next((args[args.index(flag) + 1] for flag in ("-m", "--model") if flag in args), "gpt-x")
+    print(f"--------\nmodel: {model}\nreasoning effort: {step.get('effort', args[args.index('--effort') + 1])}\n--------", file=sys.stderr)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 '''
 
@@ -264,7 +265,8 @@ def make_agent_handler(extra_roles=None, defaults=None):
                 call.stdout(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 1, "cache_read_input_tokens": used - 1}}}) + "\n")
             call.stdout(json.dumps({"type": "result", "is_error": False, "structured_output": answer, "modelUsage": {used_model(args, fake): {"outputTokens": 1, "contextWindow": 1000000}}}) + "\n")
         else:
-            call.stderr("model: gpt-x\n")
+            model = next((args[args.index(flag) + 1] for flag in ("-m", "--model") if flag in args), "gpt-x")
+            call.stderr(f"--------\nmodel: {model}\nreasoning effort: {step.get('effort', args[args.index('--effort') + 1])}\n--------\n")
             (cwd / args[args.index("-o") + 1]).write_text(json.dumps(answer))
 
     return handle
@@ -486,6 +488,9 @@ class Ralph(unittest.TestCase):
         # A line without its end is still being written.
         return [json.loads(line) for line in path.read_text().splitlines(True) if line.endswith("\n")] if path.exists() else []
 
+    def efforts(self, role):
+        return [c["args"][c["args"].index("--effort") + 1] for c in self.calls(role)]
+
     def calls(self, role):
         return [c for c in self.lines("log") if c["role"] == role]
 
@@ -575,6 +580,30 @@ class UsageLimit(Ralph):
 
 
 class OneTicket(Ralph):
+    def test_effort_escalates_for_repeated_failures(self):
+        self.config(["! grep BAD *.py"], commit=True)
+        self.plan([{"write": {"a.py": "BAD line"}}, {"write": {"a.py": "BAD again"}}, {"write": {"a.py": "good"}}])
+        self.ralph("--ticket", "2")
+        self.assertEqual(self.efforts("build"), ["medium", "medium", "high"])
+
+    def test_effort_override_does_not_lower_review_effort(self):
+        self.issues({"2": {"title": "Check tenant isolation"}})
+        self.ralph("--effort", "medium")
+        self.assertEqual(self.efforts("build"), ["medium"])
+        self.assertEqual(self.efforts("review"), ["high", "high"])
+        self.assertEqual(self.efforts("cross"), ["high"])
+
+    def test_unconfirmed_effort_stops_build(self):
+        self.plan([{"effort": "low"}])
+        self.assertIn("did not confirm", self.ralph("--ticket", "2", code=1))
+        self.assertFalse(self.calls("review"))
+
+    def test_effort_resets_between_tickets(self):
+        self.issues({"2": {"title": "Update RLS policies"}, "3": {"title": "Add button", "blockers": [2]}})
+        self.ralph()
+        self.assertEqual(self.efforts("build"), ["high", "medium"])
+
+
     def test_builds_checks_reviews_and_commits(self):
         self.config(["echo checking"], commit=True)
         hook = self.repo / ".git/hooks/pre-commit"

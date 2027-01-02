@@ -5,13 +5,15 @@ description: Cut a spec or plan into tickets that can each be built and tested a
 
 # Tickets
 
+Under the [reasoning effort policy](../reasoning.md), use Medium to decompose an existing spec. Use High when defining scope directly from a vague request.
+
 Read `docs/agents/issue-tracker.md` to learn how to publish. If it is missing, ask the user to run `setup` first. If given a reference, fetch the full spec and its comments.
 
 If the source is a spec that has had no `dev:cross-review`, recommend one before cutting it up, because a mistake found now is fixed once instead of in every ticket. Its `status` command, with `--subject spec-<id>`, shows `"round": 0` if there has been none on this machine. Carry on without it if the user prefers.
 
 ## 1. Draft
 
-Cut **vertical slices**. Each ticket goes through every layer it needs, however thinly, and leaves something that works. "Add the table", "add the endpoint", "add the page" are layers; "a user can save one address" is a slice.
+Name security, data integrity and cross-module risks in each affected ticket so builders can choose High. Cut **vertical slices**. Each ticket goes through every layer it needs, however thinly, and leaves something that works. "Add the table", "add the endpoint", "add the page" are layers; "a user can save one address" is a slice.
 
 Each ticket must:
 

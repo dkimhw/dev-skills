@@ -1798,6 +1798,14 @@ class Daily(Factory):
 
 
 class Approved(Factory):
+    def test_automatic_effort_by_phase(self):
+        self.issues({"1": self.labelled(body="Prevent race conditions")})
+        self.factory()
+        for role, expected in (("preflight", "medium"), ("scenarios", "high"), ("build", "high"),
+                               ("review", "high"), ("cross", "high"), ("accept", "medium")):
+            self.assertEqual(set(self.efforts(role)), {expected}, role)
+
+
     def test_an_issue_without_tickets_becomes_a_pull_request_once(self):
         self.issues({"1": self.labelled(edits=[["2026-01-01T00:00:09Z", "me"], ["2025-01-01T00:00:00Z", "stranger"]]),
                      "2": {"title": "Not labelled"}})
@@ -2152,7 +2160,7 @@ class Drafts(Factory):
         self.plan(review=[{"findings": [finding("GAP IN IT")]}, {}],
                   draft=[{}, {"answer": {"spec": "## Problem\n\nBETTER", "disputes": []}}])
         self.factory(code=2)
-        self.assertEqual(len(self.calls("draft")), 2)
+        self.assertEqual(self.efforts("draft"), ["high", "high"])
         self.assertIn("GAP IN IT", self.calls("draft")[1]["prompt"])
         self.assertRegex(self.calls("draft")[1]["prompt"], r"The draft is \d+ words long now")
         self.assertIn("BETTER", self.said())
