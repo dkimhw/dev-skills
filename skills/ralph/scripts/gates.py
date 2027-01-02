@@ -161,11 +161,14 @@ class Evidence:
             temporary.replace(self.path)
 
     def add(self, gate, result, tree, *, base, base_ref, start=None, head=None, merging=None, detail="", commands=None, findings=(),
-            scope=None, by="session", **about):
+            scope=None, by="session", failed_command=None, **about):
         """`start` is the commit that a review's diff began at; `base` is where the base branch, `base_ref`, was. `merging` is a commit
         that was being merged in, so it is in the files but not in `head`. `commands` are the checks that ran. `about` describes the work."""
         entry = {"gate": gate, "result": result, "tree": tree, "from": start, "head": head, "merging": merging, "base": base, "base_ref": base_ref,
                  "detail": detail, "commands": commands, "scope": scope or {}, "by": by, "at": now(), "findings": []}
+
+        if failed_command:
+            entry["failed_command"] = failed_command
 
         def key(e):
             if e["gate"] == CHECKS:  # the last answer of the same commands is the one that counts, also if it is none
@@ -409,6 +412,21 @@ class Resume:
 
         def missing(e):
             return [f"`{c}`" for c in listed if c not in (e.get("commands") or ())]
+        # Without a configured suite, separate --run invocations can check different things.
+        # A pass for one command never settles another command's failure on the same files.
+        if not listed and not merged:
+            passed = set()
+            for check in here:
+                if check["result"] == "skipped":
+                    break
+                commands = check.get("commands") or ()
+                if check["result"] == "passed":
+                    passed.update(commands)
+                elif check["result"] == "failed":
+                    failed = [check["failed_command"]] if check.get("failed_command") else commands
+                    if not failed or not passed.issuperset(failed):
+                        return Gate(CHECKS, "failed", f"{self.at(check)}: {check['detail']}")
+
         # The latest one decides, but a pass of other commands says nothing about the listed ones and takes nothing back.
         entry = next((e for e in here if e["result"] != "passed" or not missing(e)), here[0] if here else None)
         if not entry or entry["result"] == "unavailable":
@@ -611,6 +629,8 @@ class Resume:
                 PR, "pending", f"{pr['url']} was merged at {there}, without what is here now", state="MERGED")
         if same:
             return Gate(PR, "passed", f"{what} is at {there}")
+        if not self.head:
+            return Gate(PR, "pending", f"{what} is at {there}, but the local branch is missing", state="OPEN")
         if self.ancestor(pr["headRefOid"], self.head):
             return Gate(PR, "pending", f"{what} is at {there}, and the newer commits here are not pushed")
         return Gate(PR, "failed", f"{what} is at {there}, which is not in the branch here")
@@ -715,6 +735,8 @@ class Resume:
             done = git("log", "--format=%(trailers:key=Ralph-Ticket,valueonly)", self.head, *beyond, cwd=self.root).split()
             if left := [self.tracker.ref(t["id"]) for t in tickets if not t["closed"] and t["id"] not in done]:
                 return Gate(name, "pending", f"Not built yet: {', '.join(left)}")
+        if self.merging:
+            return Gate(name, "pending", "The merge has not been committed")
         if self.dirty:
             return Gate(name, "pending", "There are uncommitted changes")
         if self.fork == self.head and not merged:
@@ -802,6 +824,8 @@ class Resume:
             ("CI", "failed", "Read the log of what failed, and fix it." if not self.ralph else f"Run {go_on}, which fixes CI."),
             (REVIEWS, "failed", "Read the review, and make the changes it asks for."),
         ]
+        if not self.head and found[PR].state == "OPEN":
+            steps.append((PR, "pending", f"Restore the local branch {self.branch} from the existing pull request, then resume."))
         if self.empty and not running and not self.ralph:
             steps.append(("work", "pending", "Build it. There is nothing yet."))
         if self.ralph and not self.dirty or running:
@@ -912,7 +936,7 @@ def run_checks(root, args):
             result, detail = "unavailable", f"the files changed while `{command}` ran"
         if result != "passed":
             break
-    session.save(CHECKS, result, detail=detail, commands=commands)
+    session.save(CHECKS, result, detail=detail, commands=commands, failed_command=command if result == "failed" else None)
     print(result)
     return 0 if result == "passed" else 2
 

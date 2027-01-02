@@ -260,6 +260,47 @@ class Interactive(Gates):
         self.gates("checks", "1", "--base", "origin/release")
         self.assertEqual(self.resume()["checks"], "passed")
 
+    def test_unrelated_pass_does_not_clear_a_failure_without_configured_checks(self):
+        self.config([], commit=True)
+        self.git("fetch", "-q", "origin", cwd=self.work)
+        self.git("merge", "-q", "--no-edit", "origin/main", cwd=self.work)
+        self.write()
+        flag = self.tmp / "ready"
+        required = f"test -f {flag}"
+        self.gates("checks", "1", "--run", "true", "--run", required, code=2)
+        self.gates("checks", "1", "--run", "true")
+        self.assertEqual(self.resume()["checks"], "failed")
+        self.assertIn(required, self.text)
+        flag.touch()
+        self.gates("checks", "1", "--run", required)
+        self.assertEqual(self.resume()["checks"], "passed")
+
+    def test_an_open_draft_can_be_found_without_the_local_branch(self):
+        self.finished()
+        self.resume(code=0)
+        self.git("worktree", "remove", str(self.work))
+        self.git("branch", "-m", "1-the-spec", "saved-copy")
+        for _ in range(2):
+            self.assertEqual(self.resume()["work"], "pending")
+            self.assertIn(URL, self.text)
+            self.assertIn("restore", self.next.lower())
+            self.assertIn("1-the-spec", self.next)
+
+    def test_a_merge_without_file_changes_still_needs_a_commit(self):
+        self.finished()
+        self.git("checkout", "-q", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Nothing")
+        self.git("push", "-q", "origin", "main")
+        self.git("fetch", "-q", "origin", cwd=self.work)
+        self.git("merge", "-q", "--no-commit", "--no-ff", "origin/main", cwd=self.work)
+        self.gates("checks", "1")
+        self.assertEqual(self.resume()["work"], "pending")
+        self.assertIn("commit", self.next.lower())
+        self.assertIn("merge (work", self.kept)
+        self.git("commit", "-qm", "Merge main", cwd=self.work)
+        self.publish()
+        self.resume(code=0)
+
     def test_a_pass_of_other_commands_is_not_one_of_the_checks(self):
         self.write()
         quick = ("checks", "1", "--run", "echo quick")
