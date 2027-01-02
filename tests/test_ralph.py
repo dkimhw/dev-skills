@@ -1925,5 +1925,59 @@ class Finishing(Ralph):
         self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.lines("gh-log")), 1)
 
 
+class Scratch(Ralph):
+    """A run without the factory uses the folder that was chosen for it, too."""
+
+    def setUp(self):
+        super().setUp()
+        self.issues({"2": {"title": "First"}})
+        self.scratch = self.tmp / "disk"
+        (self.scratch / "unrelated").mkdir(parents=True)
+        (self.scratch / "unrelated/keep").write_text("mine")
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.scratch)
+
+    def only_unrelated_is_left(self):
+        self.assertEqual([p.name for p in self.scratch.iterdir()], ["unrelated"])
+        self.assertEqual((self.scratch / "unrelated/keep").read_text(), "mine")
+
+    def test_builders_and_checks_write_to_a_folder_that_goes_with_the_run(self):
+        self.config(["mkdir $TMPDIR/cluster && touch $TMPDIR/cluster/PG_VERSION"], commit=True)
+        self.ralph()
+        checks = self.lines("contained")
+        self.assertTrue(checks)
+        places = [Path(call["env"]["TMPDIR"]) for call in checks + self.calls("build")]
+        self.assertEqual({p.parent.parent for p in places}, {self.scratch})
+        self.assertEqual(len({p.parent for p in places}), 1)
+        self.assertEqual(len(set(places)), len(places))
+        for check in checks:  # inside, it is still the usual /tmp
+            args = check["args"]
+            self.assertEqual(args[args.index("/tmp") - 2:args.index("/tmp")], ["--bind", check["env"]["TMPDIR"]])
+        self.only_unrelated_is_left()
+
+    def test_interrupting_a_run_removes_its_folder(self):
+        for role in ("build", "review"):
+            with self.subTest(role):
+                self.plan(**{role: [{"do": "hang"}]})
+                running = subprocess.Popen([sys.executable, str(SCRIPT), "run", "1", "--builder", "codex"], cwd=self.repo, env=self.env,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(running.wait)
+                self.addCleanup(running.kill)
+                end = time.monotonic() + 30
+                while not self.calls(role) and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertEqual(len(list(self.scratch.iterdir())), 2)
+                running.send_signal(signal.SIGTERM)
+                self.assertEqual(running.wait(20), 130)
+                self.only_unrelated_is_left()
+
+    def test_a_folder_that_cannot_be_used_stops_the_run(self):
+        self.env["DEV_FACTORY_SCRATCH"] = str(self.tmp / "missing")
+        command = [sys.executable, str(SCRIPT), "run", "1", "--builder", "codex"]  # as a program of its own, not as a module
+        run = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stderr),
+                         (1, f"ralph: DEV_FACTORY_SCRATCH={self.tmp}/missing cannot be used: it is not a folder that exists\n"))
+        self.assertEqual(self.calls("build"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
