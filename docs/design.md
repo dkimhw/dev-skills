@@ -64,6 +64,25 @@ Reuses `docs/agents/issue-tracker.md`, `triage-labels.md` and `domain.md` from m
 - `ralph` and `factory` move to the other CLI when the builder's plan is used up, only with the repo's consent to a second provider and never when `--builder` names one. `factory` does so only until the branch has work on it.
 - At most 3 rounds. Settled findings stay closed. A reviewer that fails is retried once, then reported as **not run**, never as "no findings".
 
+## Resuming
+
+What a session remembers about passed gates is not evidence. `skills/ralph/scripts/gates.py` keeps the results of checks and reviews in the clone's git folder, in `dev-gates/<issue>.json`; the cross-review keeps its own in its ledger. Ralph and interactive sessions write the same records, so either can take up the other's work.
+
+- **Tied to content.** A result names git's tree id of the files it was obtained on, so committing reviewed work keeps it and any edit ends it. A review also names the commit its diff began at, and several reviews can cover a branch together. A review of uncommitted work begins at the last commit unless it says otherwise, so it vouches for no earlier one. Another review of the same files adds its findings to those already there.
+- **Tied to the repository.** Once `origin` is another repository, what was saved before proves nothing. The old file is set aside with the next write.
+- **Tied to the checks that are asked for.** A pass counts only if it included every check that `factory.json` lists on the branch the work goes into, and was run for that branch. Of the same commands on the same files the last answer counts, also if that is `unavailable`.
+- **Tied to the issue.** A review was held against the issue's text, so rewording the issue ends it, and a review for another issue does not count. After a ticket is added, an interactive review of only the latest work is not enough, because the rest was not held against that ticket. With `--issue`, the cross-review reads that text itself and gives it to the reviewer. Status, blockers and comments are not part of that text, also where a local file holds them. A review saved without that text is pending.
+- **The base branch.** When it moves, the checks have to run again with it merged in; running them without it proves nothing about it, also if the merge changes no file. Uncommitted work is checked, reviewed and committed first. Reviews of the branch's own changes stay valid, also across a merge that git makes without conflicts.
+- **Asked again each time.** Holds, approval, the pull request, CI and GitHub reviews are read from GitHub on every resume. That also goes for a spec in local files whose repo is on GitHub. If it does not answer they are `unavailable`, never passed. What it did answer still counts, so a hold stays a hold when the pull request cannot be read. Work that does not need it, up to a local commit, can go on. A request for changes belongs to the commit it was made on; after that, the reviewer has to look again.
+- **Checks that change files** prove nothing about the files they began with, so that is saved as `unavailable`. Ralph puts the files back before the next check, so a later failure on what will be committed still goes to the builder. If all others pass it goes on, and lists the unproven checks for the user.
+- **Ralph obeys the same record.** It stops before the next ticket, and before it pushes, once the spec is on hold or an approval that was seen is gone. What saved reviews still have against the finished branch is listed for the user, and keeps the run from counting as finished without problems.
+- **A partial merge.** If Ralph's draft is merged while tickets are left, the work is not finished, and that pull request is not the one of the branch that continues it.
+- **A lost record is not an approval.** Without the label, the user's own request counts only while nothing was ever saved about the issue. `dev-gates-known/` tells which issues had a record. If that record is missing or damaged, approval is pending and Ralph stops, until the issue is labelled again or the user's answer is saved with `gates.py authorize`.
+- **Findings on committed code stay** until they are settled, also if a later review of the whole branch does not repeat them. One that was fixed before the commit ends with the next review.
+- **A cross-review that nobody answered** is saved next to the rounds, and takes none of them back. So it can be told from one that was never asked for.
+- **Five results:** passed, failed, pending, skipped (only the user can decide that, or the repo needs none) and unavailable. Everything but passed and skipped keeps the work from being merged.
+- It is a record, not a lock. A session could save a review that never happened. It guards against forgetting, not against lying.
+
 ## worktree
 
 - Location: `../<repo>-worktrees/<issue>-<slug>`. Every skill goes through this script.

@@ -142,7 +142,17 @@ elif verb == ["issue", "edit"]:
 elif verb == ["issue", "comment"]:
     db["issues"][args[2]].setdefault("said", []).append(sys.stdin.read())
 elif verb == ["pr", "list"]:
-    print(json.dumps([db["pr"]] if db.get("pr") and db["pr"].get("headRefName", option("--head")) == option("--head") else []))
+    found = []
+    if db.get("pr"):
+        pr = {"state": "OPEN", "isCrossRepository": False, "isDraft": True, "mergeable": "MERGEABLE", "reviewDecision": "", "reviews": [],
+              "statusCheckRollup": [], "headRefName": option("--head"), **db["pr"]}
+        tip = subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "rev-parse", "--verify", "-q", "refs/heads/" + pr["headRefName"]],
+                             capture_output=True, text=True).stdout.strip()
+        if tip and pr["state"] == "OPEN":
+            pr["headRefOid"] = tip
+        if pr["headRefName"] == option("--head") and option("--state").upper() in ("ALL", pr["state"]):
+            found = [pr]
+    print(json.dumps(found))
 elif verb == ["pr", "create"]:
     assert "--draft" in args
     db["pr"] = {"number": 7, "headRefName": option("--head"), "url": "https://github.com/o/r/pull/7", "body": sys.stdin.read(), "baseRefName": option("--base"), "isDraft": True}
@@ -318,7 +328,17 @@ def make_ralph_gh_handler():
             elif verb == ["issue", "comment"]:
                 db["issues"][args[2]].setdefault("said", []).append(call.stdin())
             elif verb == ["pr", "list"]:
-                call.stdout(json.dumps([db["pr"]] if db.get("pr") and db["pr"].get("headRefName", option("--head")) == option("--head") else []) + "\n")
+                found = []
+                if db.get("pr"):
+                    pr = {"state": "OPEN", "isCrossRepository": False, "isDraft": True, "mergeable": "MERGEABLE", "reviewDecision": "", "reviews": [],
+                          "statusCheckRollup": [], "headRefName": option("--head"), **db["pr"]}
+                    tip = subprocess.run(["git", "--git-dir", str(fake.parent / "origin"), "rev-parse", "--verify", "-q", "refs/heads/" + pr["headRefName"]],
+                                         env=call.env, capture_output=True, text=True).stdout.strip()
+                    if tip and pr["state"] == "OPEN":
+                        pr["headRefOid"] = tip
+                    if pr["headRefName"] == option("--head") and option("--state").upper() in ("ALL", pr["state"]):
+                        found = [pr]
+                call.stdout(json.dumps(found) + "\n")
             elif verb == ["pr", "create"]:
                 assert "--draft" in args
                 db["pr"] = {"number": 7, "headRefName": option("--head"), "url": "https://github.com/o/r/pull/7", "body": call.stdin(), "baseRefName": option("--base"), "isDraft": True}
@@ -1563,7 +1583,7 @@ class MovingBase(Ralph):
         self.git("commit", "-q", "--amend", "-m", "First\n\nRalph-Ticket: 2", cwd=self.work)
         self.other_work({"shared.py": "theirs\n"})
         self.plan([{"write": {}, "outcome": {"notes": "KEPT THEIRS"}}])
-        self.ralph()
+        self.assertIn("Needs you: code-review: ", self.ralph(code=2))  # nobody reviewed the commit as it was amended
         self.assertEqual((self.show("shared.py"), len(self.calls("build"))), ("theirs", 1))
         self.assertEqual([("kept everything as git merged it" in c["diff"], "+theirs" in c["diff"]) for c in self.calls("review")], [(True, True)] * 2)
         self.assertIn("KEPT THEIRS", self.calls("notes")[0]["prompt"])

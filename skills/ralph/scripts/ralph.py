@@ -35,11 +35,12 @@ import scratch  # noqa: E402
 from basics import RemoteError, Stop, git, say  # noqa: E402
 from issue_claim import (Busy, Claims, check_built, check_prs, children_of, merged_partial, open_issue, own_pr, owner_file,  # noqa: E402
                          recover_draft, save_draft, spec_slug, worktree)
-from tracker import HUMAN, TrackerError, open_tracker  # noqa: E402
+import gates  # noqa: E402
+from gates import PROGRESS  # noqa: E402
+from tracker import AGENT, HUMAN, TrackerError, latest_checks, open_tracker  # noqa: E402
 
 PROMPTS = SKILLS / "ralph/prompts"
 CONFIG = "docs/agents/factory.json"
-PROGRESS = ".ralph-progress.md"  # the builder's note to the next one, named in build.md
 LIMITS = {"attemptsPerTicket": 3, "ciFixRounds": 2, "noOutputMinutes": 10, "iterationMinutes": 60, "iterationsPerTicket": 2}
 POLL = float(os.environ.get("DEV_RALPH_POLL", 20))  # seconds between looks at CI
 MAX_INSTALLS = 3
@@ -189,21 +190,6 @@ def review_prompts():
     return quoted["Both prompts start with"], quoted["Standards"], quoted["Spec"]
 
 
-def latest_checks(rollup):
-    """GitHub's check runs and commit statuses in one form, with only the last run of each."""
-    found = {}
-    for check in sorted(rollup, key=lambda c: c.get("startedAt") or ""):
-        if check.get("__typename") == "StatusContext":
-            name, link = check["context"], check.get("targetUrl")
-            bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending"}.get(check["state"], "fail")
-        else:
-            name, link = check["name"], check.get("detailsUrl")
-            bucket = "pending" if check["status"] != "COMPLETED" else \
-                "pass" if check["conclusion"] in ("SUCCESS", "NEUTRAL", "SKIPPED") else "fail"
-        found[check.get("workflowName"), name] = {"name": name, "bucket": bucket, "link": link}
-    return list(found.values())
-
-
 def context_use(log):
     """The largest context the agent reached, and its model's limit, in tokens. None where the log does not say: Codex
     does not report it, and Claude gives the limit only at the end."""
@@ -250,13 +236,15 @@ class Ralph:
         self.id = self.tracker.id
         self.folder = containment.git_folder(self.root) / "dev-ralph" / re.sub(r"[^\w.-]+", "-", self.id)
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.evidence = gates.Evidence(self.root, self.id)
         self.load()
         self.iterations, self.handed, self.coming, self.tried = 0, set(), [], set()
         self.deadline = float("inf")
         self.spent = set()  # CLIs found to be out of usage
+        self.open_gates = []  # see `held_open`
         self.lock = ()  # the open lock file, which everything that works in the worktree holds too
 
-    # The factory changes these five. See skills/factory/scripts/build.py.
+    # The factory changes these six. See skills/factory/scripts/build.py.
 
     def open_tracker(self):
         return open_tracker(self.root, self.args.spec)
@@ -265,6 +253,20 @@ class Ralph:
         """Raise if this may no longer be published."""
         if self.tracker.kind == "github":
             self.reserve_tickets(self.tracker.tickets())
+
+    def confirm_issue(self):
+        """Raise if a person put the spec on hold, or took back an approval that was there. Each step asks, because a run takes hours."""
+        labels = self.tracker.spec()["labels"]
+        approval = gates.approval_now(self.id, labels, self.evidence.read())
+        if approval.result == "passed":  # saved before anything can stop the run, or it would not be missed once it is gone
+            self.evidence.approved()
+        if HUMAN in labels:
+            raise Stop(f"#{self.id} waits for a person (`{HUMAN}`), so nothing more is built or published. Only the user removes that label")
+        if approval.result == "failed":
+            raise Stop(f"{approval.text}, so nothing more is built or published. Only the user can approve it again")
+        if approval.result == "pending":
+            raise Stop(f"{approval.text}, so nothing more is built or published. If you still want it, label it `{AGENT}`, or run "
+                       f"`python3 {gates.__file__} authorize {self.id} --user-decided`")
 
     def accept(self, tickets, waiting, last=False):
         """Try the finished work from the outside, before the cross-review, and once more after it (`last`)."""
@@ -337,6 +339,9 @@ class Ralph:
         spec = self.tracker.spec()
         self.spec = f"# {spec['title']}\n\n{spec['body']}"
         self.spec_title = spec["title"]
+        self.scope = gates.scope_of(spec)
+        if self.tracker.kind == "github" and AGENT in spec["labels"]:
+            self.evidence.approved()
         slug = spec_slug(spec["title"], self.state.get("after_pr"))
         fresh = False
         if self.tracker.kind == "github":
@@ -383,7 +388,7 @@ class Ralph:
             raise Stop(f"{self.work} has changes that ralph did not make. Commit or remove them")
         if not current and not self.done():
             say("Running the checks before any change")
-            failure = self.run_checks()
+            failure = self.checked()
             self.drop_unstaged()
             if failure:
                 raise Stop(f"the checks already fail, before any change.\n{failure}")
@@ -652,12 +657,40 @@ class Ralph:
         return code == 0, tail((out + err).replace(f"{self.work}/", ""))  # it may end up on GitHub
 
     def run_checks(self):
-        """Return what failed, or None."""
+        """Return what failed, or None. Each begins on the staged files, because those are what is committed."""
+        staged, changed = git("write-tree", cwd=self.work), ""
         for command in self.checks:
             good, output = self.contained(command, limit=self.left())
             if not good:
-                return f"`{command}` failed:\n{output}"
+                return f"`{command}` failed:\n{output}" + (f"\n\nBefore that, {changed}. They were put back." if changed else "")
+            try:
+                same = gates.tree_of(self.work) == staged
+            except gates.Failure:  # it left something that git cannot read
+                same = False
+            if not same:
+                self.drop_unstaged()
+                changed = changed or f"the files changed while `{command}` ran"
+                say(f"  The files changed while `{command}` ran, so they were put back. A check should only look, and git should ignore what it writes")
+        self.changed_by_checks = changed
         return None
+
+    def note(self, gate, result, item=None, **more):
+        """Save a result with the staged files it is about, so that a later session can tell what it still covers."""
+        merge = (item or {}).get("merge")  # the markers git left are in no commit that stays
+        scope = {**self.scope, **(gates.scope_of(item) if item and not item.get("fix") else {})}
+        self.evidence.add(gate, result, git("write-tree", cwd=self.work), start=merge["before"] if merge else self.head(), head=self.head(),
+                          merging=merge and merge["base"],
+                          base=git("rev-parse", f"{self.base}^{{commit}}", cwd=self.work), scope=scope, by="ralph", branch=self.branch,
+                          base_ref=self.base, **more)
+
+    def checked(self):
+        """Run the checks and save what they answered. Returns what failed, or None."""
+        self.changed_by_checks = ""
+        failure = self.run_checks()
+        changed = self.changed_by_checks  # one that repairs the files says nothing about them as they are committed
+        self.note(gates.CHECKS, "failed" if failure else "unavailable" if changed else "passed", commands=self.checks, detail=plain(
+            failure.splitlines()[0] if failure else changed) or ", ".join(f"`{c}`" for c in self.checks))
+        return failure
 
     def empty_files(self):
         """The empty, read-only files in the worktree that git does not know."""
@@ -684,6 +717,9 @@ class Ralph:
 
     def ask_builder(self, prompt, log, schema=OUTCOME, valid=valid, place=None, readable=()):
         """Return the outcome, or None if the CLI gave nothing usable. `place` is where it may write, if not the worktree."""
+        if not place:  # before it starts, because it may leave work behind without an answer
+            self.state["builder"] = self.builder
+            self.save()
         if place or self.builder != "claude":
             return self.run_builder(prompt, log, schema, valid, place or self.work, readable)
         self.state["empty_before"] = self.empty_files()
@@ -842,6 +878,7 @@ class Ralph:
             if result["status"] != "reviewed":
                 if self.fall_back(result["reason"]):
                     return self.code_review(item, ledger)
+                self.note(gates.CODE, "unavailable", item, detail=result["reason"])
                 raise RemoteError(f"the {result['review']} review was not run: {result['reason']}. The work is kept")
         return results
 
@@ -1009,7 +1046,7 @@ class Ralph:
             if not install_first:
                 say("  Running the checks")
                 with self.refunded(current):
-                    failure = failure or self.run_checks()
+                    failure = failure or self.checked()
             self.drop_unstaged()
             if failure:
                 failed("The checks failed.", failure)
@@ -1031,6 +1068,10 @@ class Ralph:
                 if finding["state"] == "open" and finding["severity"] == "minor":
                     finding.update(state="noted", note="minor; left for the user")
             left = [f for f in ledger["findings"] if f["state"] == "open"]
+            given = {f["id"] for f in item.get("findings", [])}  # where they came from keeps track of those that wait for the user
+            unsettled = [f for f in ledger["findings"] if f["state"] == "open" or f["state"] == "escalated" and f["id"] not in given]
+            self.note(gates.CODE, "failed" if unsettled else "passed", item, findings=[
+                {**{k: f[k] for k in ("severity", "location", "problem", "note")}, "state": "open"} for f in unsettled])
             if left:
                 failed(f"Review found {len(left)} problem{'s' * (len(left) > 1)}.")
                 if current["attempts"] < allowed or any(f["severity"] == "blocker" for f in left):
@@ -1041,7 +1082,7 @@ class Ralph:
             if install_first:
                 say("  Installing, and running the checks")
                 with self.refunded(current):
-                    failure = self.install_for(item) or self.run_checks()
+                    failure = self.install_for(item) or self.checked()
                 self.drop_unstaged()
                 if failure:
                     failed("The checks failed.", failure)
@@ -1092,7 +1133,9 @@ class Ralph:
                 self.state["handover"] = None
                 self.save()
                 return
-            self.tracker.hand_over(waiting["ticket"], waiting["text"])
+            again, waiting["tried"] = waiting.get("tried", False), True
+            self.save()  # before the comment, because its answer may be lost
+            self.tracker.hand_over(waiting["ticket"], waiting["text"], again)
             self.state["handover"] = None
             self.save()
 
@@ -1112,6 +1155,7 @@ class Ralph:
                 text += "\n\nWhat was tried:\n" + "\n".join(f"{n}. {plain(h)}" for n, h in enumerate(current["history"], 1))
             text += f"\n\nThe unfinished work is on the local branch `{branch}`." if branch else ""
             text += f"\n\nTo have it tried again, answer here and remove the `{HUMAN}` label."
+            text += f"\n\n<!-- ralph:handover:{secrets.token_hex(8)} -->"  # tells it from an earlier one on the same ticket
             self.handed.add(ticket["id"])
             self.state["tickets"][ticket["id"]] = self.keep(current, title=ticket["title"], outcome="human", reason=str(reason),
                                                               progress=current.get("progress", ""))
@@ -1293,7 +1337,7 @@ class Ralph:
                     failure = None if any(Path(n).name in MANIFESTS for n in merge["conflicts"]) else self.install_for(item)
                     if not merge["conflicts"] and not failure:
                         say("  Running the checks")
-                        failure = self.run_checks()
+                        failure = self.checked()
                         self.drop_unstaged()
                     merge["failure"] = bool(failure)
                     if failure:
@@ -1387,8 +1431,48 @@ class Ralph:
         self.coming = [(t["id"], t["title"]) for t in tickets if t["id"] in coming]
         return ready, waiting
 
+    def resumed(self):
+        """Say what earlier sessions left open, from their saved results. The run itself asks GitHub about the rest."""
+        try:
+            saved = gates.Resume(self.root, self.id, self.base)
+            found = saved.local(saved.scope())
+        except (gates.Failure, worktree.Failure, cross_review.Failure) as error:  # the run decides for itself what to repeat
+            say(f"The saved results could not be compared with the worktree: {error}")
+            return
+        for gate in found:
+            if not gate.fine and not saved.empty:
+                say(f"Saved {gate.name}: {gate.result}. {gate.text}")
+                for finding in gate.findings:
+                    say(f"  {finding['id']} ({finding['severity']}) {finding['location']}: {finding['problem']}")
+
+    def held_open(self):
+        """What the saved results still have against the finished branch, apart from what this run reports of its own work. Sessions
+        save theirs in the same place, and a review says nothing about an issue that was reworded after it."""
+        try:
+            saved = gates.Resume(self.root, self.id, self.base)
+            found = saved.local(saved.scope())
+        except (gates.Failure, worktree.Failure, cross_review.Failure) as error:
+            return [f"The saved results could not be compared with the finished branch: {plain(str(error))}"]
+        own = [f for work in self.works() for f in work["findings"]] + self.state["finish"].get("review", {}).get("findings", [])
+        named = {(f["location"], f["problem"]) for f in own if f["state"] in ("unresolved", "escalated", "open")}
+        left = []
+        # A cross-review is not repeated for what came after it, such as a CI fix, and the description says so. One without a result is missing.
+        later = self.state["finish"].get("reviewed") != self.head() and any(e["result"] in gates.RAN for e in saved.entries(gates.CROSS))
+        for gate in found:
+            left += [f"{gate.name} {f['id']} ({f['severity']}, {f['state']}) at {plain(f['location'])}: {plain(f['problem'])}"
+                     for f in gate.findings if (f["location"], f["problem"]) not in named]
+            missing = gate.result == "unavailable" or gate.result == "pending" and not (gate.name == gates.CROSS and later)
+            if gate.name == gates.CROSS and self.state["finish"].get("review", {}).get("reason"):
+                missing = False  # `needs_you` says that this run could not get one
+            if missing or gate.reworded or gate.result == "failed" and not gate.findings:
+                left.append(f"{gate.name}: {plain(gate.text)}")
+        return left
+
     def run(self):
+        known = bool(self.evidence.read()["entries"])
         self.prepare()
+        if known:
+            self.resumed()
         self.deliver()
         if (self.state["current"] or {}).get("item"):
             result = self.do_fix(self.state["current"]["item"])
@@ -1456,6 +1540,7 @@ class Ralph:
         text = self.spec + "".join(f"\n\n---\n\nTicket {t['id']}: {t['title']}\n\n{t['body']}" for t in tickets if t["id"] in done)
         if waiting:
             text += "\n\n---\n\nNot built yet, so not missing from this change: " + ", ".join(t["title"] for t, _ in waiting)
+        scope = {**self.scope, **gates.scope_of(*(t for t in tickets if t["id"] in done))}  # the issues whose text the reviewer gets
         lockfiles = [part for name in self.changed_files() if Path(name).name in LOCKFILES for part in ("--exclude", name)]
         excluded = []
         review = self.state["finish"].setdefault("review", {"next": 1, "rounds": 0, "reason": None, "findings": []})
@@ -1467,7 +1552,8 @@ class Ralph:
                 say(f"Cross-review, round {number}")
                 author = self.state.get("author") or self.builder
                 command = ["diff", "--base", self.base, "--spec", spec.name, "--author", author, "--author-model",
-                           self.state["model"] or "unknown", *agy_builder.reviewer_options(author), *(["--restart"] if number == 1 else [])]
+                           self.state["model"] or "unknown", "--scope", json.dumps(scope), *agy_builder.reviewer_options(author),
+                           *(["--restart"] if number == 1 else [])]
                 report = call(*command, *excluded)
                 if "the limit is" in report.get("error", "") and lockfiles and not excluded:
                     excluded = lockfiles  # too big with them; the report says they were left out
@@ -1477,6 +1563,7 @@ class Ralph:
                     if self.args.command in UNATTENDED and outage(RemoteError(result["reason"])):
                         raise RemoteError(result["reason"])
                     review["reason"] = result["reason"]
+                    self.note(gates.CROSS, "unavailable", detail=result["reason"])
                     say(f"  Not run: {result['reason']}")
                     break
                 # A resumed publisher must be able to verify the response, including Astra's reasoning effort.
@@ -1543,6 +1630,18 @@ class Ralph:
                 found.append(f"{text}: {', '.join(names[:8])}" + (f" and {len(names) - 8} more" if len(names) > 8 else ""))
         return found
 
+    def prove_checks(self):
+        """Run the checks again if no saved result covers the finished branch. `held_open` reports what they answer."""
+        try:
+            unproven = gates.Resume(self.root, self.id, self.base).checks().result == "pending"
+        except (gates.Failure, worktree.Failure, cross_review.Failure):
+            return  # `held_open` reports that too
+        if unproven:
+            say("Running the checks, because no saved result covers the finished branch")
+            self.deadline = float("inf")  # no builder's time is left to count
+            self.checked()
+            self.drop_unstaged()
+
     def finish(self, tickets, waiting):
         finish = self.state["finish"]
         if finish.get("head") != self.head():
@@ -1559,13 +1658,15 @@ class Ralph:
             self.accept(tickets, waiting, last=True)
             finish["head"], finish["reviewed"] = self.head(), finish["review"].get("head", self.head())
             self.save()
-        elif finish.get("stuck"):
-            self.update()
+        else:
+            self.update()  # the base may have moved since, and then the checks no longer say that this fits it
+        self.prove_checks()
         self.tidy()
         if git("remote", "get-url", "origin", cwd=self.root, check=False) is None or self.tracker.kind != "github" and \
                 subprocess.run(["gh", "repo", "view"], cwd=self.root, capture_output=True).returncode:
             say(f"There is no GitHub repository to push to. The finished branch is {self.branch}, in {self.work}")
             finish["ci"] = "not run: there is no GitHub repository"
+            self.open_gates = self.held_open()
         else:
             number = self.publish(tickets, waiting)
             self.follow_ci(number)
@@ -1599,6 +1700,16 @@ class Ralph:
             raise Busy(f"{found[0]['url']} is not this run's draft. {outcome}")
         return found
 
+    def respect_closed(self):
+        """A person who closed the draft does not want another one from the same work."""
+        found = json.loads(self.gh("pr", "list", "--head", self.branch, "--state", "all", "--json", "url,state,headRefOid,isCrossRepository"))
+        for pr in found:
+            # Its address may never have been saved, because the reply or the state was lost. So its commits tell whose it is.
+            if pr["state"] == "CLOSED" and not pr["isCrossRepository"] and git(
+                    "merge-base", "--is-ancestor", pr["headRefOid"], "HEAD", cwd=self.work, check=False) is not None:
+                raise Busy(f"{pr['url']} was closed without merging, so nothing was pushed. Reopen it to go on with it. To start over, delete "
+                           f"the branch {self.branch} and its worktree")
+
     def opening(self, text):
         """The description of a new pull request."""
         return text
@@ -1607,6 +1718,8 @@ class Ralph:
         """Push, then open the draft pull request or update the text ralph wrote in it. Never merges."""
         self.confirm_approval()
         target, found = self.base.removeprefix("origin/"), self.open_pull_request()
+        if not found:
+            self.respect_closed()
         git("push", "--quiet", "--set-upstream", "origin", f"{self.branch}:refs/heads/{self.branch}", cwd=self.work, timeout=self.remote_timeout)
         self.confirm_approval()  # a competing PR can merge during the push
         if self.tracker.kind == "github":
@@ -1614,6 +1727,7 @@ class Ralph:
             if found and not current:
                 raise Busy("The draft closed during the push")
             found = current
+        self.open_gates = self.held_open()  # each time, because the factory publishes without `finish`
         start, end = "<!-- ralph:start -->", "<!-- ralph:end -->"
         text = f"{start}\n{self.fitting(tickets, waiting)}\n{end}"
         if found:
@@ -1729,6 +1843,7 @@ class Ralph:
             reason = state.get(ticket["id"], {}).get("reason") if why == "needs a person" else None
             found.append(f"{ref(ticket['id'])} {plain(ticket['title'])}: {why}" + (f". {plain(reason)}" if reason else ""))
         done = self.done()
+        found += [f"{ref(i)}: {lost}" for i in sorted(done - set(state)) if (lost := self.without_record(i))]
         works = [(ref(i), t) for i, t in state.items() if i in done]
         works += [(f["title"], f) for f in finish.get("fixes", [])]
         for name, work in works:
@@ -1742,7 +1857,17 @@ class Ralph:
                   for f in review.get("findings", []) if f["state"] in ("open", "escalated") and f["severity"] != "minor"]
         if finish.get("ci", "passed") not in ("passed", NO_CI):
             found.append(f"CI {plain(finish['ci'])}")
-        return found + self.more_needs()
+        return found + self.open_gates + self.more_needs()
+
+    def without_record(self, ticket):
+        """What to say about a ticket that is on the branch while ralph's own record of it is gone."""
+        commit = git("log", "-1", "--format=%H", f"--grep=^Ralph-Ticket: {re.escape(ticket)}$", f"{self.base}..HEAD", cwd=self.work)
+        tree = git("rev-parse", f"{commit}^{{tree}}", cwd=self.work) if commit else None
+        reviews = [e for e in self.evidence.read()["entries"] if e["gate"] == gates.CODE and e["tree"] == tree and e["result"] in gates.RAN]
+        if not reviews:
+            return "there is no record of its review, so review it before merging"
+        left = gates.Resume.unresolved(reviews[-1], tip=True)
+        return "; ".join(f"unresolved {f['severity']} at {plain(f['location'])}: {plain(f['problem'])}" for f in left)
 
     def fitting(self, tickets, waiting, size=60000):
         """The description, without its less important parts if GitHub would refuse the length."""
@@ -1814,6 +1939,7 @@ class Ralph:
 
     def reserve_tickets(self, tickets):
         if self.tracker.kind == "github":
+            self.confirm_issue()
             wanted = (self.args.ticket or "").lstrip("#")
             own = own_pr(self.state)
             selected = [t for t in tickets if not t["closed"] and (not wanted or wanted == t["id"])]
@@ -1888,6 +2014,9 @@ class Ralph:
         if state["finish"].get("url"):
             print(f"{state['finish']['url']} (CI: {state['finish'].get('ci', 'unknown')})")
         print(f"Logs: {self.folder}")
+        if state["tickets"] or state["current"]:
+            print()
+            gates.Resume(self.root, self.id).show()
 
 
 def limit_memory():
@@ -1932,7 +2061,7 @@ def main():
         if args.command == "status":
             return ralph.show()
         code = ralph.run_alone()
-    except (Busy, Stop, TrackerError, cross_review.Failure, OSError, subprocess.TimeoutExpired) as error:
+    except (Busy, Stop, TrackerError, cross_review.Failure, gates.Failure, worktree.Failure, OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"ralph: {error}")
     except KeyboardInterrupt:
         print("ralph: interrupted. Run the same command to continue", file=sys.stderr)

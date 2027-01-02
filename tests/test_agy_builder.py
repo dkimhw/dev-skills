@@ -1,5 +1,6 @@
 """Runs ralph.py and factory.py with a fake `agy` as the builder, and `codex` as its cross-reviewer. No model is called."""
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -234,6 +235,27 @@ class InRalph(Agy, test_ralph.Ralph):
         review = finished["finish"]["review"]
         self.assertEqual((finished["current"], finished["model"], finished["author"]), (None, NEON, "agy"))
         self.assertEqual((review["provider"], review["model"], review["effort"]), ("OpenAI", ASTRA, "high"))
+
+    def resume(self, code):
+        result = subprocess.run([sys.executable, str(test_ralph.ROOT / "skills/ralph/scripts/gates.py"), "resume", "1"], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_resuming_names_the_builder_and_counts_its_cross_review(self):
+        self.issues({"2": {"title": "First"}})
+        self.agy_fails(review=range(4))
+        self.agy(code=1)
+        self.assertRegex(self.resume(2), r"Next: .*ralph\.py run 1 --builder agy`")  # without it, another provider would go on
+        self.agy()
+        self.assertRegex(self.resume(0), rf"cross-review: passed\. .*{ASTRA}")
+
+    def test_resuming_names_the_builder_even_if_its_first_build_never_finished(self):
+        self.issues({"2": {"title": "First"}})
+        self.agy_fails(build=range(1, 20))  # after its first command changed the worktree
+        self.assertIn("agy failed twice", self.agy(code=1))
+        self.assertTrue(list(self.work.glob("made-*.py")))
+        self.assertRegex(self.resume(2), r"Next: .*ralph\.py run 1 --builder agy`")
 
     def test_is_never_chosen_unasked(self):
         result = fakes.run_script(test_ralph.SCRIPT, ("run", "1", "--ticket", "2"), self.repo, self.env)

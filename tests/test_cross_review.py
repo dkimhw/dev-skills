@@ -406,7 +406,7 @@ class Antigravity(CrossReview):
         self.assertEqual(settings["permissions"]["allow"], [f"read_file({call['cwd']}/repo)"])
         self.assertIn(f"{call['cwd']}/repo", call["prompt"])
         self.assertIn(f"read_file({self.tmp.resolve()})", settings["permissions"]["deny"])
-        self.assertIn(f"read_file({Path(call['cwd']).parent / 'index'})", settings["permissions"]["deny"])
+        self.assertIn(f"read_file({Path(call['cwd']).parent / 'permissions.json'})", settings["permissions"]["deny"])
 
     def test_subdirectory_and_symlinked_temp_root(self):
         scratch = self.tmp / "scratch"
@@ -805,6 +805,15 @@ class Running(CrossReview):
         status = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(status.stdout, " M a.py\n")  # the user's index is untouched
 
+    def test_without_an_index_the_same_files_are_reviewed(self):
+        (self.repo / "a.py").write_text("uncommitted\n")
+        (self.repo / ".git/index").unlink()
+        self.assertNotIn("not in git", " ".join(self.diff()["notes"]))
+        call = self.calls()[0]
+        self.assertIn("+uncommitted", call["prompt"])
+        self.assertEqual((call["a"], call["files"]), ("uncommitted\n", ["a.py", "docs"]))
+        self.assertFalse((self.repo / ".git/index").exists())
+
     def test_reviewers_get_no_unrelated_credentials(self):
         result = subprocess.run([sys.executable, str(SCRIPT), "diff", "--base", "main", "--author", "claude", "--author-model",
                                  "opus"], cwd=self.repo, env={**self.env, "GH_TOKEN": "x"}, capture_output=True)
@@ -825,6 +834,24 @@ class Running(CrossReview):
         self.assertNotIn("findings", result)
         self.assertEqual(len(self.calls()), 2)
         self.assertEqual(json.loads(self.script("status").stdout)["round"], 0)
+
+    def test_an_attempt_without_an_answer_is_saved_next_to_the_rounds(self):
+        self.diff()
+        ledger = lambda: json.loads(next((self.repo / ".git/dev-cross-review").glob("*.json")).read_text())
+        before = ledger()
+        self.answers("fail")
+        for _ in range(2):
+            self.diff("--restart", code=3)
+        self.diff(code=3, author="agy", model="other")  # no reviewer could even be chosen
+        after = ledger()
+        attempt, = after.pop("attempts")  # the last one on these files
+        self.assertEqual(after, before)
+        self.assertEqual({k: attempt[k] for k in ("repository", "from", "tree", "head")},
+                         {k: before["covered"][0][k] for k in ("repository", "from", "tree", "head")})
+        self.assertIn("Only Neon-authored work", attempt["detail"])
+        self.answers(answer())
+        self.diff()
+        self.assertEqual((ledger()["attempts"], ledger()["rounds"]), ([], 2))
 
     def test_the_reason_claude_gives_is_reported(self):
         self.answers("out of usage")

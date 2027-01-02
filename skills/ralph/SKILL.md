@@ -18,7 +18,7 @@ The script is `scripts/ralph.py` in this skill's folder. It does the work, not y
 
 ## Test execution and memory
 
-Builders run only targeted tests, one foreground command at a time. Ralph runs the configured checks in order before building and after changes. Keep the full test suite in `checks`. Each command must also run its own packages and workers serially on memory-constrained hosts.
+Builders run only targeted tests, one foreground command at a time. Ralph runs the configured checks in order before building and after changes. Keep the full test suite in `checks`. A check should only look: use `eslint`, not `eslint --fix`, and have git ignore what it writes. If one changes the files, Ralph puts them back and lists the checks as unproven under "Needs you". Each command must also run its own packages and workers serially on memory-constrained hosts.
 
 Two optional settings stay local to the clone. Set them once on Linux hosts that need them.
 
@@ -82,10 +82,13 @@ It prints one line per step. `ralph.py status <spec>` shows where it stands and 
 
 Each builder keeps a progress note, so that the next one can go on after an attempt that was cut off. The note is never committed or shown to reviewers. If the ticket is handed over, `status` shows it.
 
-To stop it, interrupt it; running the same command again continues without repeating finished tickets. However it ends, `kill -9` included, its agents and everything they started stop with it, and a new run waits until they have.
+`status` also shows each gate: the hold and approval on the issue, the tickets, the base branch, the checks, the reviews, the pull request and CI, with what has to happen next. It asks git and GitHub each time. A saved result counts only for the code it was obtained on, so after a new commit or a moved base branch it says what has to be checked again. `python3 <this skill's folder>/scripts/gates.py resume <spec>` prints only that part. Trust it over what a conversation remembers.
+
+To stop it, interrupt it; running the same command again continues without repeating finished tickets, names what an earlier review left open, including one from an interactive session or for a ticket that was reworded since, and merges the base branch in if it has moved. It does not open another pull request if you closed its draft. However it ends, `kill -9` included, its agents and everything they started stop with it, and a new run waits until they have.
 
 | It stops or skips when | What happens |
 |---|---|
+| The spec gets `ready-for-human`, or loses `ready-for-agent` after it was seen with it | The run stops before the next ticket or push, and keeps the work. It goes on once the user has removed or restored the label |
 | A ticket fails 3 attempts, needs a decision, or has a disputed blocker | The ticket gets `ready-for-human` and a comment, its unfinished work goes to a local `ralph-unfinished/` branch, and the next unblocked ticket starts |
 | An agent is silent for 10 minutes, or an attempt with its checks and reviews takes 60 | The attempt ends and counts |
 | It has used twice as many builder runs as there were tickets, or 3 if that is more | The run stops. Running it again continues |
@@ -99,7 +102,7 @@ The limits are in `factory.json`.
 ## 4. Report
 
 - The pull request's link, and which tickets are in it
-- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run, failing CI, a conflict with the base branch
+- Everything under "Needs you" in its description, first: handed-over tickets, open findings, reviews that were not run or have no saved result for this code, failing CI, a conflict with the base branch
 - For a handed-over ticket: once the user has answered on the ticket, they remove `ready-for-human` and run the command again. The same pull request is updated
 
 The tickets close when the user merges.

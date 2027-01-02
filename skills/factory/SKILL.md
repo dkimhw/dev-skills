@@ -39,6 +39,8 @@ python3 <this skill's folder>/scripts/factory.py run [<issue> ...]
 
 `--builder`, `--model` and `--base` are the same as for `ralph`. With `--builder agy`, Gemini Neon High also does the pre-flight, drafts, bug reproductions and acceptance, and Codex cross-reviews. The `ralph` skill lists what that needs. `--take-over` is for an issue that a factory on another machine started and will not finish.
 
+For one issue that was built, `python3 <plugin>/skills/ralph/scripts/gates.py resume <issue>` shows which checks, reviews and approvals hold for the code as it is now, and what comes next.
+
 To stop it, interrupt it, or remove `ready-for-agent` from the issue. The next run continues where it was.
 
 ## Keep temporary files on disk
